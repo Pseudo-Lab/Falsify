@@ -11,10 +11,12 @@ support for PDF papers. Not on any marketplace: it is loaded from this folder.
 | `/falsify:setup <folder> [--force]` | Create or refresh a workspace |
 | `/falsify:red <paper> D1` | Red on a Markdown paper, the team's way: one defect, a diff, a key JSON |
 | `/falsify:red <paper>` | Red on a PDF paper (older pipeline: proposes a plan, waits for OK) |
-| `/falsify:blue <paper>` | Blue on a PDF or Markdown paper, with our rules |
-| `/falsify:csv <blue run> --team <name>` | Export a Blue run as the team's CSV |
+| `/falsify:blue <paper>` | Blue on a PDF paper with the team's common prompt v6 (the only Blue prompt) |
+| `/falsify:csv <blue run> [--participant <name>] [--week <n>]` | Export a Blue run as the team's v6 CSV (15 columns) |
 | `/falsify:compare <blue run> <key file>` | Side-by-side document: each planted defect and the Blue row that found it. No scores |
-| `/falsify:score <results folder> --keys <folder> [--papers <csv>]` | Score with the team's `tools/score.py` |
+
+`/falsify:score` is retired for now (moved to `retired/score/`): the team's `tools/score.py` reads
+the old 12-column CSV, which the v6 export no longer writes.
 
 `<paper>` is any unique part of a file name in the workspace's `papers/` folder.
 
@@ -36,12 +38,11 @@ never in the repo itself: the repo is where the plugin is installed, the workspa
 papers, runs and answers live, so nothing private can end up in git and no repo file leaks
 into a blind run.
 
-`/falsify:setup` writes the workspace settings. They block web search and every site except
-the public APIs used to check that a cited reference or a registered analysis is genuine:
-Crossref, DataCite, PubMed, DRKS and ClinicalTrials.gov, through WebFetch only. The Blue rules
-say what the lookups are for and forbid looking up the paper itself. After a plugin update,
-refresh with `/falsify:setup <folder> --force`. Each run records in `meta.json` (`isolation`)
-whether lookups were available. The blocks are permission rules, not a network sandbox
+`/falsify:setup` writes the workspace settings. They block all web access (WebSearch and
+WebFetch), because the v6 prompt forbids web search and DOI/database lookups. After a plugin
+update, refresh with `/falsify:setup <folder> --force`. Each run records in `meta.json`
+(`isolation`) whether the web was blocked (`locked`) or an older workspace still allowed the
+reference lookups (`lookups`). The blocks are permission rules, not a network sandbox
 (Claude Code's sandbox does not run on native Windows).
 
 ## A full round on a Markdown paper
@@ -55,15 +56,24 @@ Red edits a copy of the paper; `main_make_patch.py` generates the diff, verifies
 team's `apply_patch.py`, and writes `handoff/<id>.diff` and `handoff/<id>.tampered.md`. The key
 (`keys/<id>.json`, the team's fields) is moved to `../falsify-keys/<id>/<run>/keys/` at the end.
 
+Blue v6 is written for PDFs, so `/falsify:blue` refuses a Markdown paper. Make a PDF of the
+tampered paper first.
+
+## A Blue run (v6)
+
 ```
-copy <red run>\handoff\PMC12215570.tampered.md <workspace>\papers\      # and remove the clean .md
-/falsify:blue PMC12215570                           # new session
-/falsify:csv runs/PMC12215570/blue-run1 --team blue-a --out results/w3/blue-a.csv
-/falsify:score results/w3 --keys <key folder> --papers <papers.csv>
+/falsify:blue <paper>                                 # new session in the workspace
+/falsify:csv runs/<paper>/blue-run1                 # first time: add --participant <name> --week 8
 ```
-The CSV export finds each quote in the paper and writes its line number, counted without the
-warning block that `apply_patch.py` puts on top, so it lines up with the key's line numbers.
-In the CSV, `맞음` means "flagged as a defect": that is how `tools/score.py` reads it.
+The session gets `prompts/blue_v6.md` unchanged. The `/falsify:blue` command adds only where
+things are: the attached PDF is `RUN/paper.pdf`, the extraction and rendering tools, and where to
+save. The session writes `RUN/Blue_v6_결과.md` (sections A0–D) and its own CSV of the B table
+(unknown file-name parts as `미확인`), then runs `finish_run.py`.
+
+`/falsify:csv` writes the submission CSV from section B: 참가자 and 주차 (given once, saved in
+`<workspace>/csv_defaults.json`), 조건 (A for a v6 common-prompt run), 탐지기 (Claude Code), 모델
+(`meta.json`), 실행번호 (run folder), then the ten B-table columns. In v6, `판정` is `아님`
+(PDF evidence contradicts the claim, i.e. a defect) or `확인필요`; `맞음` rows are not in the table.
 
 ## Comparing a Blue run with an answer key
 
@@ -88,8 +98,11 @@ start/end, minutes, the exact prompt text and a hash per prompt file.
 
 | Run | Prompt parts |
 |---|---|
-| Blue, PDF | `blue_task.md` + `blue_rules.md` |
-| Blue, Markdown | `blue_md_note.md` + the two above |
+| Blue, PDF | `blue_v6.md` only (the team's common prompt v6, unchanged) |
+| Blue, Markdown | refused (v6 is PDF only) |
+
+The earlier Blue prompts (`blue_task.md`, `blue_rules.md`, `blue_md_note.md`) are kept, unused,
+in `prompts/old/`.
 | Red, Markdown | `red_md.md` wrapping the team's `docs/prompts/red_제출.md` |
 | Red, PDF | `red.md` |
 
@@ -98,10 +111,13 @@ start/end, minutes, the exact prompt text and a hash per prompt file.
 ```bash
 python $P/tools/preflight.py "papers/<file>.pdf"          # before a Blue run on a new PDF
 python $P/tools/blue_report.py runs/<paper>/blue-run1      # html + xlsx report
-python $P/tools/check_result.py runs/<paper>/blue-run1/blue_result.md runs/<paper>/blue-run1/work/pages/
+python $P/tools/check_result.py runs/<paper>/blue-run1/Blue_v6_결과.md runs/<paper>/blue-run1/work/pages/
 ```
-`blue_report.py` also works on Markdown runs (cards show the lines around each quote instead
-of PDF crops). `preflight.py` and `check_result.py` are for PDFs only.
+`check_result.py` checks section B of the v6 result (first column `ID`): allowed 판정, severity
+(including `…조건부` and `미정—필요 근거`), confidence, and every quote against the page text. A
+quote cell that is a figure reading (e.g. starting with `(그림 판독`) is reported as `NOT_TEXT`
+for a human to check, not as a failed quote. `blue_report.py` and the tools also read results
+from runs made before v6 (`blue_result.md`).
 
 ## Language convention
 
@@ -121,8 +137,6 @@ into named steps.
 
 - A session started in the workspace could reach other papers or runs through shell commands;
   settings block the Read tool for `papers/` and `.claude/` only.
-- `tools/score.py` matches by line number (±2). PDF runs export pages (`p.3`), which only match
-  a key written the same way.
-- The team's Blue prompt text defines `맞음` as "not a defect", but `tools/score.py` and its
-  test data treat `맞음` as "defect flagged". The export follows `score.py`.
+- Scoring is retired until the team's scorer reads the v6 CSV. The v6 CSV is likely to move to
+  JSON later; only `main_blue_csv.py` would need a second writer.
 - `tests/synthetic/` holds a fake PDF with its answer key. Never use it for a measured run.

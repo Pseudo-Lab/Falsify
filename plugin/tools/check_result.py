@@ -1,10 +1,10 @@
 """Integrity gate for a blind Blue session result. Deterministic; no LLM.
 
-Usage: python tools/check_result.py <blue_result.md> <work/pages/>
+Usage: python tools/check_result.py <Blue_v6_결과.md> <work/pages/>
 
-Checks every row of the 8-column findings table (format, allowed labels,
-verbatim quotes against the extracted page text) and that a method section
-follows the table. Writes check_report.md next to the result file and exits
+Checks every row of the findings table (section B of the v6 result: format, allowed labels,
+verbatim quotes against the extracted page text) and that the check record follows the table.
+Older results (blue_result.md, first column 번호) still work. Writes check_report.md next to the result file and exits
 non-zero when any row is malformed or has a quote that is NOT_FOUND.
 """
 import argparse
@@ -14,21 +14,27 @@ import sys
 import unicodedata
 from pathlib import Path
 
-# Columns are found by header name, so both the Korean table
-# (번호 | 쪽 | 위치 | 유형 | 심각도 | 인용한 원문 | 왜 결함인가 | 확신 | 관련 위치 | 근거 점검)
-# and the older 8-column English table work.
+# Columns are found by header name, so the v6 table
+# (ID | 물리 페이지 | 위치(절·그림·표) | 유형 | 판정(아님/확인필요) | 심각도 | 정확한 원문 인용 |
+#  대응 근거·이유·검산 | 확신 | 추가로 필요한 정보)
+# and the older tables (번호 | 쪽 | ... and the English 8-column one) all work.
 ROLE_ALIASES = {
     "page": ["page", "쪽", "물리 페이지"],
     "location": ["location", "위치"],
     "type": ["type", "유형"],
     "severity": ["severity", "심각도"],
     "quote": ["verbatim quote", "인용한 원문", "정확한 원문 인용", "원문"],
-    "why": ["why", "왜 결함인가", "이유"],
+    "verdict": ["판정", "verdict"],
+    "why": ["why", "왜 결함인가", "이유", "대응 근거"],
     "confidence": ["confidence", "확신"],
     "related": ["관련 위치", "related"],
     "evidence_check": ["근거 점검", "evidence check"],
+    "needed": ["추가로 필요한 정보", "needed"],
 }
-REQUIRED_ROLES = ["page", "type", "severity", "quote", "why", "confidence"]
+# The first header cell that marks the findings table.
+ID_HEADERS = r"(id|no\.?|번호)"
+VERDICTS = {"아님", "확인필요", "확인 필요"}
+REQUIRED_ROLES = ["page", "type", "severity", "quote", "why", "confidence"]  # + verdict in v6 tables
 DEFAULT_MAP = {"page": 1, "location": 2, "type": 3, "severity": 4, "quote": 5, "why": 6, "confidence": 7}
 
 # Team labels: English from the original rules, Korean from the team's Korean prompts.
@@ -40,6 +46,9 @@ SEVERITY = {
     "결론은 살아 있으나 그 근거로 그 결론을 말할 수 없음",
     "가벼움",
 }
+# v6: a 확인필요 row may add 조건부 to a severity, or write 미정—필요 근거 (with or without a note).
+CONDITIONAL_SEVERITY = re.compile(r"^(.*?)[\s(（]*조건부[)）]?$")
+UNDECIDED_SEVERITY = re.compile(r"^미정\s*[—–\-:]")
 CONFIDENCE = {"high", "medium", "low", "높음", "보통", "낮음"}
 KNOWN_TYPES = {
     "needs check", "확인필요", "확인 필요",
@@ -53,15 +62,16 @@ KNOWN_TYPES = {
     "일부만 확인하고 전부라고 선언",
 }
 # Words whose presence suggests each required method-section item (warnings only).
+# v6: what follows the B table is C (별도 점검 기록) and D (D-1 페이지·표 확인표, D-2 인용 대조표).
 METHOD_ITEMS = {
-    "확인 범위(전수로 확인한 것 / 다루지 못한 것)": ["exhaustive", "not cover", "전수", "다루지", "확인한"],
-    "원 논문의 불일치": ["original", "원 논문", "원논문"],
-    "맹검 무결성 상태": ["integrity", "blind", "무결성", "블라인드", "맹검"],
+    "C. 별도 점검 기록 (대조 방법별 상태)": ["별도 점검", "문제 발견", "미발견", "판정 불가", "적용 대상 없음"],
+    "D-1 페이지·표 확인표": ["d-1", "페이지·표", "페이지 · 표"],
+    "D-2 인용 발생 위치별 대조표": ["d-2", "인용 발생"],
 }
 
 FUZZY_THRESHOLD = 0.9
 SHORT_QUOTE = 15
-RANK = {"EXACT": 0, "FOUND_ON_OTHER_PAGE": 1, "FUZZY": 2, "NOT_FOUND": 3}
+RANK = {"EXACT": 0, "NOT_TEXT": 1, "FOUND_ON_OTHER_PAGE": 2, "FUZZY": 3, "NOT_FOUND": 4}
 
 CHAR_MAP = str.maketrans({
     "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'", "\u2032": "'",
@@ -172,7 +182,7 @@ def parse(md):
     for i, line in enumerate(lines):
         if line.strip().startswith("|"):
             cells = split_row(line)
-            if cells and re.fullmatch(r"(no\.?|번호)", cells[0].strip("*` ").lower()):
+            if cells and re.fullmatch(ID_HEADERS, cells[0].strip("*` ").lower()):
                 start = i
                 break
     if start is None:
@@ -220,9 +230,13 @@ def check_row(cells, pages, cmap=None, width=8):
     quote, why, confidence = cell(cells, cmap, "quote"), cell(cells, cmap, "why"), cell(cells, cmap, "confidence")
 
     stated = []
-    if not re.fullmatch(r"\d+(\s*,\s*\d+)*", page.strip()):
+    physical = physical_pages(page)
+    if physical != page.strip():
+        warnings.append(f"쪽 칸 '{page}'에서 물리 페이지 '{physical}'만 대조에 사용함")
+    if not re.fullmatch(r"\d+(\s*,\s*\d+)*", physical):
         errors.append(f"쪽 '{page}'이(가) 숫자가 아님")
     else:
+        page = physical
         stated = [int(p) for p in re.findall(r"\d+", page)]
         missing = [p for p in stated if p not in pages]
         if missing:
@@ -234,24 +248,53 @@ def check_row(cells, pages, cmap=None, width=8):
         warnings.append(f"유형 '{typ}'은(는) 미리 정한 이름이 아님 (직접 붙인 이름이면 허용)")
     if not clean_label(severity):
         errors.append("심각도가 비어 있음")
-    elif clean_label(severity) not in SEVERITY:
+    elif not severity_ok(severity):
         errors.append(f"심각도 '{severity}'은(는) 허용된 값이 아님")
+    verdict = cell(cells, cmap, "verdict")
+    if "verdict" in cmap and clean_label(verdict) not in VERDICTS:
+        errors.append(f"판정 '{verdict}'은(는) 아님/확인필요가 아님 (맞음은 표가 아니라 별도 점검 기록에 적어야 함)")
     if not clean_label(confidence):
         errors.append("확신이 비어 있음")
     elif clean_label(confidence) not in CONFIDENCE:
         errors.append(f"확신 '{confidence}'은(는) 허용된 값이 아님")
     if not why.strip():
-        errors.append("이유(왜 결함인가)가 비어 있음")
+        errors.append("이유(대응 근거·이유)가 비어 있음")
 
     parts = [p for p in re.split(r"\s+/\s+", quote.strip()) if p.strip()]
     if not parts:
-        errors.append("인용한 원문이 비어 있음")
+        errors.append("정확한 원문 인용이 비어 있음")
+    text_parts = [p for p in parts if not NON_TEXT_QUOTE.match(p)]
     for part in parts:
+        if part not in text_parts:
+            warnings.append(f"인용 조각 '{part[:60]}'은(는) 텍스트 인용이 아니라 판독값·표시로 보여 대조하지 않음")
+    if parts and not text_parts:
+        quotes.append((parts[0], "NOT_TEXT", "텍스트 인용 아님 (사람이 확인)"))
+    for part in text_parts:
         status, detail = locate(part, stated, pages)
         if len(squash(part)) < SHORT_QUOTE:
             warnings.append(f"인용 조각 '{part}'이(가) {SHORT_QUOTE}자 미만이라 일치해도 약한 근거임")
         quotes.append((part, status, detail))
     return errors, warnings, quotes
+
+
+# A cell part that is a figure reading or a placeholder, not a quote from the page text.
+NON_TEXT_QUOTE = re.compile(r"^\s*(해당\s*없음|미확인|[\(\[（【]\s*(그림|도형|이미지|판독|관찰|표\s*판독))")
+
+
+def physical_pages(page):
+    """'5 (인쇄 312)' -> '5': drop printed page numbers given in parentheses or after 인쇄/printed."""
+    text = re.sub(r"[\(（\[].*?[\)）\]]", "", page)
+    text = re.split(r"인쇄|printed", text, maxsplit=1)[0]
+    text = re.sub(r"^\s*(p\.|물리)\s*", "", text.strip(), flags=re.I)
+    return text.strip(" ,;/")
+
+
+def severity_ok(severity):
+    label = clean_label(severity)
+    if label in SEVERITY or UNDECIDED_SEVERITY.match(label) or label == "미정":
+        return True
+    conditional = CONDITIONAL_SEVERITY.match(label)
+    return bool(conditional) and clean_label(conditional.group(1).rstrip(" ,·-—")) in SEVERITY
 
 
 def load_pages(folder):
@@ -285,9 +328,10 @@ def load_inputs(args):
 def check_header(header, rows, cmap):
     """Problems with the table as a whole."""
     if header is None:
-        return ["'번호' / 'No.' 머리글 열이 있는 결함 표를 찾지 못함"]
+        return ["첫 열이 'ID'(또는 '번호' / 'No.')인 결함 표를 찾지 못함"]
     problems = []
-    missing = [r for r in REQUIRED_ROLES if r not in cmap]
+    required = REQUIRED_ROLES + (["verdict"] if clean_label(header[0]) == "id" else [])
+    missing = [r for r in required if r not in cmap]
     if missing:
         problems.append(f"표 머리글에 다음 열이 없음: {', '.join(missing)}")
     if not rows:
@@ -321,9 +365,9 @@ def check_method_section(after):
     """Returns (problems, warnings, number of non-space characters)."""
     method_chars = len(re.sub(r"\s", "", after))
     if method_chars < 100:
-        return [f"표 뒤의 방법 절이 없거나 너무 짧음 ({method_chars}자)"], [], method_chars
+        return [f"표 뒤의 점검 기록(C·D)이 없거나 너무 짧음 ({method_chars}자)"], [], method_chars
     low = after.lower()
-    warnings = [f"방법 절: '{item}'에 대한 언급이 보이지 않음" for item, words in METHOD_ITEMS.items()
+    warnings = [f"점검 기록: '{item}'에 대한 언급이 보이지 않음" for item, words in METHOD_ITEMS.items()
                 if not any(w in low for w in words)]
     return [], warnings, method_chars
 
@@ -335,9 +379,9 @@ def render_report(result, pages_arg, page_count, row_count, counts, method_chars
         f"- 결과 파일: `{result}`",
         f"- 쪽 텍스트: `{pages_arg}` ({page_count}쪽)",
         f"- 행: {row_count}개 — " + ", ".join(f"{k} {v}" for k, v in counts.items()),
-        f"- 방법 절: 공백 제외 {method_chars}자",
+        f"- 표 뒤 점검 기록: 공백 제외 {method_chars}자",
         f"- **판정: {verdict}**", "",
-        "| 번호 | 쪽 | 형식 | 인용 상태 | 세부 |", "|---|---|---|---|---|",
+        "| ID | 쪽 | 형식 | 인용 상태 | 세부 |", "|---|---|---|---|---|",
         *report_rows, "",
         "## 문제 (실패 사유)", "",
         *([f"- {p}" for p in problems] or ["- 없음"]), "",

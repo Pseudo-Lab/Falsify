@@ -2,7 +2,7 @@
 
 Usage: python tools/blue_report.py <session_folder>
 
-Reads blue_result.md (or results/blue_result.md in older runs) and the paper, checks every
+Reads Blue_v6_결과.md (blue_result.md in runs made before v6) and the paper, checks every
 quote, and writes blue_report.html next to it with one card per finding, plus
 blue_result.xlsx in the team's spreadsheet layout (needs openpyxl).
 - PDF run (paper.pdf): quotes are checked the same way as check_result.py; cards show
@@ -19,9 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_result as cr  # noqa: E402
 import report_common as rc  # noqa: E402
 from extract_pages import pages_with_pdftotext, pages_with_pypdf  # noqa: E402
+from funct_blue_findings import find_result_file  # noqa: E402
 from funct_md_quotes import context_lines, locate_md_quote, stated_lines  # noqa: E402
 
-STATUS_CHIP = {"EXACT": "green", "FOUND_ON_OTHER_PAGE": "amber", "FUZZY": "amber", "NOT_FOUND": "red"}
+STATUS_CHIP = {"EXACT": "green", "NOT_TEXT": "amber", "FOUND_ON_OTHER_PAGE": "amber", "FUZZY": "amber",
+               "NOT_FOUND": "red"}
 SEVERITY_CHIP = {"cannot be published unless reverted": "red", "되돌리지 않으면 공개할 수 없음": "red",
                  "conclusion survives, but this evidence cannot support it": "amber",
                  "결론은 살아 있으나 그 근거로 그 결론을 말할 수 없음": "amber", "minor": "green", "가벼움": "green"}
@@ -79,13 +81,30 @@ def md_panels(quotes, md_lines):
     return panels
 
 
+def severity_tone(severity):
+    """Chip colour; a v6 '…조건부' severity takes the colour of its base label, '미정…' none."""
+    label = cr.clean_label(severity)
+    conditional = cr.CONDITIONAL_SEVERITY.match(label)
+    if conditional:
+        label = cr.clean_label(conditional.group(1).rstrip(" ,·-—"))
+    return SEVERITY_CHIP.get(label)
+
+
+def type_key(f):
+    """Tally key: 확인필요 when the v6 판정 says so, else the D code or the type name."""
+    if re.search(r"확인\s*필요", f.get("verdict", "")):
+        return "확인필요"
+    return re.match(r"(D[1-4]|확인필요|Needs check)?", f["type"].strip()).group(1) or f["type"].strip() or "?"
+
+
 def finding_card(n, f, quotes, errors, doc, md_lines=None):
     page, location, typ, severity = f["page"], f["location"], f["type"], f["severity"]
     why, confidence = f["why"], f["confidence"]
     status = max((q[1] for q in quotes), key=cr.RANK.get, default="-")
-    stated = [int(p) for p in re.findall(r"\d+", page)] or [0]
+    stated = [int(p) for p in re.findall(r"\d+", cr.physical_pages(page))] or [0]
     chips = [f'<span class="chip blue">{rc.esc(typ)}</span>',
-             f'<span class="chip {SEVERITY_CHIP.get(cr.clean_label(severity), "")}">{rc.esc(severity)}</span>',
+             *([f'<span class="chip">판정 {rc.esc(f["verdict"])}</span>'] if f.get("verdict") else []),
+             f'<span class="chip {severity_tone(severity) or ""}">{rc.esc(severity)}</span>',
              f'<span class="chip">확신 {rc.esc(confidence)}</span>',
              f'<span class="chip">{"줄 " + rc.esc(page) if md_lines is not None else "PDF " + rc.esc(page) + "쪽"}</span>',
              f'<span class="chip {STATUS_CHIP.get(status, "red")}">인용 {status}</span>']
@@ -102,12 +121,14 @@ def finding_card(n, f, quotes, errors, doc, md_lines=None):
         extra += f'<div class="section-label">관련 위치</div><p>{rc.esc(f["related"])}</p>'
     if f.get("evidence_check"):
         extra += f'<div class="section-label">근거 점검</div><p>{rc.esc(f["evidence_check"])}</p>'
+    if f.get("needed"):
+        extra += f'<div class="section-label">추가로 필요한 정보</div><p>{rc.esc(f["needed"])}</p>'
     card_id = f["id"] or f"F{n:02d}"
     return (f'<section class="card"><div class="head"><span class="id">{rc.esc(card_id)}</span>{"".join(chips)}</div>'
             f'<div class="title">{rc.esc(headline(why, location))}</div>'
             f'<div class="meta">위치: {rc.esc(location)}</div>{err}'
             f'<div class="cols">{"".join(panels) or "<div class=none>인용 없음</div>"}</div>'
-            f'<div class="section-label">왜 결함인가</div><p>{rc.esc(why)}</p>{extra}'
+            f'<div class="section-label">대응 근거·이유</div><p>{rc.esc(why)}</p>{extra}'
             + (f"<details><summary>PDF 원문 이미지 펼치기</summary>{full}</details>" if full else "")
             + "</section>")
 
@@ -137,14 +158,14 @@ def write_xlsx(path, header, rows, cmap, statuses, after, meta, pdf):
             c.alignment = Alignment(vertical="top", wrap_text=True)
         if "page" in cmap and pdf:  # Markdown runs keep the line numbers as written
             pc = ws.cell(r, cmap["page"] + 1)
-            nums = re.findall(r"\d+", str(pc.value))
+            nums = re.findall(r"\d+", cr.physical_pages(str(pc.value)))
             if nums:
                 pc.value = ", ".join(f"p.{p}" for p in nums)
                 pc.hyperlink = f"{pdf_uri}#page={nums[0]}"
                 pc.font = Font(color="0563C1", underline="single")
         if "severity" in cmap:
             sc = ws.cell(r, cmap["severity"] + 1)
-            tone = SEVERITY_CHIP.get(cr.clean_label(str(sc.value)))
+            tone = severity_tone(str(sc.value))
             if tone:
                 sc.fill = PatternFill("solid", fgColor=XL_SEVERITY[tone])
         if "confidence" in cmap:
@@ -153,7 +174,7 @@ def write_xlsx(path, header, rows, cmap, statuses, after, meta, pdf):
             if fill:
                 cc.fill = PatternFill("solid", fgColor=fill)
     widths = {"page": 9, "location": 22, "type": 22, "severity": 20, "quote": 48, "why": 48,
-              "confidence": 7, "related": 20, "evidence_check": 28}
+              "confidence": 7, "related": 20, "evidence_check": 28, "verdict": 10, "needed": 28}
     for role, i in cmap.items():
         ws.column_dimensions[ws.cell(1, i + 1).column_letter].width = widths.get(role, 14)
     ws.column_dimensions["A"].width = 7
@@ -192,12 +213,10 @@ def parse_args():
 
 
 def find_result(folder):
-    result = folder / "blue_result.md"
-    if not result.is_file() and (folder / "results" / "blue_result.md").is_file():
-        result = folder / "results" / "blue_result.md"  # runs made before the flat layout
-    if not result.is_file():
-        sys.exit(f"ERROR: {result} not found")
-    return result
+    try:
+        return find_result_file(folder)
+    except FileNotFoundError as err:
+        sys.exit(f"ERROR: {err}")
 
 
 def load_meta(folder):
@@ -216,7 +235,7 @@ def check_findings(rows, pages, cmap, width, doc):
         statuses.append(status or "-")
         if status:
             counts[status] += 1
-        key = re.match(r"(D[1-4]|확인필요|Needs check)?", f["type"].strip()).group(1) or f["type"].strip() or "?"
+        key = type_key(f)
         types[key] = types.get(key, 0) + 1
         cards.append(finding_card(n, f, quotes, errors, doc))
     return cards, counts, types, statuses
@@ -227,8 +246,8 @@ def check_md_row(cells, cmap, md_lines):
     value = {role: cr.cell(cells, cmap, role) for role in ("page", "type", "severity", "quote", "why", "confidence")}
     errors = [f"{name}이(가) 비어 있음" for name, role in
               (("유형", "type"), ("심각도", "severity"), ("확신", "confidence"),
-               ("이유(왜 결함인가)", "why"), ("인용한 원문", "quote")) if not value[role].strip()]
-    if value["severity"].strip() and cr.clean_label(value["severity"]) not in cr.SEVERITY:
+               ("이유(대응 근거·이유)", "why"), ("정확한 원문 인용", "quote")) if not value[role].strip()]
+    if value["severity"].strip() and not cr.severity_ok(value["severity"]):
         errors.append(f"심각도 '{value['severity']}'은(는) 허용된 값이 아님")
     if value["confidence"].strip() and cr.clean_label(value["confidence"]) not in cr.CONFIDENCE:
         errors.append(f"확신 '{value['confidence']}'은(는) 허용된 값이 아님")
@@ -253,7 +272,7 @@ def check_md_findings(rows, cmap, md_lines):
         statuses.append(status or "-")
         if status:
             counts[status] += 1
-        key = re.match(r"(D[1-4]|확인필요|Needs check)?", f["type"].strip()).group(1) or f["type"].strip() or "?"
+        key = type_key(f)
         types[key] = types.get(key, 0) + 1
         cards.append(finding_card(n, f, quotes, errors, None, md_lines))
     return cards, counts, types, statuses

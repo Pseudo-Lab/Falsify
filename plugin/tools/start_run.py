@@ -6,8 +6,8 @@ Run it from the workspace folder (the one that holds papers/ and runs/).
 
 papers/ may hold PDFs and Markdown papers (from the repo's tools/fetch_paper.py, or a
 tampered copy from tools/apply_patch.py). The paper's type picks the flow:
-  blue + pdf   our Blue prompt on the PDF
-  blue + md    the same prompt, with a note that the paper is Markdown (locations are line numbers)
+  blue + pdf   the team's common Blue prompt v6 (prompts/blue_v6.md), unchanged
+  blue + md    refused: the v6 prompt is written for PDFs only
   red  + pdf   the PDF Red pipeline (prompts/red.md)
   red  + md    the team's Red prompt (docs/prompts/red_제출.md): one defect of the given type,
                delivered as a diff plus a key JSON. The defect type is required.
@@ -32,7 +32,8 @@ MODES = ("blue", "red")
 TEAM_RED_PROMPT = REPO / "docs" / "prompts" / "red_제출.md"
 # Scripts a session runs by relative path (see templates/settings.json).
 SESSION_TOOLS = ["extract_pages.py", "render_pages.py", "mw_pvalues.py", "report_common.py",
-                 "red_report.py", "finish_run.py", "main_make_patch.py"]
+                 "red_report.py", "finish_run.py", "main_make_patch.py",
+                 "main_blue_csv.py", "funct_blue_findings.py", "check_result.py"]  # CSV at finish
 # The team's own tools that main_make_patch.py imports.
 TEAM_TOOLS = ["apply_patch.py", "_common.py"]
 
@@ -70,8 +71,8 @@ def paper_id(paper):
 
 
 def isolation_mode():
-    """lookups = only the reference/registry APIs (the standard); locked = an older workspace
-    with no web at all; none = no settings file."""
+    """locked = no web at all (the standard since Blue v6); lookups = an older workspace that
+    still allows the reference/registry APIs; none = no settings file."""
     settings = ROOT / ".claude" / "settings.json"
     if not settings.is_file():
         return "none"
@@ -103,10 +104,7 @@ def team_red_block(defect_type, pid):
 def prompt_part_names(mode, kind, isolation):
     if mode == "red":
         return ["red_md.md"] if kind == "md" else ["red.md"]
-    names = ["blue_task.md", "blue_rules.md"]
-    if kind == "md":
-        names.insert(0, "blue_md_note.md")
-    return names
+    return ["blue_v6.md"]
 
 
 def build_prompt(mode, kind, isolation, defect_type, pid):
@@ -160,6 +158,11 @@ def require_workspace():
     if not (ROOT / "papers").is_dir():
         sys.exit(f"ERROR: {ROOT} has no papers/ folder. Start the session in a Falsify "
                  "workspace, or create one with /falsify:setup.")
+
+
+def require_pdf_for_blue(mode, kind):
+    if mode == "blue" and kind != "pdf":
+        sys.exit("ERROR: Blue v6 프롬프트는 PDF 논문 전용입니다. papers/에 PDF를 넣고 다시 실행하세요.")
 
 
 def require_defect_type(mode, kind, defect_type):
@@ -236,10 +239,12 @@ def print_start(meta, prompt):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # ERROR messages may be Korean
     mode, query, defect_type = parse_args()
     require_workspace()
     paper = find_paper(query)
     kind, isolation = paper_kind(paper), isolation_mode()
+    require_pdf_for_blue(mode, kind)
     require_defect_type(mode, kind, defect_type)
     prompt, part_hashes = build_prompt(mode, kind, isolation, defect_type, paper_id(paper))
     sync_tools()

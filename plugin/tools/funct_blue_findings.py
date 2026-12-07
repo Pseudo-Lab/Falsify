@@ -1,21 +1,23 @@
 """Load the findings table of a Blue result into a list of dicts.
 
-Parsing is shared with check_result.py, so the Korean and English tables both work.
+Parsing is shared with check_result.py, so the v6 table and the older tables all work.
 """
 from pathlib import Path
 
 import check_result as cr
 
-FINDING_FIELDS = ["page", "location", "type", "severity", "quote", "why", "confidence"]
+FINDING_FIELDS = ["page", "location", "type", "verdict", "severity", "quote", "why", "confidence", "needed"]
+# The v6 prompt saves Blue_v6_결과.md; runs made before v6 have blue_result.md
+# (at the top of the run folder, or in results/ for the oldest ones).
+RESULT_NAMES = ["Blue_v6_결과.md", "blue_result.md", "results/blue_result.md"]
 
 
 def find_result_file(run_folder):
-    """blue_result.md at the top of the run folder, or results/ in older runs."""
     run_folder = Path(run_folder)
-    for candidate in (run_folder / "blue_result.md", run_folder / "results" / "blue_result.md"):
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"no blue_result.md in {run_folder}")
+    for name in RESULT_NAMES:
+        if (run_folder / name).is_file():
+            return run_folder / name
+    raise FileNotFoundError(f"no result file ({', '.join(RESULT_NAMES)}) in {run_folder}")
 
 
 def load_blue_findings(result_file):

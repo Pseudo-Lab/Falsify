@@ -7,6 +7,7 @@
     "deny": [
       "Bash(git push:*)",
       "WebSearch",
+      "WebFetch",
       "Bash(curl:*)",
       "Bash(wget:*)",
       "Bash(ssh:*)",
@@ -48,13 +49,7 @@
       "Bash(python tools/render_pages.py:*)",
       "Bash(python tools/mw_pvalues.py:*)",
       "Bash(python tools/red_report.py:*)",
-      "Bash(python tools/main_make_patch.py:*)",
-      "WebFetch(domain:api.crossref.org)",
-      "WebFetch(domain:api.datacite.org)",
-      "WebFetch(domain:pubmed.ncbi.nlm.nih.gov)",
-      "WebFetch(domain:eutils.ncbi.nlm.nih.gov)",
-      "WebFetch(domain:drks.de)",
-      "WebFetch(domain:clinicaltrials.gov)"
+      "Bash(python tools/main_make_patch.py:*)"
     ]
   },
   "enableAllProjectMcpServers": false

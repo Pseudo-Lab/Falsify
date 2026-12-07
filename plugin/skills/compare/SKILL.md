@@ -21,7 +21,7 @@ You are comparing a finished Blue run with its answer key. This is not a blind s
 - Work from the key's own definitions: its list of planted defects, its acceptance criteria per defect, and any lists of original-paper discrepancies or deliberate traps. Do not invent criteria the key does not state.
 - A Blue row matches a planted defect when it points at the same sentence, number or reference entry **and** describes the same problem. Same page or same type alone is not a match.
 - One planted defect can be matched by at most one Blue row; if several rows report it, name them all in that defect's line.
-- Keep three outcomes apart: flagged as a defect, flagged as `확인필요`, not reported. Do not decide for the human whether a `확인필요` row counts.
+- Keep three outcomes apart: flagged as a defect, flagged as `확인필요`, not reported. Do not decide for the human whether a `확인필요` row counts. In a v6 result (`Blue_v6_결과.md`, first column `ID`) the `판정` column decides this: `아님` = flagged as a defect, `확인필요` = flagged as `확인필요`; the `유형` column holds the defect type (D1–D4 or a named type) for both. In older results, `확인필요` appears in the `유형` column instead.
 - Quote only what is in the two documents. Do not use outside knowledge about the paper and do not look anything up.
 - No scores: no recall, precision, points or grades. Counts of the three outcomes are fine.
 
