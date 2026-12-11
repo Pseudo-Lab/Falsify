@@ -923,6 +923,7 @@
         restored = true;
         if (active) Object.assign(active, { authExpired: false, failed: false, retryCount: 0, message: '' });
         paint();
+        if (isConnected()) emitSyncEvent({ status: 'connected' });
         if (active && isConnected() && (active.opened || readRecord(active.sourceSha256, currentSyncBase())?.dirty)) {
           touchedInSession.add(active.sourceSha256);
           void syncPaper(active, { includeArtifactIfEdited: true });
@@ -966,6 +967,7 @@
       if (destroyed) return;
       restored = true;
       paint();
+      if (isConnected()) emitSyncEvent({ status: 'connected' });
       if (!active || !isConnected()) return;
       const rec = readRecord(active.sourceSha256, currentSyncBase());
       const shouldSync = active.pendingSyncOnRestore || active.pendingLinkRefresh || Boolean(rec?.dirty);

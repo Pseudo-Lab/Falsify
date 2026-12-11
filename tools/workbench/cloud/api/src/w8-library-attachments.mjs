@@ -12,14 +12,18 @@ import {
 import { paperSyncConfig } from './w8-paper-sync.mjs';
 
 const CURSOR_PURPOSE = 'falsify.w8-library-attachments.cursor.v1';
+const PROMPT_CURSOR_PURPOSE = 'falsify.w8-blue-prompts.cursor.v1';
 const ATTACHMENT_ID = /^(?:att)?([0-9]{1,20})$/;
 const UPSTREAM_CURSOR = /^[A-Za-z0-9_=-]{1,512}$/;
 const CLIENT_CURSOR = /^[A-Za-z0-9_-]{1,2048}$/;
 const UNSAFE_SINGLELINE = /[\u0000-\u001f\u007f]/;
 const PDF_MAGIC = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
+const PROMPT_MEDIA_TYPES = new Set(['text/plain', 'text/markdown']);
+const PROMPT_EXTENSION = /\.(?:txt|md)$/i;
 const MAX_SEALED = 8192;
 const MAX_TITLE_CHARS = 500;
 const PAGE_LIMIT = 25;
+export const MAX_BLUE_PROMPT_BYTES = 64 * 1024;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -134,10 +138,10 @@ function parseQueryParams(url) {
   return { mode: 'list', cursor: cursors.length === 1 ? cursors[0] : null };
 }
 
-async function openListCursor(cursor, key, cloudId, parentPageId) {
+async function openListCursor(cursor, key, cloudId, parentPageId, purpose = CURSOR_PURPOSE) {
   if (cursor === null) return null;
   if (!CLIENT_CURSOR.test(cursor)) fail(400, 'invalid_cursor');
-  const opened = await openSealed(key, CURSOR_PURPOSE, cursor);
+  const opened = await openSealed(key, purpose, cursor);
   const valid = opened &&
     opened.cloudId === cloudId &&
     opened.parent === parentPageId &&
@@ -185,11 +189,27 @@ function listAttachmentEntry(item, parentPageId, pageUrl) {
   return title ? { attachmentId: id, pageId: parentPageId, title, pageUrl } : null;
 }
 
-async function listLibraryAttachments(ctx, session, cfg, key, cursor) {
-  const upstreamCursor = await openListCursor(cursor, key, session.cloudId, cfg.parentPageId);
+function promptDisplayLabel(title) {
+  return title.replace(PROMPT_EXTENSION, '').trim() || title;
+}
+
+function listPromptEntry(item, parentPageId, pageUrl) {
+  if (!item || typeof item !== 'object') return null;
+  const id = typeof item.id === 'string' || typeof item.id === 'number' ? String(item.id) : '';
+  if (!ATTACHMENT_ID.test(id)) return null;
+  if (item.status !== undefined && item.status !== 'current') return null;
+  if (!isDirectRootContainer(item, parentPageId, false)) return null;
+  if (!PROMPT_MEDIA_TYPES.has(baseMediaType(item.mediaType))) return null;
+  const title = validTitle(item.title);
+  if (!title || !PROMPT_EXTENSION.test(title)) return null;
+  return { attachmentId: id, pageId: parentPageId, title, label: promptDisplayLabel(title), pageUrl };
+}
+
+async function listRootAttachmentsByMedia(ctx, session, cfg, key, cursor, spec) {
+  const upstreamCursor = await openListCursor(cursor, key, session.cloudId, cfg.parentPageId, spec.purpose);
   const rootPage = await confluenceInternal.confine(ctx.fetchImpl, session.accessToken, session.cloudId, cfg.parentPageId);
   const base = confluenceInternal.cloudBase(session.cloudId);
-  const query = `limit=${PAGE_LIMIT}&status=current&mediaType=${encodeURIComponent('application/pdf')}` +
+  const query = `limit=${PAGE_LIMIT}&status=current&mediaType=${encodeURIComponent(spec.mediaType)}` +
     (upstreamCursor ? `&cursor=${encodeURIComponent(upstreamCursor)}` : '');
   const response = await confluenceInternal.callUpstream(
     ctx.fetchImpl,
@@ -201,11 +221,11 @@ async function listLibraryAttachments(ctx, session, cfg, key, cursor) {
   const results = Array.isArray(payload?.results) ? payload.results : null;
   if (!results || results.length > PAGE_LIMIT) fail(502, 'upstream_invalid');
   const pageUrl = rootPageUrl(rootPage, cfg.parentPageId);
-  const items = results.map(item => listAttachmentEntry(item, cfg.parentPageId, pageUrl)).filter(Boolean);
+  const items = results.map(item => spec.mapEntry(item, cfg.parentPageId, pageUrl)).filter(Boolean);
   const nextRaw = cursorFromNext(payload?._links?.next, session.cloudId, cfg.parentPageId);
   const nextCursor = nextRaw
-    ? await confluenceInternal.seal(key, CURSOR_PURPOSE, {
-      purpose: CURSOR_PURPOSE,
+    ? await confluenceInternal.seal(key, spec.purpose, {
+      purpose: spec.purpose,
       cloudId: session.cloudId,
       parent: cfg.parentPageId,
       cursor: nextRaw,
@@ -213,6 +233,22 @@ async function listLibraryAttachments(ctx, session, cfg, key, cursor) {
     : null;
   if (nextCursor && !CLIENT_CURSOR.test(nextCursor)) fail(502, 'upstream_invalid');
   return json(200, { items, nextCursor });
+}
+
+function listLibraryAttachments(ctx, session, cfg, key, cursor) {
+  return listRootAttachmentsByMedia(ctx, session, cfg, key, cursor, {
+    purpose: CURSOR_PURPOSE,
+    mediaType: 'application/pdf',
+    mapEntry: listAttachmentEntry,
+  });
+}
+
+function listBluePrompts(ctx, session, cfg, key, cursor) {
+  return listRootAttachmentsByMedia(ctx, session, cfg, key, cursor, {
+    purpose: PROMPT_CURSOR_PURPOSE,
+    mediaType: 'text/plain',
+    mapEntry: listPromptEntry,
+  });
 }
 
 async function fetchAttachmentMetadataOnce(ctx, base, token, id) {
@@ -255,6 +291,18 @@ function assertRootPdfMetadata(meta, parsedId, parentPageId, maxBytes) {
   return String(meta.id);
 }
 
+function assertRootPromptMetadata(meta, parsedId, parentPageId) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) fail(502, 'upstream_invalid');
+  if (!sameAttachmentDigits(meta.id, parsedId.digits)) fail(502, 'upstream_invalid');
+  if (meta.status !== undefined && meta.status !== 'current') fail(404, 'not_found');
+  if (!isDirectRootContainer(meta, parentPageId, true)) fail(404, 'not_found');
+  if (!PROMPT_MEDIA_TYPES.has(baseMediaType(meta.mediaType))) fail(404, 'not_found');
+  const title = validTitle(meta.title);
+  if (!title || !PROMPT_EXTENSION.test(title)) fail(404, 'not_found');
+  assertAttachmentSize(meta, MAX_BLUE_PROMPT_BYTES);
+  return { id: String(meta.id), title };
+}
+
 function downloadAttachmentOnce(ctx, base, session, pageId, attId, maxBytes) {
   const startUrl = `${base}/wiki/rest/api/content/${pageId}/child/attachment/${attId}/download`;
   return confluenceInternal.downloadAttachment(
@@ -269,7 +317,7 @@ function downloadAttachmentOnce(ctx, base, session, pageId, attId, maxBytes) {
   );
 }
 
-async function downloadPdfBytes(ctx, base, session, pageId, metaId, maxBytes) {
+async function downloadAttachmentBytes(ctx, base, session, pageId, metaId, maxBytes) {
   let dl = await downloadAttachmentOnce(ctx, base, session, pageId, metaId, maxBytes);
   if (dl.status === 400 || dl.status === 404) {
     dl = await downloadAttachmentOnce(ctx, base, session, pageId, alternateAttachmentId(metaId), maxBytes);
@@ -279,8 +327,22 @@ async function downloadPdfBytes(ctx, base, session, pageId, metaId, maxBytes) {
   if (dl.status < 200 || dl.status >= 300) fail(502, 'upstream_unavailable');
   const bytes = await confluenceInternal.readBounded(dl, maxBytes);
   if (!bytes) fail(413, 'payload_too_large');
+  return bytes;
+}
+
+async function downloadPdfBytes(ctx, base, session, pageId, metaId, maxBytes) {
+  const bytes = await downloadAttachmentBytes(ctx, base, session, pageId, metaId, maxBytes);
   if (!hasPdfMagic(bytes)) fail(502, 'upstream_invalid');
   return bytes;
+}
+
+function decodePromptText(bytes) {
+  if (hasPdfMagic(bytes)) fail(502, 'upstream_invalid');
+  let raw;
+  try { raw = decoder.decode(bytes); } catch { fail(502, 'upstream_invalid'); }
+  const text = raw.replace(/^\uFEFF/, '').trim();
+  if (!text || text.includes('\u0000') || text.includes('%PDF-')) fail(502, 'upstream_invalid');
+  return text;
 }
 
 function pdfBinaryResponse(bytes) {
@@ -309,16 +371,47 @@ async function downloadLibraryAttachment(ctx, session, cfg, rawAttachmentId) {
   return pdfBinaryResponse(bytes);
 }
 
-export async function handleW8LibraryAttachments(ctx, session) {
+async function downloadBluePrompt(ctx, session, cfg, rawAttachmentId) {
+  const parsedId = parseAttachmentId(rawAttachmentId);
+  await confluenceInternal.confine(ctx.fetchImpl, session.accessToken, session.cloudId, cfg.parentPageId);
+  const base = confluenceInternal.cloudBase(session.cloudId);
+  const meta = await fetchAttachmentMetadata(ctx, base, session, parsedId);
+  const verified = assertRootPromptMetadata(meta, parsedId, cfg.parentPageId);
+  const bytes = await downloadAttachmentBytes(ctx, base, session, cfg.parentPageId, verified.id, MAX_BLUE_PROMPT_BYTES);
+  const text = decodePromptText(bytes);
+  return json(200, {
+    attachmentId: verified.id,
+    title: verified.title,
+    label: promptDisplayLabel(verified.title),
+    text,
+  }, {
+    'X-Robots-Tag': 'noindex, nofollow, noarchive',
+    'Referrer-Policy': 'no-referrer',
+  });
+}
+
+async function requireAttachmentsContext(ctx, session) {
   if (!session || typeof session.accessToken !== 'string' || typeof session.cloudId !== 'string') {
     fail(401, 'unauthorized');
   }
   const cfg = paperSyncConfig(ctx.env);
   const key = await confluenceInternal.aesKey(ctx.env);
   if (!cfg.configured || !key) fail(503, 'not_configured');
-  const query = parseQueryParams(ctx.url);
+  return { cfg, key, query: parseQueryParams(ctx.url) };
+}
+
+export async function handleW8LibraryAttachments(ctx, session) {
+  const { cfg, key, query } = await requireAttachmentsContext(ctx, session);
   if (query.mode === 'download') {
     return downloadLibraryAttachment(ctx, session, cfg, query.attachmentId);
   }
   return listLibraryAttachments(ctx, session, cfg, key, query.cursor);
+}
+
+export async function handleW8BluePrompts(ctx, session) {
+  const { cfg, key, query } = await requireAttachmentsContext(ctx, session);
+  if (query.mode === 'download') {
+    return downloadBluePrompt(ctx, session, cfg, query.attachmentId);
+  }
+  return listBluePrompts(ctx, session, cfg, key, query.cursor);
 }

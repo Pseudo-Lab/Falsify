@@ -6,7 +6,7 @@ import worker from '../src/index.js';
 import { handleConfluence, matchConfluence, SESSION_HEADER, MAX_ARCHIVE_BYTES } from '../src/confluence.mjs';
 import { handleW8, matchW8 } from '../src/w8-team.mjs';
 import { W8_DEFAULT_LIBRARY_PARENT_ID } from '../src/w8-paper-sync.mjs';
-import { handleW8LibraryAttachments, MAX_LIBRARY_PDF_BYTES } from '../src/w8-library-attachments.mjs';
+import { handleW8LibraryAttachments, handleW8BluePrompts, MAX_LIBRARY_PDF_BYTES, MAX_BLUE_PROMPT_BYTES } from '../src/w8-library-attachments.mjs';
 
 const CLOUD = '33333333-3333-3333-3333-333333333333';
 const LEGACY_PARENT = '8355842';
@@ -292,11 +292,12 @@ async function callEndpoint(path, { method = 'GET', token, env, fetchImpl, now =
   const headers = { Origin: ORIGIN };
   if (token) headers.Authorization = `Bearer ${token}`;
   const req = new Request(`https://worker.example${path}`, { method, headers });
+  const parsed = new URL(req.url);
   return handleW8({
     request: req,
     env,
-    url: new URL(req.url),
-    match: matchW8('/v1/w8/paper-attachments'),
+    url: parsed,
+    match: matchW8(parsed.pathname),
     settings: { origins: new Set([ORIGIN]) },
     fetchImpl,
     now: () => now,
@@ -793,6 +794,135 @@ describe('W8 library PDF attachments (/v1/w8/paper-attachments)', () => {
         method: 'GET',
         headers: { Origin: ORIGIN },
       }),
+      env,
+    );
+    assert.equal(unauth.status, 401);
+    assert.equal(unauth.headers.get('Access-Control-Allow-Origin'), ORIGIN);
+  });
+});
+
+describe('W8 weekly BLUE prompts (/v1/w8/blue-prompts)', () => {
+  const PROMPT_TEXT = '\uFEFF# Synthetic Weekly BLUE Harness\nCheck numbers and tables independently.\n';
+  const PROMPT_BYTES = Buffer.from(PROMPT_TEXT, 'utf8');
+
+  test('lists only current .txt/.md prompts on library root without polluting PDF attachments', async () => {
+    const env = baseEnv();
+    const mock = createMockConfluence({
+      rootId: LIBRARY_ROOT,
+      attachments: [
+        { id: 'att701', pageId: LIBRARY_ROOT, status: 'current', title: '8주차 BLUE 하네스 · 공통 v6.txt', mediaType: 'text/plain', fileSize: PROMPT_BYTES.byteLength },
+        { id: 'att702', pageId: LIBRARY_ROOT, status: 'current', title: '3주차 BLUE 하네스 · 기본 판정.md', mediaType: 'text/markdown; charset=utf-8', fileSize: 200 },
+        { id: 'att703', pageId: LIBRARY_ROOT, status: 'current', title: 'paper.pdf', mediaType: 'application/pdf', fileSize: PDF_A.byteLength },
+        { id: 'att704', pageId: LIBRARY_ROOT, status: 'current', title: 'notes.html', mediaType: 'text/html', fileSize: 100 },
+        { id: 'att705', pageId: LIBRARY_ROOT, status: 'current', title: 'no-ext', mediaType: 'text/plain', fileSize: 50 },
+        { id: 'att706', pageId: CHILD_PAGE, status: 'current', title: 'child.txt', mediaType: 'text/plain', fileSize: 50 },
+        { id: 'att707', pageId: LIBRARY_ROOT, status: 'trashed', title: 'old.txt', mediaType: 'text/plain', fileSize: 50 },
+      ],
+    });
+    const session = await mintSession(env, mock.fetchImpl);
+    mock.calls.length = 0;
+
+    const promptRes = await callEndpoint('/v1/w8/blue-prompts', { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(promptRes.status, 200);
+    assert.equal(promptRes.headers.get('Cache-Control'), 'no-store');
+    const promptBody = await promptRes.json();
+    assert.deepEqual(promptBody.items, [
+      {
+        attachmentId: 'att701',
+        pageId: LIBRARY_ROOT,
+        title: '8주차 BLUE 하네스 · 공통 v6.txt',
+        label: '8주차 BLUE 하네스 · 공통 v6',
+        pageUrl: `${SITE}/wiki/spaces/Falsify/pages/${LIBRARY_ROOT}/Paper+Library`,
+      },
+      {
+        attachmentId: 'att702',
+        pageId: LIBRARY_ROOT,
+        title: '3주차 BLUE 하네스 · 기본 판정.md',
+        label: '3주차 BLUE 하네스 · 기본 판정',
+        pageUrl: `${SITE}/wiki/spaces/Falsify/pages/${LIBRARY_ROOT}/Paper+Library`,
+      },
+    ]);
+
+    const pdfRes = await callEndpoint('/v1/w8/paper-attachments', { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(pdfRes.status, 200);
+    const pdfBody = await pdfRes.json();
+    assert.deepEqual(pdfBody.items.map(i => i.attachmentId), ['att703']);
+  });
+
+  test('downloads UTF-8 prompt text safely and rejects PDF, oversized, binary, cross-root, and cross-purpose cursors', async () => {
+    const env = baseEnv();
+    const bigBytes = Buffer.alloc(MAX_BLUE_PROMPT_BYTES + 1, 0x41);
+    const badUtf8 = Buffer.from([0xff, 0xfe, 0xfd]);
+    const mock = createMockConfluence({
+      rootId: LIBRARY_ROOT,
+      attachments: [
+        { id: 'att801', pageId: LIBRARY_ROOT, status: 'current', title: '8주차 BLUE 하네스 · 공통 v6.txt', mediaType: 'text/plain', fileSize: PROMPT_BYTES.byteLength },
+        { id: 'att802', pageId: LIBRARY_ROOT, status: 'current', title: 'paper.pdf', mediaType: 'application/pdf', fileSize: PDF_A.byteLength },
+        { id: 'att803', pageId: LIBRARY_ROOT, status: 'current', title: 'huge.txt', mediaType: 'text/plain', fileSize: bigBytes.byteLength },
+        { id: 'att804', pageId: LIBRARY_ROOT, status: 'current', title: 'bad.txt', mediaType: 'text/plain', fileSize: badUtf8.byteLength },
+        { id: 'att805', pageId: CHILD_PAGE, status: 'current', title: 'child.txt', mediaType: 'text/plain', fileSize: 20 },
+      ],
+      downloadRedirectByKey: {
+        [`${LIBRARY_ROOT}:att801`]: MEDIA_URL,
+      },
+      downloadDirectByKey: {
+        [`${LIBRARY_ROOT}:att804`]: { bytes: badUtf8, contentType: 'text/plain' },
+      },
+      mediaFiles: {
+        [MEDIA_URL]: { bytes: PROMPT_BYTES, contentType: 'text/plain; charset=utf-8' },
+      },
+      listPages: {
+        '': {
+          results: [{ id: 'att801', pageId: LIBRARY_ROOT, status: 'current', title: '8주차 BLUE 하네스 · 공통 v6.txt', mediaType: 'text/plain' }],
+          _links: { next: `/ex/confluence/${CLOUD}/wiki/api/v2/pages/${LIBRARY_ROOT}/attachments?cursor=nextPromptCur` },
+        },
+        nextPromptCur: { results: [] },
+      },
+    });
+    const session = await mintSession(env, mock.fetchImpl);
+    mock.calls.length = 0;
+
+    const okRes = await callEndpoint('/v1/w8/blue-prompts?attachmentId=att801', { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('X-Robots-Tag'), 'noindex, nofollow, noarchive');
+    assert.equal(okRes.headers.get('Cache-Control'), 'no-store');
+    const data = await okRes.json();
+    assert.equal(data.attachmentId, 'att801');
+    assert.equal(data.label, '8주차 BLUE 하네스 · 공통 v6');
+    assert.equal(data.text, '# Synthetic Weekly BLUE Harness\nCheck numbers and tables independently.');
+    const mediaCall = mock.calls.find(c => c.host === 'api.media.atlassian.com');
+    assert.ok(mediaCall);
+    assert.equal(mediaCall.hasAuthorization, false);
+
+    assert.equal((await callEndpoint('/v1/w8/blue-prompts?attachmentId=att802', { env, token: session, fetchImpl: mock.fetchImpl })).status, 404);
+    assert.equal((await callEndpoint('/v1/w8/blue-prompts?attachmentId=att803', { env, token: session, fetchImpl: mock.fetchImpl })).status, 413);
+    assert.equal((await callEndpoint('/v1/w8/blue-prompts?attachmentId=att804', { env, token: session, fetchImpl: mock.fetchImpl })).status, 502);
+    assert.equal((await callEndpoint('/v1/w8/blue-prompts?attachmentId=att805', { env, token: session, fetchImpl: mock.fetchImpl })).status, 404);
+
+    // Prompt cursor cannot be replayed against PDF attachments endpoint
+    const p1 = await (await callEndpoint('/v1/w8/blue-prompts', { env, token: session, fetchImpl: mock.fetchImpl })).json();
+    assert.ok(p1.nextCursor);
+    const replay = await callEndpoint(`/v1/w8/paper-attachments?cursor=${encodeURIComponent(p1.nextCursor)}`, { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(replay.status, 400);
+    assert.equal((await replay.json()).error.code, 'invalid_cursor');
+
+    await assert.rejects(
+      handleW8BluePrompts({ env, url: new URL('https://worker.example/v1/w8/blue-prompts'), fetchImpl: mock.fetchImpl }, null),
+      err => err.status === 401 && err.code === 'unauthorized',
+    );
+  });
+
+  test('worker fetch routes GET and OPTIONS /v1/w8/blue-prompts with strict CORS', async () => {
+    const env = baseEnv();
+    const preflight = await worker.fetch(
+      new Request('https://worker.example/v1/w8/blue-prompts', { method: 'OPTIONS', headers: { Origin: ORIGIN } }),
+      env,
+    );
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), ORIGIN);
+
+    const unauth = await worker.fetch(
+      new Request('https://worker.example/v1/w8/blue-prompts', { method: 'GET', headers: { Origin: ORIGIN } }),
       env,
     );
     assert.equal(unauth.status, 401);

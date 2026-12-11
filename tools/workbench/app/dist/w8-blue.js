@@ -653,6 +653,31 @@
     const isJsonLike = /\.json$/i.test(fileName || '') || trimmed.startsWith('{');
     return isJsonLike ? tryParseTeamPromptJson(trimmed, def) : def;
   }
+  function promptWeekRank(label){
+    const m = /^(\d+)\s*주차/.exec(String(label || '').trim());
+    return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+  }
+  function compareTeamPrompts(a, b){
+    const diff = promptWeekRank(a.label) - promptWeekRank(b.label);
+    return diff !== 0 ? diff : a.label.localeCompare(b.label, 'ko');
+  }
+  function sanitizeTeamPromptItem(raw){
+    if(!isObj(raw)) return null;
+    const id = typeof raw.attachmentId === 'string' || typeof raw.attachmentId === 'number' ? String(raw.attachmentId).trim() : '';
+    if(!/^(?:att)?\d{1,20}$/.test(id)) return null;
+    const title = safeName(raw.title || raw.label, 160);
+    const label = safeName(raw.label || fileStem(title), 160);
+    return label ? { attachmentId: id, title: title || label, label } : null;
+  }
+  function isTeamAuthError(err){
+    const code = err?.errorCode || err?.code || '';
+    return err?.status === 401 || code === 'unauthorized' || code === 'session_expired' || code === 'auth_required';
+  }
+  function resolveTeamPromptBase(paperSync, team){
+    const fromSync = parseBase(paperSync?.state?.()?.syncBase || '', true);
+    if(fromSync) return fromSync;
+    return parseBase(team?.status?.()?.authBase || '', true);
+  }
   function formatJobProgress(job){
     const p = isObj(job.progress) ? job.progress : {};
     const done = Number.isFinite(Number(p.completedCalls)) ? Math.floor(Number(p.completedCalls)) : null;
@@ -715,7 +740,9 @@
       promptApiFn: () => pick(options.promptInstructions, root.FalsifyPromptInstructions) || null,
       importApiFn: () => pick(options.importModule, root.FalsifyImport) || null,
       paperLinksFn: () => pick(options.paperLinks, root.FalsifyW8PaperLinks) || null,
-      archiveFn: () => pick(options.archive, root.FalsifyW8Archive) || null
+      archiveFn: () => pick(options.archive, root.FalsifyW8Archive) || null,
+      teamFn: () => pick(options.team, root.FalsifyW8Team) || null,
+      paperSyncFn: () => pick(options.paperSync, root.FalsifyW8Sync) || null
     };
   }
   function resolveDeps(host, options){
@@ -759,6 +786,11 @@
       condition: 'P0',
       privatePrompt: false,
       teamPromptFile: null,
+      teamPrompts: [],
+      teamPromptCache: new Map(),
+      teamPromptGen: 0,
+      teamPromptLoadGen: 0,
+      teamPromptLoading: false,
       savedPrompts: [],
       externalModel: '',
       externalStatus: '',
@@ -909,7 +941,113 @@
       }
       return null;
     }
+    function teamPromptBaseOpts(){
+      const b = resolveTeamPromptBase(d.paperSyncFn(), d.teamFn());
+      return b ? { base: b } : {};
+    }
+    function teamPromptsConnected(){
+      const team = d.teamFn();
+      return !!(team && typeof team.listBluePrompts === 'function' && (!team.isConnected || team.isConnected()));
+    }
+    function clearTeamPrompts(){
+      st.teamPromptLoadGen++;
+      st.teamPromptGen++;
+      st.teamPromptLoading = false;
+      st.teamPrompts = [];
+      st.teamPromptCache.clear();
+      if(st.promptSource.startsWith('team-prompt:')){
+        applyPromptSelection('preset:p0');
+        if(nodes.promptFeedback) nodes.promptFeedback.textContent = '';
+        return;
+      }
+      renderPromptOptions();
+      render();
+    }
+    async function collectTeamPrompts(team, baseOpts){
+      const byId = new Map();
+      let cursor = '';
+      for(let page = 0; page < 4; page++){
+        const res = await team.listBluePrompts(cursor ? Object.assign({ cursor }, baseOpts) : baseOpts);
+        const rows = Array.isArray(res?.items) ? res.items : [];
+        for(const raw of rows){
+          const item = sanitizeTeamPromptItem(raw);
+          if(item && !byId.has(item.attachmentId)) byId.set(item.attachmentId, item);
+        }
+        cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : '';
+        if(!cursor) break;
+      }
+      return [...byId.values()].sort(compareTeamPrompts);
+    }
+    async function refreshTeamPrompts(){
+      const team = d.teamFn();
+      if(!team || typeof team.listBluePrompts !== 'function') return;
+      if(!teamPromptsConnected()){ clearTeamPrompts(); return; }
+      const gen = ++st.teamPromptLoadGen;
+      try{
+        const items = await collectTeamPrompts(team, teamPromptBaseOpts());
+        if(st.destroyed || gen !== st.teamPromptLoadGen || !teamPromptsConnected()) return;
+        st.teamPrompts = items;
+        renderPromptOptions();
+      }catch(err){
+        if(st.destroyed || gen !== st.teamPromptLoadGen) return;
+        if(isTeamAuthError(err)) clearTeamPrompts();
+      }
+    }
+    async function bootstrapTeamPrompts(){
+      const team = d.teamFn();
+      if(!team || typeof team.listBluePrompts !== 'function') return;
+      const sync = d.paperSyncFn();
+      if(sync?.ready?.then) await sync.ready.catch(() => {});
+      else if(typeof team.restoreSession === 'function') await team.restoreSession().catch(() => {});
+      if(!st.destroyed) await refreshTeamPrompts();
+    }
+    function applyLoadedTeamPrompt(item, loaded){
+      st.teamPromptLoading = false;
+      st.promptText = loaded.text;
+      st.promptFormat = loaded.format || '';
+      st.promptLabel = item.label;
+      st.condition = item.label;
+      st.privatePrompt = true;
+      if(nodes.promptText) nodes.promptText.value = st.promptText;
+      if(nodes.conditionInput) nodes.conditionInput.value = st.condition;
+      if(nodes.promptFeedback) nodes.promptFeedback.textContent = '「' + item.label + '」을 불러왔습니다 (메모리에만 유지).';
+      renderPromptOptions();
+      render();
+    }
+    async function selectTeamPrompt(attachmentId){
+      const item = st.teamPrompts.find(x => x.attachmentId === attachmentId);
+      const team = d.teamFn();
+      if(!item || !team || typeof team.getBluePrompt !== 'function'){ applyPromptSelection('preset:p0'); return; }
+      const myGen = ++st.teamPromptGen;
+      st.promptSource = 'team-prompt:' + attachmentId;
+      const cached = st.teamPromptCache.get(attachmentId);
+      if(cached){ applyLoadedTeamPrompt(item, cached); return; }
+      st.teamPromptLoading = true;
+      if(nodes.promptFeedback) nodes.promptFeedback.textContent = '「' + item.label + '」 불러오는 중…';
+      renderPromptOptions();
+      render();
+      try{
+        const res = await team.getBluePrompt(attachmentId, teamPromptBaseOpts());
+        if(st.destroyed || myGen !== st.teamPromptGen || st.promptSource !== 'team-prompt:' + attachmentId) return;
+        const loaded = parseTeamPromptText(res?.text, res?.title || item.title);
+        st.teamPromptCache.set(attachmentId, loaded);
+        applyLoadedTeamPrompt(item, loaded);
+      }catch(err){
+        if(st.destroyed || myGen !== st.teamPromptGen) return;
+        st.teamPromptLoading = false;
+        if(isTeamAuthError(err)){ clearTeamPrompts(); return; }
+        if(nodes.promptFeedback) nodes.promptFeedback.textContent = '주차별 BLUE 하네스를 불러오지 못했습니다. 다시 선택하거나 파일로 불러와 주세요.';
+        renderPromptOptions();
+        render();
+      }
+    }
     function applyPromptSelection(sourceId){
+      if(sourceId.startsWith('team-prompt:')){
+        void selectTeamPrompt(sourceId.slice('team-prompt:'.length));
+        return;
+      }
+      st.teamPromptGen++;
+      st.teamPromptLoading = false;
       st.promptSource = sourceId;
       const choice = resolvePromptChoice(sourceId);
       if(choice){
@@ -939,7 +1077,8 @@
     }
     function editPromptText(){
       st.promptText = nodes.promptText.value;
-      if(st.promptSource !== 'team-file' && st.promptSource !== 'custom'){
+      const isPrivateSource = st.promptSource === 'team-file' || st.promptSource.startsWith('team-prompt:');
+      if(!isPrivateSource && st.promptSource !== 'custom'){
         st.promptSource = 'custom';
         st.promptLabel = CUSTOM_PROMPT_LABEL;
         renderPromptOptions();
@@ -949,6 +1088,7 @@
       renderExternalControls();
     }
     function savePromptVersion(){
+      if(st.privatePrompt) return;
       const name = cleanStr(nodes.promptName.value);
       if(!name){
         nodes.promptFeedback.textContent = '저장할 프롬프트 이름을 입력하세요.';
@@ -1934,6 +2074,7 @@
         createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 2단계)' }),
         createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 표·그림 근거)' })
       );
+      appendOptionGroup(nodes.promptSelect, '주차별 BLUE 하네스', st.teamPrompts, p => ({ value: 'team-prompt:' + p.attachmentId, text: p.label }));
       if(st.promptSource === 'custom') nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'custom', textContent: CUSTOM_PROMPT_LABEL }));
       if(st.teamPromptFile){
         nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'team-file', textContent: 'W8 팀 프롬프트 · ' + st.teamPromptFile.name }));
@@ -1941,7 +2082,11 @@
       appendOptionGroup(nodes.promptSelect, '저장한 BLUE 지시문', st.savedPrompts, v => ({ value: 'saved:' + v.id, text: v.name || '저장 지시문' }));
       nodes.promptSelect.value = st.promptSource;
       nodes.promptDeleteBtn.hidden = !st.promptSource.startsWith('saved:');
-      nodes.promptSaveBtn.disabled = st.privatePrompt;
+      nodes.promptSaveBtn.disabled = st.privatePrompt || st.teamPromptLoading;
+      if(nodes.promptTeamHint){
+        const hasTeamApi = typeof d.teamFn()?.listBluePrompts === 'function';
+        nodes.promptTeamHint.hidden = !(hasTeamApi && !teamPromptsConnected() && !st.teamPrompts.length);
+      }
     }
 
     function buildPromptDetails(){
@@ -1959,12 +2104,14 @@
       nodes.promptDeleteBtn = createEl(d.doc, 'button', { id: 'w8-blue-prompt-delete', type: 'button', className: 'button text-button', textContent: '삭제', hidden: true });
       nodes.promptDeleteBtn.addEventListener('click', deleteSavedPrompt);
       nodes.promptFeedback = createEl(d.doc, 'p', { id: 'w8-blue-prompt-feedback', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
+      nodes.promptTeamHint = createEl(d.doc, 'p', { id: 'w8-blue-team-prompt-hint', className: 'muted booth-small', textContent: 'Confluence에 연결하면 주차별 BLUE 하네스를 바로 선택할 수 있어요.', hidden: true });
 
       return createEl(d.doc, 'details', { className: 'red-help', id: 'w8-blue-prompt-details' },
         createEl(d.doc, 'summary', { textContent: '프롬프트 · 실행 조건 설정 (선택)' }), nodes.docMeta,
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-prompt-select' }, '검수 프롬프트', nodes.promptSelect),
           createEl(d.doc, 'label', { for: 'w8-blue-condition' }, '실행 조건 (CSV 기록)', nodes.conditionInput)),
+        nodes.promptTeamHint,
         createEl(d.doc, 'label', { for: 'w8-blue-team-prompt-file' }, '프롬프트 파일 불러오기 (.txt · .md · .json, 로컬 전용)', nodes.teamPromptFile),
         createEl(d.doc, 'label', { for: 'w8-blue-prompt-text' }, '검수 지시문 내용', nodes.promptText),
         createEl(d.doc, 'div', { className: 'w8-blue-prompt-bar' }, nodes.promptName, nodes.promptSaveBtn, nodes.promptDeleteBtn),
@@ -2226,7 +2373,7 @@
       const hasFile = !!(st.artifact?.file || (st.artifact && readCachedUpload(st.artifact.sha256)));
       return {
         disabled, signed, open, allowed, activeJob,
-        canRun: !disabled && (open || signed) && allowed && hasFile && cleanStr(st.promptText).length > 0 && !st.busy && !activeJob
+        canRun: !disabled && (open || signed) && allowed && hasFile && cleanStr(st.promptText).length > 0 && !st.busy && !activeJob && !st.teamPromptLoading
       };
     }
     function renderHostedSessionUI(f){
@@ -2285,7 +2432,7 @@
       if(!nodes.externalPanel) return;
       const hasArt = !!st.artifact;
       const linkUrl = currentArtifactLink();
-      nodes.copyBtn.disabled = !hasArt || st.copyingLink;
+      nodes.copyBtn.disabled = !hasArt || st.copyingLink || st.teamPromptLoading;
       nodes.copyBtn.textContent = st.copyingLink ? 'PDF 링크 준비 중…' : '검수 지시문 복사';
       nodes.downloadPdfBtn.hidden = !st.artifact?.file;
       renderPdfLink(linkUrl);
@@ -3073,6 +3220,12 @@
       const hash = cleanStr(event?.detail?.fileHash, 64).toLowerCase();
       if(!hash || hash === st.artifact?.sha256) renderResults();
     });
+    onDoc('falsify:w8-paper-sync', event => {
+      if(st.destroyed) return;
+      const status = event?.detail?.status;
+      if(status === 'disconnected' || status === 'expired') clearTeamPrompts();
+      else if((status === 'connected' || status === 'synced') && !st.teamPrompts.length) void refreshTeamPrompts();
+    });
 
     /* ---------- bootstrap ---------- */
     buildDom();
@@ -3085,7 +3238,7 @@
     if(nodes.conditionInput) nodes.conditionInput.value = st.condition;
 
     const ready = (async () => {
-      await Promise.all([refreshPromptCatalog(), refresh(), probeCapabilities()]);
+      await Promise.all([refreshPromptCatalog(), bootstrapTeamPrompts(), refresh(), probeCapabilities()]);
       if(!st.destroyed && st.artifact && st.hostedGate === 'ready') await restorePendingHosted();
       return currentProjectedRuns();
     })();

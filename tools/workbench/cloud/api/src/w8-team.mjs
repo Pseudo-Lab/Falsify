@@ -28,7 +28,7 @@ import { handleW8Papers, handleW8PaperSync } from './w8-paper-sync.mjs';
 import { jiraBase, downloadJiraAttachmentBytes } from './w8-jira-files.mjs';
 import { handleJiraHistory } from './w8-history-jira.mjs';
 import { handleConfluenceHistory } from './w8-history-confluence.mjs';
-import { handleW8LibraryAttachments } from './w8-library-attachments.mjs';
+import { handleW8LibraryAttachments, handleW8BluePrompts } from './w8-library-attachments.mjs';
 
 export const W8_DEFAULT_ISSUE = 'FLS-18';
 export const W8_READY_LABEL = 'falsify-w8-blue-ready';
@@ -1240,6 +1240,7 @@ const ROUTES = {
   '/v1/w8/history/jira-link': { POST: async ctx => handleHistoryJiraLink(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/history/confluence': { GET: async ctx => handleConfluenceHistory(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/paper-attachments': { GET: async ctx => handleW8LibraryAttachments(ctx, await confluenceInternal.bearerSession(ctx)) },
+  '/v1/w8/blue-prompts': { GET: async ctx => handleW8BluePrompts(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/capabilities': { GET: ctx => handleCapabilities(ctx) },
   '/v1/w8/auth/start': { POST: ctx => handleAuthStart(ctx) },
   '/v1/w8/auth/refresh': { POST: async ctx => handleAuthRefresh(ctx, await confluenceInternal.bearerSession(ctx)) },

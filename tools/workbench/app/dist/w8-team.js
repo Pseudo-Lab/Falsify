@@ -713,10 +713,16 @@
 
     const listPapers = opts => paperList('/v1/w8/papers', opts);
     const listPaperAttachments = opts => paperList('/v1/w8/paper-attachments', opts);
+    const listBluePrompts = opts => paperList('/v1/w8/blue-prompts', opts);
 
     function getPaperAttachment(attachmentId, { base } = {}) {
       if (!/^(?:att)?\d{1,20}$/.test(String(attachmentId))) throw w8Error('invalid_request', '첨부 파일 번호가 올바르지 않습니다.');
       return paperRequest('GET', '/v1/w8/paper-attachments?attachmentId=' + encodeURIComponent(attachmentId), { base, pdf: true });
+    }
+
+    function getBluePrompt(attachmentId, { base } = {}) {
+      if (!/^(?:att)?\d{1,20}$/.test(String(attachmentId))) throw w8Error('invalid_request', '프롬프트 파일 번호가 올바르지 않습니다.');
+      return paperRequest('GET', '/v1/w8/blue-prompts?attachmentId=' + encodeURIComponent(attachmentId), { base });
     }
 
     function getPaper(pageId, { base } = {}) {
@@ -1068,8 +1074,10 @@
       refreshSession,
       listPapers,
       listPaperAttachments,
+      listBluePrompts,
       historyList, historyDetail, historyFile, connectHistory, historyJiraLink,
       getPaperAttachment,
+      getBluePrompt,
       getPaper,
       paperSync,
       checkRemote,
@@ -1109,12 +1117,14 @@
     refreshSession: args => instance().refreshSession(args),
     listPapers: opts => instance().listPapers(opts),
     listPaperAttachments: opts => instance().listPaperAttachments(opts),
+    listBluePrompts: opts => instance().listBluePrompts(opts),
     historyList: (source, opts) => instance().historyList(source, opts),
     historyDetail: (source, id, opts) => instance().historyDetail(source, id, opts),
     historyFile: (source, id, attachment, opts) => instance().historyFile(source, id, attachment, opts),
     connectHistory: opts => instance().connectHistory(opts),
     historyJiraLink: (payload, opts) => instance().historyJiraLink(payload, opts),
     getPaperAttachment: (id, opts) => instance().getPaperAttachment(id, opts),
+    getBluePrompt: (id, opts) => instance().getBluePrompt(id, opts),
     getPaper: (id, opts) => instance().getPaper(id, opts),
     paperSync: (payload, opts) => instance().paperSync(payload, opts),
     checkRemote: args => instance().checkRemote(args),

@@ -685,15 +685,23 @@ test('team library reads use the current session for lists, details, and PDF byt
       }
       return { status: 200, body: { path } };
     }
+    if (method === 'GET' && path.startsWith('/v1/w8/blue-prompts')) {
+      assert.match(init.headers.authorization, /^Bearer /);
+      return { status: 200, body: { path, text: 'SYNTHETIC_PROMPT' } };
+    }
     return defaults(method, path, init);
   } });
   await assert.rejects(t.api.listPapers(), e => e.code === 'auth_required');
+  await assert.rejects(t.api.listBluePrompts(), e => e.code === 'auth_required');
   await t.api.connect();
   assert.equal((await t.api.listPapers({ cursor: 'p+1' })).path, '/v1/w8/papers?cursor=p%2B1');
   assert.equal((await t.api.getPaper('62')).path, '/v1/w8/papers?pageId=62');
   assert.equal((await t.api.listPaperAttachments()).path, '/v1/w8/paper-attachments');
+  assert.equal((await t.api.listBluePrompts()).path, '/v1/w8/blue-prompts');
+  assert.equal((await t.api.getBluePrompt('att999')).path, '/v1/w8/blue-prompts?attachmentId=att999');
   assert.equal(await (await t.api.getPaperAttachment('att123')).text(), await pdf.text());
   assert.equal(attempts, 2);
   t.api.disconnect();
   await assert.rejects(t.api.getPaperAttachment('att123'), e => e.code === 'auth_required');
+  await assert.rejects(t.api.getBluePrompt('att999'), e => e.code === 'auth_required');
 });

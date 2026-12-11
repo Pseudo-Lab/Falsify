@@ -408,7 +408,7 @@
       catch { status.textContent = '기기 저장 공간을 확인해 주세요. PDF 검수는 계속할 수 있습니다.'; }
       return {file: result.file, sha256: result.sha256, revision: result.revision};
     }
-    blue.mount(byId('w8-blue'), {artifact});
+    blue.mount(byId('w8-blue'), {artifact, team: window.FalsifyW8Team, paperSync});
     window.FalsifyW8RedKey?.mount(byId('w8-red-key-export'), {
       paper, onError: () => { status.textContent = '정답지 CSV를 다운로드하지 못했어요. 다시 눌러 주세요.'; }
     });

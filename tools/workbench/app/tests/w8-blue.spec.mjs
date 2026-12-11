@@ -265,6 +265,8 @@ function createHarness(opts = {}){
     config: () => config,
     sessionProvider: () => sessionProvider,
     artifact: async () => currentArtifact,
+    team: opts.team,
+    paperSync: opts.paperSync,
     onLocate: opts.onLocate,
     setTimeout: opts.setTimeout || ((fn, ms) => setTimeout(fn, Math.min(ms, 20))),
     clearTimeout
@@ -2095,4 +2097,96 @@ test('grading evidence offers 원문에서 보기 and grading controls carry det
   assert.equal(host.find(n => n.tagName === 'SELECT').name, 'grade-verdict-0');
   assert.deepEqual(host.findAll(n => n.tagName === 'INPUT').map(n => n.name), ['grade-link-0-0', 'grade-link-0-1']);
   delete El.prototype.add;
+});
+
+test('Confluence weekly BLUE harnesses appear sorted in selector, stay memory-only, and clear on disconnect', async () => {
+  const ls = makeStorage();
+  let connected = false;
+  const listCalls = [];
+  const getCalls = [];
+  const promptBodies = {
+    att3: 'SYNTHETIC_W3_HARNESS_BODY',
+    att8: 'SYNTHETIC_W8_HARNESS_BODY',
+    att10: 'SYNTHETIC_W10_HARNESS_BODY'
+  };
+  const team = {
+    isConnected: () => connected,
+    restoreSession: async () => null,
+    status: () => ({ connected, authBase: 'https://team.falsify.test' }),
+    listBluePrompts: async opts => {
+      listCalls.push(opts);
+      return {
+        items: [
+          { attachmentId: 'att10', title: '10주차 BLUE 하네스 · 확장.txt', label: '10주차 BLUE 하네스 · 확장' },
+          { attachmentId: 'att8', title: '8주차 BLUE 하네스 · 공통 v6.txt', label: '8주차 BLUE 하네스 · 공통 v6' },
+          { attachmentId: 'att3', title: '3주차 BLUE 하네스 · 기본 판정.txt', label: '3주차 BLUE 하네스 · 기본 판정' }
+        ],
+        nextCursor: null
+      };
+    },
+    getBluePrompt: async (id, opts) => {
+      getCalls.push({ id, opts });
+      return { attachmentId: id, title: id + '.txt', text: promptBodies[id] };
+    }
+  };
+  const paperSync = {
+    ready: Promise.resolve(),
+    state: () => ({ connected, syncBase: 'https://team.falsify.test' })
+  };
+
+  const h = createHarness({ ls, config: { hostedAi: { enabled: false } }, team, paperSync });
+  await h.handle.ready;
+
+  // Disconnected initially -> hint shown, no weekly options yet, zero list calls
+  assert.equal(listCalls.length, 0);
+  assert.equal(h.host.querySelector('#w8-blue-team-prompt-hint').hidden, false);
+  const sel = h.host.querySelector('#w8-blue-prompt-select');
+  assert.equal(sel.find(n => n.tagName === 'OPTGROUP' && n.getAttribute('label') === '주차별 BLUE 하네스'), null);
+
+  // Confluence connects -> weekly options load in natural week order (3, 8, 10)
+  connected = true;
+  h.doc.dispatchEvent(new CustomEvent('falsify:w8-paper-sync', { detail: { status: 'connected' } }));
+  await tick(30);
+  assert.equal(listCalls.length, 1);
+  assert.equal(listCalls[0].base, 'https://team.falsify.test');
+  assert.equal(h.host.querySelector('#w8-blue-team-prompt-hint').hidden, true);
+  const group = sel.find(n => n.tagName === 'OPTGROUP' && n.getAttribute('label') === '주차별 BLUE 하네스');
+  assert.ok(group);
+  assert.deepEqual(group.children.map(o => o.textContent), [
+    '3주차 BLUE 하네스 · 기본 판정',
+    '8주차 BLUE 하네스 · 공통 v6',
+    '10주차 BLUE 하네스 · 확장'
+  ]);
+
+  // Select 8주차 -> loads body + condition into memory only, never touches localStorage
+  sel.value = 'team-prompt:att8';
+  sel.dispatchEvent(new Event('change'));
+  await tick(30);
+  assert.equal(getCalls.length, 1);
+  assert.equal(getCalls[0].id, 'att8');
+  assert.equal(h.host.querySelector('#w8-blue-prompt-text').value, 'SYNTHETIC_W8_HARNESS_BODY');
+  assert.equal(h.host.querySelector('#w8-blue-condition').value, '8주차 BLUE 하네스 · 공통 v6');
+  assert.equal(h.host.querySelector('#w8-blue-prompt-save').disabled, true);
+  assert.match(h.host.querySelector('#w8-blue-prompt-feedback').textContent, /8주차 BLUE 하네스 · 공통 v6/);
+
+  // Editing loaded weekly prompt keeps team-prompt source & never writes to localStorage
+  typeInto(h.host.querySelector('#w8-blue-prompt-text'), 'SYNTHETIC_W8_HARNESS_BODY tweaked');
+  assert.equal(sel.value, 'team-prompt:att8');
+  assert.equal(JSON.stringify([...ls.map.entries()]).includes('SYNTHETIC_W8_HARNESS_BODY'), false);
+
+  // Copy for external AI includes weekly prompt verbatim without default JSON format appended
+  h.host.querySelector('#w8-blue-tab-external').click();
+  h.host.querySelector('#w8-blue-copy-prompt').click();
+  await tick(30);
+  assert.ok(h.getClipboard().includes('SYNTHETIC_W8_HARNESS_BODY tweaked'));
+  assert.doesNotMatch(h.getClipboard(), /"verdictLabel": "아님"/);
+
+  // Confluence disconnects -> clears options and wipes private prompt back to P0
+  connected = false;
+  h.doc.dispatchEvent(new CustomEvent('falsify:w8-paper-sync', { detail: { status: 'disconnected' } }));
+  await tick(20);
+  assert.equal(sel.find(n => n.tagName === 'OPTGROUP' && n.getAttribute('label') === '주차별 BLUE 하네스'), null);
+  assert.equal(sel.value, 'preset:p0');
+  assert.equal(h.host.querySelector('#w8-blue-prompt-text').value.includes('SYNTHETIC_W8_HARNESS_BODY'), false);
+  assert.equal(h.host.querySelector('#w8-blue-team-prompt-hint').hidden, false);
 });
