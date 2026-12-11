@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+node_modules/
+.wrangler/
+.venv/
+.local/
+*.log
+*.zip
+.DS_Store
+app/local-test-output/
+app/.sites/
+app/.openai/
+.pdf-editor.local.json
+.codegraph/
+
+# Generated, machine-specific harness profiles stay on each user PC.
+app/examples/evidence_blue*/profile.json
+app/examples/adversarial_red*/profile.json

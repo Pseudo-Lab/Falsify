@@ -1,0 +1,35 @@
+/* Airport side-by-side BLUE PDF reader and quote highlight surface. */
+.blue-paper-viewer{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin-bottom:18px;min-width:0}
+.blue-reader-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.blue-reader-title-wrap{display:flex;align-items:center;gap:10px;flex:1 1 0;min-width:0}
+.blue-reader-code{display:inline-grid;place-items:center;padding:3px 8px;background:var(--ink);color:var(--paper);border-radius:4px;font-size:11px;font-weight:700;letter-spacing:.04em}
+.blue-reader-title{font-size:15px;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:34ch}
+.blue-reader-body{display:contents}
+.blue-paper-viewer[data-collapsed="true"] .blue-reader-body{display:none}
+.blue-reader-toolbar{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+#blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:44px;padding:0 8px;border:1px solid var(--ev-hair,var(--line))}
+.blue-reader-status:empty{display:none}
+.blue-page-findings-btn{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--blue-ink,#246388)}
+.blue-reader-page,.blue-reader-zoom{font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;padding:0 4px;color:var(--ink)}
+.blue-highlight-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;padding:8px 12px;background:var(--surface);border-left:4px solid var(--blue-ink,#246388);border-radius:4px;font-size:12px;color:var(--ink)}
+.blue-reader-stage{margin-top:12px;background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:12px;max-height:68vh;overflow:auto;scrollbar-gutter:stable;display:grid;justify-items:center}
+.blue-page-surface{position:relative;background:#fff;box-shadow:0 1px 4px rgba(17,19,21,.12)}
+.blue-paper-canvas{display:block;max-width:100%;height:auto}
+/* pdf.js TextLayer leaves span size to CSS; this layer is only measured for highlight rects, then removed. */
+.blue-page-surface .paper-text-layer{--min-font-size-inv:calc(1 / var(--min-font-size,1));--text-scale-factor:calc(var(--total-scale-factor,1) * var(--min-font-size,1))}
+.blue-page-surface .paper-text-layer span{font-size:calc(var(--text-scale-factor) * var(--font-height));transform:rotate(var(--rotate,0deg)) scaleX(var(--scale-x,1)) scale(var(--min-font-size-inv))}
+.blue-highlight-layer{position:absolute;inset:0;pointer-events:none}
+.blue-quote-highlight{position:absolute;background:rgba(255,204,0,.42);border-bottom:2px solid var(--blue-ink,#246388);border-radius:2px;box-sizing:border-box}
+.blue-locate-btn{margin-top:8px}
+@media(max-width:1099px){
+  .blue-split-toggle{display:none}
+}
+@media(min-width:1100px){
+  .blue-reader-toolbar{flex-wrap:nowrap}
+  #blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:36px}
+  :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-viewer-collapse{display:none}
+  :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-reader-body{display:contents}
+  :is(#view-blue,#w8-review)[data-blue-layout="split"]{display:grid;grid-template-columns:minmax(340px,.96fr) minmax(380px,1.04fr);gap:20px;align-items:start}
+  :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-paper-viewer{position:sticky;top:20px;margin-bottom:0;max-height:calc(100vh - 40px);display:flex;flex-direction:column}
+  :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-reader-stage{max-height:calc(100vh - 210px);flex:1 1 auto}
+}

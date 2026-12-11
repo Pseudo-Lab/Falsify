@@ -1,0 +1,178 @@
+/* In-place page editing and store-driven overlays (booth-pageedit.js). event.html only.
+   Ticket tokens (--ev-*) come from booth.css. Calm: hairlines, one ink box, a small white popover
+   and a simple paragraph sheet. Tap targets are at least 44px; inputs are 16px+ so iOS never zooms. */
+
+/* Words on the page are the targets: no native text selection or callout while tapping. */
+html[data-booth-step] #paper-before-stage .paper-text-layer{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+html[data-booth-step] #paper-before-stage .paper-text-layer :is(span,br){cursor:pointer}
+html[data-booth-step] #paper-before-stage>.paper-page{-webkit-tap-highlight-color:transparent}
+/* Follow pdf.js's TextLayer contract on event.html so --scale-x (measured at viewport scale) matches
+   the rendered span width without scaling a 1x font up via CSS transform. */
+html[data-booth-step] .paper-text-layer{
+  --min-font-size-inv:calc(1 / var(--min-font-size,1));
+  --text-scale-factor:calc(var(--total-scale-factor,1) * var(--min-font-size,1))
+}
+html[data-booth-step] .paper-text-layer span[data-i]{
+  font-size:calc(var(--text-scale-factor) * var(--font-height));
+  transform:rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv))
+}
+
+/* Store-driven overlay preview: above the page canvas, below the text layer; never takes taps. */
+.booth-patch{
+  position:absolute;z-index:0;box-sizing:border-box;margin:0;padding:0;
+  background:#fff;overflow:visible;pointer-events:none;user-select:none;contain:layout style
+}
+.booth-patch-text{
+  display:inline-block;margin:0;padding:0;color:#000;white-space:pre;
+  font-style:normal;font-weight:400;letter-spacing:0;word-spacing:0;text-align:left;
+  transform-origin:0 50%;pointer-events:none
+}
+.booth-patch-text.is-multi{display:block;white-space:pre-wrap;background:#fff}
+
+/* The bar above the page (phones): a one-line tip, zoom buttons and 전체 쪽 while zoomed. */
+.booth-pe-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;margin:0 0 6px}
+.booth-pe-tip{flex:1 1 auto;min-width:0;margin:0;font-size:12.5px;line-height:1.45;color:var(--ev-muted,#6b717a)}
+.booth-pe-fit{flex:none;min-height:44px;min-width:44px;padding:0 14px;border:1px solid var(--ev-ink,#16191e);border-radius:8px;background:var(--ev-card,#fff);color:var(--ev-ink,#16191e);font:500 13.5px/1 var(--ev-sans,sans-serif);cursor:pointer}
+.booth-pe-fit[hidden]{display:none}
+.booth-pe-tools{flex:none;display:flex;gap:6px}
+.booth-pe-zoom{padding:0;width:44px;font-size:18px}
+.booth-pe-fit:disabled{opacity:.4;cursor:default}
+.booth-pe-desk-tip{display:none;margin:0;font-size:13px;line-height:1.5;color:var(--ev-ink-2,#3a3f47)}
+.booth-pe-desk-tip>p{margin:0}
+.booth-pe-desk-tip>.booth-pe-keys{margin-top:2px;font-size:12px;color:var(--ev-muted,#6b717a)}
+
+/* Undo/redo icons and the 수정 목록 toggle sit in the tools; the list panel sits between the bar and the page. */
+.booth-pe-list-btn{display:inline-flex;align-items:center;gap:6px}
+.booth-pe-count{min-width:18px;padding:2px 6px;border-radius:9px;background:var(--ev-ink,#16191e);color:#fff;font-size:11.5px;line-height:1.2;text-align:center}
+.booth-pe-count:empty{display:none}
+.booth-pe-list-btn[aria-expanded="true"]{background:var(--ev-ink,#16191e);color:#fff}
+.booth-pe-list-btn[aria-expanded="true"] .booth-pe-count{background:#fff;color:var(--ev-ink,#16191e)}
+.booth-pe-list{margin:0 0 8px}
+.booth-pe-list-card{box-sizing:border-box;max-height:min(40vh,320px);overflow:auto;padding:6px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:8px;background:var(--ev-card,#fff);font-family:var(--ev-sans,sans-serif)}
+.booth-pe-list-items{display:grid;gap:2px;margin:0;padding:0;list-style:none}
+.booth-pe-list-row{display:flex;align-items:center;gap:6px;min-width:0}
+.booth-pe-list-jump{flex:1 1 auto;min-width:0;min-height:44px;display:flex;align-items:center;gap:8px;margin:0;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--ev-ink,#16191e);font:400 13.5px/1.3 var(--ev-sans,sans-serif);text-align:left;cursor:pointer}
+.booth-pe-list-jump:hover{background:var(--ev-mark,#e3e9f1)}
+.booth-pe-list-page{flex:none;padding:2px 6px;border-radius:4px;background:var(--ev-mark,#e3e9f1);color:var(--ev-ink-2,#3a3f47);font-size:11.5px;font-weight:500}
+.booth-pe-list-text{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.booth-pe-list-from{color:var(--ev-muted,#6b717a);text-decoration:line-through}
+.booth-pe-list-revert{flex:none;min-width:44px;min-height:44px;margin:0;padding:0 12px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:8px;background:transparent;color:var(--ev-ink-2,#3a3f47);font:500 13px/1.2 var(--ev-sans,sans-serif);white-space:nowrap;cursor:pointer}
+.booth-pe-list-empty{margin:0;padding:6px 8px;font-size:12.5px;color:var(--ev-muted,#6b717a)}
+.booth-pe-list button:focus-visible{outline:2px solid var(--ev-ink,#16191e);outline-offset:1px}
+/* Phones: the tools drop below the tip instead of pushing the bar wider than the screen. */
+@media (max-width:1023.98px){
+  .booth-pe-bar{flex-wrap:wrap;row-gap:6px}
+  .booth-pe-tip{flex-basis:160px}
+  .booth-pe-tools{flex:0 1 auto;flex-wrap:wrap;justify-content:flex-end;min-width:0;margin-left:auto}
+}
+
+/* Touch model (any width): while a text field, the edit bar or the paragraph sheet is open, the dock steps aside. */
+html.booth-pe-typing .booth-dock{display:none}
+
+/* Zoom mode: the stage becomes a pannable box over the page drawn at 2.5-3.5x (phones) or +/- zoom (desktop). */
+@media (min-width:1024px){
+  html.booth-pe-zoomed[data-booth-step="edit"] #paper-before-stage{display:block;overflow:auto;max-height:calc(100vh - 180px);max-height:calc(100dvh - 180px)}
+}
+@media (max-width:1023.98px){
+  html[data-booth-step] #paper-workspace .paper-compare{overflow-x:clip}
+  html.booth-pe-zoomed[data-booth-step="edit"] #paper-before-stage{
+    display:block;overflow:auto;max-height:min(66vh,600px);max-height:min(66dvh,600px);
+    overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;
+    border-radius:4px;background:var(--ev-card,#fff);box-shadow:inset 0 0 0 1px var(--ev-hair,#d6d9dd)
+  }
+  html.booth-pe-zoomed[data-booth-step="edit"] #paper-before-stage>.paper-page{margin:0;flex:none}
+  html.booth-pe-zoomed[data-booth-step="edit"] #paper-before-stage>.paper-page>canvas{border-radius:0;box-shadow:none}
+}
+
+/* The selected word or block lines: a thin ink box just outside the glyphs. */
+.booth-pe-sel{position:absolute;z-index:2;box-sizing:content-box;margin:-2px 0 0 -2px;padding:1px;border:1.5px solid var(--ev-ink,#16191e);border-radius:2px;background:color-mix(in srgb,var(--ev-mark,#e3e9f1) 35%,transparent);pointer-events:none}
+
+/* The popover, anchored to the selected word (fixed; booth-pageedit.js places it). */
+.booth-pe-pop{
+  position:fixed;z-index:45;box-sizing:border-box;width:min(320px,calc(100vw - 16px));margin:0;padding:12px;
+  display:grid;gap:8px;grid-template-columns:auto minmax(0,1fr) auto;
+  grid-template-areas:"label label label" "input input input" "apply whole cancel";
+  background:var(--ev-card,#fff);color:var(--ev-ink,#16191e);
+  border:1px solid var(--ev-hair,#d6d9dd);border-radius:10px;box-shadow:0 10px 28px rgba(22,25,30,.16);
+  font-family:var(--ev-sans,sans-serif)
+}
+.booth-pe-pop[hidden]{display:none}
+.booth-pe-pop-label{grid-area:label;margin:0;font-size:11.5px;font-weight:500;line-height:1.4;color:var(--ev-muted,#6b717a);overflow-wrap:anywhere}
+.booth-pe-input{
+  grid-area:input;min-width:0;box-sizing:border-box;width:100%;min-height:44px;margin:0;padding:8px 10px;
+  border:1px solid var(--ev-ink,#16191e);border-radius:6px;background:#fff;color:#111;
+  font-family:"Times New Roman","Nimbus Roman","Liberation Serif","Noto Serif",serif;font-size:18px;line-height:1.3
+}
+.booth-pe-input:focus{outline:0;box-shadow:0 0 0 3px var(--ev-mark,#e3e9f1)}
+.booth-pe-pop>button,.booth-pe-sheet-actions>button{min-width:44px;min-height:44px;margin:0;padding:0 12px;border-radius:8px;font:500 14px/1.2 var(--ev-sans,sans-serif);white-space:nowrap;cursor:pointer}
+.booth-pe-apply{grid-area:apply;border:1px solid var(--ev-ink,#16191e);background:var(--ev-ink,#16191e);color:#fff}
+.booth-pe-whole{grid-area:whole;border:1px solid var(--ev-ink,#16191e);background:transparent;color:var(--ev-ink,#16191e);overflow:hidden;text-overflow:ellipsis}
+.booth-pe-revert{grid-area:undo;border:1px solid var(--ev-hair,#d6d9dd);background:transparent;color:var(--ev-ink-2,#3a3f47)}
+.booth-pe-revert[hidden]{display:none}
+.booth-pe-cancel{grid-area:cancel;border:0;background:transparent;color:var(--ev-ink-2,#3a3f47)}
+.booth-pe-pop.has-existing{grid-template-areas:"label label label" "input input input" "apply undo cancel" "whole whole whole"}
+.booth-pe-step{display:none;border:1px solid var(--ev-hair,#d6d9dd);background:var(--ev-card,#fff);color:var(--ev-ink,#16191e);font-size:20px!important;padding:0!important}
+.booth-pe-prev{grid-area:prev}
+.booth-pe-next{grid-area:next}
+.booth-pe-pop>button:focus-visible,.booth-pe-sheet-actions>button:focus-visible{outline:2px solid var(--ev-ink,#16191e);outline-offset:2px}
+
+/* Touch: the word editor is a bar pinned just above the soft keyboard (bottom set from visualViewport). */
+.booth-pe-pop.is-bar{
+  left:0;right:0;top:auto;width:auto;border-radius:12px 12px 0 0;border-width:1px 0 0;
+  padding:10px 12px calc(10px + env(safe-area-inset-bottom,0px));box-shadow:0 -8px 24px rgba(22,25,30,.12);
+  grid-template-columns:44px minmax(0,1fr) 44px auto;
+  grid-template-areas:"label label label cancel" "prev input next apply" "whole whole whole whole"
+}
+.booth-pe-pop.is-bar.has-existing{grid-template-areas:"label label label cancel" "prev input next apply" "whole whole undo undo"}
+.booth-pe-pop.is-bar .booth-pe-step{display:block}
+.booth-pe-pop.is-bar .booth-pe-pop-label{align-self:center;font-size:12.5px;color:var(--ev-ink-2,#3a3f47)}
+.booth-pe-pop.is-bar .booth-pe-cancel{min-height:44px;padding:0 8px}
+.booth-pe-pop.is-bar .booth-pe-whole{justify-self:start;min-height:44px;padding:0 4px;border:0;background:transparent;color:var(--ev-ink-2,#3a3f47);font-size:13px;text-decoration:underline;text-underline-offset:3px}
+.booth-pe-pop.is-bar .booth-pe-revert{justify-self:end;min-height:44px;padding:0 12px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:8px;background:var(--ev-card,#fff);color:var(--ev-ink,#16191e);font-size:13px}
+
+/* Paragraph textarea sheet ("문단 전체 고치기"). */
+.booth-pe-sheet{
+  position:fixed;inset:0;z-index:50;display:grid;place-items:end center;
+  background:rgba(22,25,30,.32);font-family:var(--ev-sans,sans-serif)
+}
+.booth-pe-sheet[hidden]{display:none}
+.booth-pe-sheet-card{
+  box-sizing:border-box;width:min(480px,100vw);max-height:85dvh;display:grid;gap:10px;
+  padding:14px 14px calc(14px + env(safe-area-inset-bottom,0px));
+  background:var(--ev-card,#fff);color:var(--ev-ink,#16191e);
+  border-top:1px solid var(--ev-hair,#d6d9dd);border-radius:14px 14px 0 0;
+  box-shadow:0 -10px 28px rgba(22,25,30,.16)
+}
+.booth-pe-sheet-label{margin:0;font-size:12.5px;font-weight:500;line-height:1.4;color:var(--ev-muted,#6b717a)}
+.booth-pe-sheet-text{
+  box-sizing:border-box;width:100%;min-height:140px;max-height:48dvh;margin:0;padding:10px 12px;
+  border:1px solid var(--ev-ink,#16191e);border-radius:8px;background:#fff;color:#111;resize:vertical;
+  font-family:"Times New Roman","Nimbus Roman","Liberation Serif","Noto Serif",serif;font-size:17px;line-height:1.45
+}
+.booth-pe-sheet-text:focus{outline:0;box-shadow:0 0 0 3px var(--ev-mark,#e3e9f1)}
+.booth-pe-sheet-actions{display:grid;grid-template-columns:1.5fr 1fr;gap:8px}
+.booth-pe-sheet-actions>button{grid-area:auto}
+.booth-pe-sheet-actions>.booth-pe-cancel{border:1px solid var(--ev-hair,#d6d9dd)}
+
+/* Desktop: the word under a fine pointer gets a hairline at once. */
+.booth-pe-hover{position:absolute;z-index:2;margin:0 0 0 -1px;padding:0 1px;border-bottom:1.5px solid var(--ev-ink,#16191e);background:color-mix(in srgb,var(--ev-mark,#e3e9f1) 30%,transparent);pointer-events:none}
+
+@media (min-width:1024px){
+  .booth-pe-bar{display:none}
+  #paper-workspace .paper-toolbar:has(>.booth-pe-tools){grid-template-columns:auto 1fr auto auto}
+  .booth-pe-desk-tip{display:block}
+  /* The stage fills every row of the page column, so the open list drops down over the top of the
+     page under the 수정 목록 button and adds no height to the grid rows beside it. */
+  .booth-pe-list{grid-column:1;grid-row:1;align-self:start;position:relative;z-index:3;width:var(--dk-page,100%);height:0;margin:0}
+  .booth-pe-list-card{position:absolute;top:8px;right:0;width:min(440px,100%);box-shadow:0 10px 28px rgba(22,25,30,.16)}
+  .booth-pe-list+#paper-before-stage{grid-column:1}
+  .booth-pe-sheet{place-items:center}
+  .booth-pe-sheet-card{width:min(540px,calc(100vw - 32px));padding:18px;border:1px solid var(--ev-hair,#d6d9dd);border-radius:12px;box-shadow:0 16px 36px rgba(22,25,30,.18)}
+  .booth-pe-sheet-actions{display:flex;justify-content:flex-end}
+  .booth-pe-sheet-actions>button{padding:0 18px}
+}
+
+/* Touch tablet at desktop width: the edit bar lines up with the page column above the keyboard. */
+@media (min-width:1024px){
+  .booth-pe-pop.is-bar{right:auto;max-width:100vw;border-width:1px 1px 0}
+}

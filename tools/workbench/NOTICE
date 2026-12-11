@@ -1,0 +1,51 @@
+Falsify Paper Workbench
+Copyright (C) 2026 Shinick-Han
+
+Original Workbench application code is licensed under the GNU Affero General
+Public License version 3 only (AGPL-3.0-only). See LICENSE.
+
+Corresponding source for the hosted application and local companion:
+https://github.com/Shinick-Han/falsify-workbench
+
+The optional Falsify PDF Editor module is separately maintained under
+AGPL-3.0-only. Its corresponding source, pinned upstream source submodules,
+PDFium patches, build instructions and third-party notices are available at:
+https://github.com/Shinick-Han/falsify-pdf-editor
+
+Browser parsing dependencies retain their notices in app/dist/vendor.
+Python and CLI dependencies are not bundled and retain their own licenses.
+Uploaded papers, user harnesses and experiment records are not distributed
+with this application and are not relicensed by this notice.
+
+Visual workflow components:
+- GoogleChromeLabs file-drop-element 1.0.1 (Apache-2.0), unchanged vendored runtime and source.
+  https://github.com/GoogleChromeLabs/file-drop
+  Full notice: app/dist/vendor/LICENSE-FILE-DROP.txt
+- Selected Lucide SVG icons, pinned source receipt in app/vendor-sources/visual-components.json.
+  ISC and inherited Feather MIT terms: app/dist/vendor/LICENSE-LUCIDE.txt
+  https://github.com/lucide-icons/lucide
+No Squoosh analytics, codecs or ScratchJr/Excalidraw runtime is included.
+
+Table recognition and geometry:
+- Selected Stirling PDF frontend table core at cd48ccb288f66ff884cbb084bf101b875ed7ded7.
+  Copyright (c) 2025 Stirling PDF Inc., MIT for the included frontend paths.
+  Original sources, license and provenance: app/src/table-vendor/.
+  Browser notices and license: app/dist/table-vendor/.
+  No restricted Stirling engine, proprietary, desktop, cloud, SaaS or processor code is included.
+
+Optional local paper analysis (downloaded separately by setup-paper-analysis.py):
+- RapidOCR 3.10.0, Apache-2.0: https://github.com/RapidAI/RapidOCR
+- img2table 2.0.0, MIT: https://github.com/xavctn/img2table
+- kiwipiepy 0.24.1 and kiwipiepy_model 0.24.0, Apache-2.0:
+  https://github.com/bab2min/kiwipiepy
+- Google DePlot, Apache-2.0, revision 6e76d62430da16986be3426bae32301fb9115397:
+  https://huggingface.co/google/deplot
+Model weights and native Python wheels are not bundled in the Workbench source ZIP.
+Existing bundled Liberation Sans is used for DePlot's prompt header.
+
+Corpus tooling:
+- PaperOrchestra community skill pack by Ar9av, MIT, commit 6a319132932ee031e2d759b0f7f5075cf77bd1cf.
+  16 unmodified files under app/vendor-sources/paper-orchestra/upstream/ with receipt
+  app/vendor-sources/paper-orchestra/receipt.json, used only by tools/corpus (not by the
+  companion, the hosted runtime or the browser app).
+- paper_argument_outline.py, the v0.4.2 bundle instructions and the OpenAlex/title-distance/chronology logic adapt methods from the same project without copying its code.

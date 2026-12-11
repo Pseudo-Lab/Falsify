@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="ko" data-w8-workbench>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="결함 주입 스트레스 테스트기(RED)와 블라인드 결함 검증기(BLUE)를 독립 실행하고 사람 검수를 남기는 논문 상보 검증 작업대. 로컬 기록은 브라우저에 남고, 고른 JSON 보관만 Falsify Confluence 팀 공간에 공유합니다.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://falsify-cloud-api.ai-gongbu.workers.dev https://falsify-w8-papers.ai-gongbu.workers.dev https://falsify-cloud-api-staging.ai-gongbu.workers.dev; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Falsify · Paper Workbench</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' fill='%23ffcc00'/%3E%3Cpath d='M11 10h20v5H17v5h11v5H17v10h-6z' fill='%23111315'/%3E%3C/svg%3E">
+  <meta name="color-scheme" content="only light">
+  <link rel="stylesheet" href="styles.css?v=8bdeb3fca3f1">
+  <link rel="stylesheet" href="document-red.css?v=56d086942cb8">
+  <link rel="stylesheet" href="experiment-ledger.css?v=a1224a12daf7">
+  <link rel="stylesheet" href="hosted-ai.css?v=b1599e39130c">
+  <link rel="stylesheet" href="paper-workspace.css?v=90e62af77f28">
+  <link rel="stylesheet" href="external-blue-ui.css?v=b29e48d5e360">
+  <link rel="stylesheet" href="blue-defect-sensor.css?v=e36ee42eec68">
+  <link rel="stylesheet" href="event-theme.css?v=ed20e0547fbe">
+  <link rel="stylesheet" href="booth.css?v=5b2f7ebed98f">
+  <link rel="stylesheet" href="booth-recipe.css?v=48521bcbaba1">
+  <link rel="stylesheet" href="booth-myai.css?v=393b8d5c8085">
+  <link rel="stylesheet" href="booth-pageedit.css?v=244eccd03a6b">
+  <link rel="stylesheet" href="blue-paper-reader.css?v=fffe35263b02">
+  <link rel="stylesheet" href="w8-workbench.css?v=4be3677f6054">
+  <script src="cloud-config.js?v=b1a06cde794c" defer></script>
+  <script src="document-import.js?v=bb03ce21ee2e" defer></script>
+  <script src="document-preview.js?v=e318ad391104" defer></script>
+  <script src="paper-edits.js?v=de492363c862" defer></script>
+  <script src="blue-defect-sensor-core.js?v=165025752671" defer></script>
+  <script src="external-proposals.js?v=b88e149dcefc" defer></script>
+  <script src="blind-pdf.js?v=c143a9c46251" defer></script>
+  <script src="external-red.js?v=1013bf3f3c22" defer></script>
+  <script src="paper-anchors.js?v=016b356d2a6d" defer></script>
+  <script src="external-exchange.js?v=18d52a239097" defer></script>
+  <script src="browser-pdf.js?v=ac7b4d5a7428" defer></script>
+  <script src="paragraph-pdf.js?v=694df0cd36f4" defer></script>
+  <script src="paper-workspace.js?v=ea9f7b49656a" defer></script>
+  <script src="prompt-instructions.js?v=bb0b3d5cce9f" defer></script>
+  <script src="booth-edits.js?v=acf9c6456c3f" defer></script>
+  <script src="booth.js?v=cb36db35759c" defer></script>
+  <script src="booth-recipe.js?v=4d1e0b7af86b" defer></script>
+  <script src="booth-myai.js?v=e8ca2c261f59" defer></script>
+  <script src="booth-pageedit.js?v=55c0d15f07df" defer></script>
+  <script src="w8-paper.js?v=9b3f2401e30b" defer></script>
+  <script src="w8-paper-links.js?v=13322be79fbb" defer></script>
+  <script src="w8-matcher.js?v=3e7a507a2959" defer></script>
+  <script src="w8-blue.js?v=933313566bfd" defer></script>
+  <script src="w8-csv.js?v=88ace83f35d0" defer></script>
+  <script src="w8-red-key.js?v=96a958efe858" defer></script>
+  <script src="w8-team.js?v=e7b0e6144fb5" defer></script>
+  <script src="w8-paper-sync.js?v=2600f22cdd89" defer></script>
+  <script src="w8-library.js?v=acf79f18fa56" defer></script>
+  <script src="w8-history.js?v=6968b11f02b6" defer></script>
+  <script src="w8-grading.js?v=734436cc23dd" defer></script>
+  <script src="blue-paper-reader.js?v=66219f8d6131" defer></script>
+  <script src="w8-workbench.js?v=1da1bb1d0ae4" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#w8-main">작업 영역으로 건너뛰기</a>
+<main id="w8-main" class="booth" tabindex="-1">
+  <svg width="0" height="0" class="booth-defs" aria-hidden="true" focusable="false">
+    <filter id="booth-ink">
+      <feTurbulence type="fractalNoise" baseFrequency="1.1" numOctaves="2" seed="7" result="n"/>
+      <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -1.4 1.3" result="m"/>
+      <feComposite in="SourceGraphic" in2="m" operator="in"/>
+    </filter>
+  </svg>
+  <header class="booth-deskbar booth-desk">
+    <span class="booth-mk" aria-hidden="true">F</span>
+    <span class="booth-nm">Falsify</span>
+    <ol class="booth-desk-steps" aria-label="현재 단계">
+      <li data-step="pick" class="on" aria-current="step"><em>1</em>논문 고르기</li>
+      <li data-step="edit"><em>2</em>논문 편집</li>
+      <li data-step="review"><em>3</em>AI 검수</li>
+    </ol>
+    <a class="booth-desk-rec" href="index.html">고급 Workbench</a>
+  </header>
+  <header class="booth-top">
+    <span class="booth-mk" aria-hidden="true">F</span><span class="booth-nm">Falsify</span>
+    <a class="booth-toplink" href="index.html">고급 Workbench</a>
+  </header>
+
+  <p id="w8-status" class="booth-feedback" role="status"></p>
+  <section id="w8-sync" class="w8-sync" aria-label="Confluence 팀 동기화">
+    <div class="w8-sync-main">
+      <p id="w8-sync-status" class="booth-small" role="status" aria-live="polite"></p>
+      <a id="w8-sync-link" class="w8-sync-link" target="_blank" rel="noopener noreferrer" hidden>Confluence 페이지 열기</a>
+    </div>
+    <div class="w8-sync-actions">
+      <button id="w8-sync-connect" class="booth-btn line slim" type="button">Confluence 연결</button>
+      <button id="w8-sync-retry" class="booth-btn line slim" type="button" hidden>다시 시도</button>
+      <button id="w8-sync-disconnect" class="booth-btn line slim" type="button" hidden>연결 끊기</button>
+    </div>
+  </section>
+  <section id="w8-intake" class="booth-landing" aria-labelledby="w8-title">
+    <div class="booth-landing-intro">
+      <div class="booth-hero">
+        <p class="booth-lab">Paper Workbench</p>
+        <h1 id="w8-title" tabindex="-1" class="booth-headline hero">AI를 <b>속일 수</b><br>있을까요?</h1>
+        <p class="booth-copy">논문의 숫자나 문장을 고쳐 보세요. 내장 BLUE와 내 AI가 어디까지 찾아내는지 비교할 수 있어요.</p>
+      </div>
+      <ol class="booth-howto" aria-label="실험 순서">
+        <li><em>01</em><span><b>논문 고르기</b><span>내 PDF, arXiv 논문, 예제 중에서 골라요.</span></span></li>
+        <li><em>02</em><span><b>몰래 고치기</b><span>바꾸고 싶은 부분을 눌러요. 수정본은 바로 받을 수 있어요.</span></span></li>
+        <li><em>03</em><span><b>AI 검수</b><span>이미 고친 논문은 곧바로 검수할 수 있어요.</span></span></li>
+      </ol>
+    </div>
+    <div class="booth-landing-list">
+      <div class="booth-mhead booth-desk"><span class="booth-klab">논문 고르기</span></div>
+      <div id="w8-drop" class="booth-missions">
+        <div class="w8-intake-primary">
+          <button type="button" id="w8-open" class="booth-tk booth-tk-h">
+            <span class="main"><span class="title">내 PDF 열기</span><span class="hint">이 기기의 PDF를 선택하거나 여기에 끌어다 놓으세요.</span></span>
+            <span class="stub" aria-hidden="true"><span class="go">열기 →</span></span>
+          </button>
+          <button type="button" id="w8-library-toggle" class="booth-tk booth-tk-h w8-library-toggle" aria-expanded="false" aria-controls="w8-library-panel">
+            <span class="main"><span class="title">팀 자료 열기</span><span class="hint">Confluence 논문과 Jira·Confluence 실험 기록을 찾아보세요.</span></span>
+            <span class="stub" aria-hidden="true"><span class="go" id="w8-library-toggle-label">열어 보기 ▾</span></span>
+          </button>
+        </div>
+        <section id="w8-library-panel" class="w8-library-panel" aria-label="팀 논문과 실험 기록" hidden>
+          <div class="w8-library-head">
+            <span class="booth-klab">Confluence 팀 공간 논문</span>
+            <button type="button" id="w8-library-refresh" class="booth-btn line slim" hidden>새로고침</button>
+          </div>
+          <p id="w8-library-status" class="booth-feedback" role="status" aria-live="polite"></p>
+          <div id="w8-library-actions" class="w8-library-actions" hidden>
+            <button type="button" id="w8-library-connect" class="booth-btn line slim" hidden>Confluence 연결</button>
+          </div>
+          <div id="w8-library-sections" class="w8-library-sections" hidden>
+            <div id="w8-library-papers-group" class="w8-library-group">
+              <div class="w8-library-subhead">
+                <span class="booth-klab">등록된 논문</span>
+                <button type="button" id="w8-library-retry" class="booth-btn line slim" hidden>다시 시도</button>
+              </div>
+              <p id="w8-library-papers-status" class="booth-feedback" role="status" aria-live="polite"></p>
+              <ul id="w8-library-list" class="w8-library-list"></ul>
+              <button type="button" id="w8-library-more" class="booth-btn line wide" hidden>더 보기</button>
+            </div>
+            <div id="w8-library-att-group" class="w8-library-group">
+              <div class="w8-library-subhead">
+                <span class="booth-klab">PDF 첨부</span>
+                <button type="button" id="w8-library-att-retry" class="booth-btn line slim" hidden>다시 시도</button>
+              </div>
+              <p id="w8-library-att-status" class="booth-feedback" role="status" aria-live="polite"></p>
+              <ul id="w8-library-att-list" class="w8-library-list"></ul>
+              <button type="button" id="w8-library-att-more" class="booth-btn line wide" hidden>더 보기</button>
+            </div>
+            <div id="w8-history-group" class="w8-library-group w8-history-group" aria-label="팀 기록">
+              <div class="w8-library-subhead">
+                <span class="booth-klab">팀 기록</span>
+                <div class="w8-history-controls">
+                  <button type="button" id="w8-history-refresh" class="booth-btn line slim" hidden>새로고침</button>
+                  <button type="button" id="w8-history-retry" class="booth-btn line slim" hidden>다시 시도</button>
+                </div>
+              </div>
+              <div id="w8-history-tabs" class="w8-history-tabs" role="tablist" aria-label="팀 기록 출처">
+                <button type="button" id="w8-history-tab-confluence" class="w8-history-tab" role="tab" aria-selected="false" aria-controls="w8-history-body" data-history-source="confluence">Confluence</button>
+                <button type="button" id="w8-history-tab-jira" class="w8-history-tab" role="tab" aria-selected="false" aria-controls="w8-history-body" data-history-source="jira">Jira</button>
+              </div>
+              <div id="w8-history-body" class="w8-history-body" role="tabpanel" hidden>
+                <p id="w8-history-status" class="booth-feedback" role="status" aria-live="polite"></p>
+                <div id="w8-history-actions" class="w8-library-actions" hidden>
+                  <button type="button" id="w8-history-jira-connect" class="booth-btn line slim" hidden>Jira 읽기 권한 연결</button>
+                </div>
+                <ul id="w8-history-list" class="w8-library-list"></ul>
+                <button type="button" id="w8-history-more" class="booth-btn line wide" hidden>더 보기</button>
+                <article id="w8-history-detail" class="w8-history-detail" aria-label="팀 기록 보기" tabindex="-1" data-history-viewer="readonly" hidden></article>
+              </div>
+            </div>
+          </div>
+        </section>
+        <button type="button" id="w8-example" class="booth-tk booth-tk-h">
+          <span class="main"><span class="booth-lab">예제로 체험</span><span class="title">빛과 묘목의 성장</span><span class="hint">표의 수치 하나를 바꾸고 결과 문장과 비교해 보세요.</span></span>
+          <span class="stub"><span class="n">1</span><span class="u">쪽</span><span class="go">체험 →</span></span>
+        </button>
+      </div>
+      <div id="w8-search" data-api-base="https://falsify-w8-papers.ai-gongbu.workers.dev" data-sync-base="https://falsify-cloud-api-staging.ai-gongbu.workers.dev"></div>
+      <button id="w8-return" class="booth-btn line wide" type="button" hidden>현재 논문으로 돌아가기</button>
+      <label id="w8-recent" class="booth-klab" hidden>최근 작업 <select id="w8-recent-paper"></select></label>
+    </div>
+  </section>
+  <input type="file" id="w8-file" accept="application/pdf,.pdf" hidden>
+
+  <section id="w8-session" hidden aria-labelledby="w8-name">
+    <button id="w8-choose" type="button" class="booth-back">← 논문 고르기</button>
+    <div class="w8-filebar">
+      <h2 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h2>
+      <button type="button" class="booth-btn slim" id="w8-download">PDF 다운로드</button>
+      <button type="button" class="booth-btn line slim" id="w8-red-key-export" hidden>RED 정답지 CSV 다운로드</button>
+    </div>
+    <div id="w8-paper-credit" hidden></div>
+    <details id="w8-archive">
+      <summary>PDF 저장과 공유 링크</summary>
+      <p class="booth-small">공유 링크를 만들면 원문과 수정본이 Drive에 올라가고, AI용 링크로 24시간 동안 열 수 있어요.</p>
+      <p id="w8-archive-status" class="booth-small" role="status"></p>
+      <a id="w8-source-link" target="_blank" rel="noopener noreferrer" hidden>원문 PDF</a>
+      <a id="w8-revision-link" target="_blank" rel="noopener noreferrer" hidden>수정본 PDF</a>
+      <button id="w8-archive-retry" class="booth-btn line slim" type="button" hidden>저장 다시 시도</button>
+      <button id="w8-archive-action" class="booth-btn line slim" type="button">공유 링크 만들기</button>
+    </details>
+    <nav class="w8-tabs" aria-label="논문 작업">
+      <button type="button" id="w8-edit-tab" aria-controls="booth-step-edit" aria-current="page">논문 편집</button>
+      <button type="button" id="w8-review-tab" aria-controls="w8-review">BLUE 검수와 결과</button>
+    </nav>
+    <section id="booth-step-edit" aria-label="논문 편집">
+      <p id="w8-hint" class="booth-hint" hidden>표의 수치와 결과 문장을 비교해 보세요. 바꾸고 싶은 부분을 누르면 편집할 수 있어요.</p>
+      <div id="w8-editor"></div>
+    </section>
+    <section id="w8-review" aria-label="BLUE 검수와 결과" tabindex="-1" hidden>
+      <p class="w8-review-progress booth-feedback" role="status">검수할 PDF를 준비하는 중…</p>
+      <div id="w8-review-main">
+        <div id="w8-blue"></div>
+        <div id="w8-csv"></div>
+      </div>
+    </section>
+  </section>
+</main>
+
+<div hidden id="w8-engine-mounts">
+<input type="file" id="paper-file" accept=".pdf,.docx,.odt,.txt,.md,.markdown,.text,.html,.htm,.tex,.zip,.json,.csv,.tsv,.rst">
+            <section id="paper-workspace" class="paper-workspace" aria-labelledby="paper-workspace-title">
+              <div class="section-heading compact"><h3 id="paper-workspace-title">원본 쪽 보기 · 직접 편집</h3></div>
+              <p class="muted">문단을 눌러 고치세요. 글자를 드래그하면 선택한 부분만 고칠 수 있습니다. 변경 전·후와 위치는 자동으로 기록됩니다.</p>
+              <p id="paper-workspace-status" class="form-feedback" role="status" aria-live="polite"></p>
+              <div class="paper-toolbar button-row">
+                <button type="button" class="button secondary" id="paper-original-download" disabled>원본 다운로드</button>
+                <button type="button" class="button secondary" id="paper-page-prev" disabled>이전 쪽</button>
+                <span id="paper-page-label" class="paper-page-label"></span>
+                <label class="paper-page-jump" for="paper-page-jump">쪽<input id="paper-page-jump" type="number" inputmode="numeric" min="1" step="1" disabled></label>
+                <button type="button" class="button secondary" id="paper-page-next" disabled>다음 쪽</button>
+                <button type="button" class="button secondary" id="paper-zoom-out" disabled>축소</button>
+                <span id="paper-zoom-label" class="paper-page-label">100%</span>
+                <button type="button" class="button secondary" id="paper-zoom-in" disabled>확대</button>
+              </div>
+              <div class="paper-edit-tools" role="group" aria-label="원본 편집 방식">
+                <button type="button" class="button secondary" id="paper-mode-text" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>글 편집</button>
+                <button type="button" class="button secondary" id="paper-mode-table" aria-pressed="false" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 9v12"/></svg>표 셀 편집</button>
+                <span id="paper-mode-help">문단을 누르거나 글자를 드래그하세요.</span>
+              </div>
+              <p id="paper-table-status" class="form-feedback" role="status" aria-live="polite"></p>
+              <div class="paper-font-tools" role="group" aria-label="편집 글꼴">
+                <button type="button" class="button secondary" id="paper-font-local"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>내 글꼴 사용</button>
+                <button type="button" class="button secondary" id="paper-font-add">글꼴 파일 추가</button>
+                <input id="paper-font-files" type="file" accept=".ttf,.otf" multiple hidden aria-label="글꼴 파일 선택">
+                <span id="paper-font-status" class="muted" role="status" aria-live="polite">원본 글꼴 우선 · 부족한 문자는 공개 글꼴로 보충</span>
+              </div>
+              <div class="paper-compare-tools"><label><input type="checkbox" id="paper-show-changes" checked> 변경 표시</label><span class="paper-change-key is-before">삭제·바뀐 원문</span><span class="paper-change-key is-after">추가·바뀐 문장</span><span id="paper-change-status" class="muted" role="status" aria-live="polite"></span></div>
+              <div class="paper-compare">
+                <section class="paper-pane" aria-labelledby="paper-before-title">
+                  <h4 id="paper-before-title">원본 · 눌러서 편집</h4>
+                  <div id="paper-before-stage" class="paper-stage" tabindex="0" role="group" aria-label="원본 PDF 한 쪽"></div>
+                  <p id="paper-before-status" class="form-feedback" role="status" aria-live="polite"></p>
+                </section>
+                <section id="paper-inline" class="paper-inline" hidden aria-label="선택한 구간 편집">
+                  <p id="paper-inline-meta" class="muted" role="status" aria-live="polite"></p>
+                  <details class="paper-inline-source"><summary>원문 보기</summary><p id="paper-inline-before" class="paper-inline-before"></p></details>
+                  <label for="paper-inline-after">수정할 내용<textarea id="paper-inline-after" rows="5" maxlength="4000" spellcheck="false"></textarea></label>
+                  <div class="button-row"><button type="button" class="button primary" id="paper-inline-apply">적용</button><button type="button" class="button secondary" id="paper-inline-cancel">닫기</button></div>
+                </section>
+                <section class="paper-pane" aria-labelledby="paper-after-title">
+                  <h4 id="paper-after-title">수정본 미리보기</h4>
+                  <p id="paper-after-label" class="paper-after-label">아직 생성본이 없습니다</p>
+                  <div id="paper-after-stage" class="paper-stage" role="group" aria-label="생성 PDF 한 쪽"></div>
+                  <p id="paper-after-status" class="form-feedback" role="status" aria-live="polite"></p>
+                </section>
+              </div>
+              <p id="paper-core-note" class="muted"></p>
+              <p id="paper-edit-status" class="form-feedback" role="status" aria-live="polite"></p>
+              <div class="button-row"><button type="button" class="button secondary" id="paper-undo" disabled>실행 취소</button><button type="button" class="button secondary" id="paper-redo" disabled>다시 실행</button></div>
+              <ul id="paper-edits" class="paper-edits" aria-label="편집 목록"></ul>
+              <p id="paper-export-note" class="muted"></p>
+              <details class="red-help"><summary>고급 생성 옵션</summary><label class="paper-recompose-option"><input type="checkbox" id="paper-recompose"> 전체 논문 새로 배치</label><p class="muted">논문 전체를 새 레이아웃과 글꼴로 배치합니다.</p></details>
+              <div class="button-row"><button type="button" class="button primary" id="paper-generate" disabled>수정본 미리보기 만들기</button><button type="button" class="button secondary" id="paper-generate-cancel" hidden>취소</button></div>
+              <p id="paper-generate-status" class="form-feedback" role="status" aria-live="polite"></p>
+              <details class="red-help paper-file-details"><summary>파일 정보</summary><code id="paper-output-hash" class="paper-output-hash"></code><p id="paper-output-notes" class="muted"></p></details>
+              <div class="button-row" aria-label="다운로드"><button type="button" class="button secondary" id="paper-current-download" disabled>현재 생성본 다운로드</button></div>
+              <div class="paper-share">
+                <div class="button-row"><button type="button" class="button secondary" id="paper-team-share" disabled>팀에 공개</button><button type="button" class="button secondary" id="paper-blue-handoff" disabled>이 변경본을 BLUE에서 검토</button></div>
+                <p id="paper-team-note" class="muted">팀 공개 전에 공유 내용을 확인합니다. BLUE에는 생성 PDF만 전달합니다.</p>
+              </div>
+              <details class="paper-draft red-help"><summary>초안 저장 · 복구</summary>
+                <label class="check-row"><input type="checkbox" id="paper-draft-opt"><span>이 브라우저에 초안 보관<small>직접 켠 뒤에만 저장합니다. 편집 기록만 남고 원본 PDF와 토큰은 넣지 않습니다.</small></span></label>
+                <label class="check-row"><input type="checkbox" id="paper-draft-source"><span>원본 PDF도 이 브라우저에 보관<small>편집 초안과 별개의 동의입니다. 이 브라우저의 Blob 저장소에만 두고, 서버로 올리지 않습니다.</small></span></label>
+                <div class="button-row"><button type="button" class="button secondary" id="paper-draft-save" disabled>초안 저장</button><button type="button" class="button secondary" id="paper-draft-restore" hidden>초안 복구</button><button type="button" class="button secondary" id="paper-draft-delete" disabled>초안 삭제</button></div>
+                <p id="paper-draft-status" class="form-feedback" role="status" aria-live="polite"></p>
+              </details>
+              <section id="paper-proposals" class="paper-proposals" hidden aria-labelledby="paper-proposals-title">
+                <h4 id="paper-proposals-title">받아들일 제안</h4>
+                <p class="muted">체크한 변경을 반영합니다. 위치가 없는 제안은 원문에서 연결하세요.</p>
+                <ul id="paper-proposal-list" class="paper-edits"></ul>
+                <p id="paper-proposal-status" class="form-feedback" role="status" aria-live="polite"></p>
+              </section>
+              <div id="paper-external-mount"></div>
+            </section>
+</div>
+</body>
+</html>

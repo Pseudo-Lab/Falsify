@@ -1,0 +1,18 @@
+{
+  "schema": "falsify.team-workbench-source.v1",
+  "upstreamRepository": "https://github.com/Shinick-Han/falsify-workbench",
+  "applicationSourceCommit": "a49435691a8f6be1bcd160db1e72d65148a0fba8",
+  "applicationVersion": "0.2.0-alpha.101",
+  "destinationRepository": "https://github.com/Pseudo-Lab/Falsify",
+  "destinationBranch": "main",
+  "destinationSubtree": "tools/workbench",
+  "documentationOverlay": [],
+  "pagesUrl": "https://pseudo-lab.github.io/Falsify/",
+  "guideFileSha256": "5180e82f65f0bb5d3a76d8486f343b828686d92584f4fd88f8585d8079848dce",
+  "sourceOnly": true,
+  "teamApproval": "not_claimed",
+  "scientificValidation": "not_claimed",
+  "includesPrivateResearch": false,
+  "includesPatchedEditorWasm": true,
+  "installsRootActions": true
+}

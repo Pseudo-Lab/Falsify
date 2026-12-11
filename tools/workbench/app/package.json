@@ -1,0 +1,36 @@
+{
+  "name": "falsify-paper-workbench",
+  "version": "0.2.0-alpha.101",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "scripts": {
+    "build:latex": "node scripts/build-latex-workbench.mjs",
+    "build:fonts": "node scripts/build-paper-fonts.mjs",
+    "build:plottracer": "node scripts/build-plottracer.mjs",
+    "build:chart-redraw": "node scripts/build-chart-redraw.mjs",
+    "build:chart-shape": "node scripts/build-chart-shape.mjs && node scripts/build-chart-shape-editor.mjs && node scripts/build-chart-mark-editor.mjs",
+    "build:blue-visual": "node scripts/build-blue-visual.mjs",
+    "build:import": "node scripts/build-import.mjs",
+    "build:preview": "node scripts/build-preview.mjs",
+    "build:browser-pdf": "node scripts/build-browser-pdf.mjs",
+    "test:browser-pdf": "node scripts/build-browser-pdf.mjs && node --test tests/browser-pdf.spec.mjs",
+    "test": "node scripts/test.mjs",
+    "test:browser": "node tests/visual-workflow.browser.cjs && node tests/booth-excluded-browser.spec.cjs",
+    "build:paragraph-pdf": "node scripts/build-paragraph-pdf.mjs",
+    "build:table-pdf": "node scripts/build-table-pdf.mjs",
+    "build:pdf-edit-pipeline": "node scripts/build-pdf-edit-pipeline.mjs",
+    "test:paragraph-pdf": "node scripts/build-paragraph-pdf.mjs && node --test tests/paragraph-pdf.spec.mjs"
+  },
+  "dependencies": {
+    "@unified-latex/unified-latex-util-parse": "1.8.4",
+    "fflate": "0.8.3",
+    "mupdf": "1.28.1",
+    "parse5": "8.0.1",
+    "pdfjs-dist": "6.4.299"
+  },
+  "devDependencies": {
+    "core-js": "3.51.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.64.1"
+  }
+}

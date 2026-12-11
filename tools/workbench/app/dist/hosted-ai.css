@@ -1,0 +1,77 @@
+/* Hosted AI execution panel: same airport surface and tokens as the workbench. No status lamp, no shadow.
+   Cloud execution is the default when configured; the local companion/CLI path stays optional. */
+.hosted-ai{margin:0 0 20px;padding:18px 20px 8px;background:var(--paper);border:1px solid var(--line);border-left:5px solid var(--ink);border-radius:var(--radius);min-width:0}
+.hosted-ai .step-head{display:flex;gap:14px;align-items:flex-start;margin-bottom:6px}
+.hosted-ai .step-head h2{margin:0 0 4px}
+.hosted-ai .step-head p{max-width:78ch;color:var(--muted);font-size:13px}
+.hosted-ai .step-code{width:34px;background:var(--ink);color:var(--paper)}
+.hosted-ai p{margin:6px 0}
+.hosted-ai .muted{color:var(--muted);font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.hosted-ai .form-feedback{font-size:12px;color:var(--muted);margin:8px 0;min-height:20px;overflow-wrap:anywhere}
+.hosted-ai .form-feedback.error{color:var(--red-ink)}
+.hosted-ai .form-feedback:empty,.hosted-ai .muted:empty{display:none}
+.hosted-ai label{display:block;margin:12px 0 0;font-size:12px;font-weight:600;color:var(--ink)}
+.hosted-ai label>select,.hosted-ai label>input,.hosted-ai label>textarea{display:block;margin-top:6px;font-weight:400}
+.hosted-ai input[type=file]{display:block;margin-top:8px;padding:8px 10px;background:var(--paper);border:1px solid #9aa3aa;border-radius:var(--radius);width:100%;max-width:560px}
+.hosted-ai input[type=text],.hosted-ai input[type=password]{background:var(--paper);border:1px solid #9aa3aa;border-radius:var(--radius);padding:9px 11px;color:var(--ink);width:100%;max-width:360px}
+.hosted-ai textarea{min-height:92px;resize:vertical;font-family:var(--font)}
+.hosted-ai .button-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}
+.hosted-ai-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:4px 18px;max-width:760px;margin-top:6px}
+.hosted-ai-login{max-width:420px;padding:14px 16px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.hosted-ai-login h3{margin:0 0 4px}
+.hosted-ai-session{display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;margin:10px 0;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface)}
+.hosted-ai-session p{margin:0;font-size:12px;font-weight:600;overflow-wrap:anywhere}
+.hosted-ai #hosted-ai-file-status{font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.hosted-ai #hosted-ai-job{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.hosted-ai #hosted-ai-job h3{font-size:15px;letter-spacing:-.01em}
+.hosted-ai #hosted-ai-result-section,.hosted-ai #hosted-ai-artifacts-section{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+.hosted-ai #hosted-ai-result-section h3,.hosted-ai #hosted-ai-artifacts-section h3{font-size:15px;margin-bottom:6px}
+.hosted-ai-items{list-style:none;margin:8px 0;padding:0;display:grid;gap:6px;max-height:360px;overflow:auto;overscroll-behavior:contain}
+.hosted-ai-item{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:4px;background:var(--surface);font-size:12px}
+.hosted-ai-item-status{grid-column:1;font-size:11px;font-weight:700;letter-spacing:.02em;color:var(--red-ink)}
+.hosted-ai-item-name{grid-column:1;font-weight:600;overflow-wrap:anywhere}
+.hosted-ai-item.muted,.hosted-ai-item>span.muted{font-size:11px;font-weight:400}
+.hosted-ai-artifact>span.muted{grid-column:1}
+.hosted-ai-artifact>button{grid-column:2;grid-row:1/3;min-height:34px;padding:6px 12px;white-space:nowrap}
+.hosted-ai .text-button{align-self:center}
+@media(max-width:700px){
+.hosted-ai{padding:14px 14px 6px;border-left-width:4px}
+.hosted-ai .button-row{flex-direction:column;align-items:stretch}
+.hosted-ai .button-row .button,.hosted-ai .button-row .text-button{width:100%;justify-content:center}
+.hosted-ai-item{grid-template-columns:minmax(0,1fr)}
+.hosted-ai-artifact>button{grid-column:1;grid-row:auto;width:100%}
+}
+
+/* Hosted RED selection -> edited PDF -> BLUE handoff. Same tokens, flat airport surface. */
+.hosted-ai-advanced{margin:12px 0 4px}
+.hosted-ai-advanced>summary{cursor:pointer;min-height:34px;padding:6px 0;font-size:12px;font-weight:600}
+.hosted-ai-advanced .check-row{margin:2px 0 10px}
+.hosted-ai-candidates{display:grid;gap:10px;margin:8px 0 12px}
+.hosted-ai-candidates h4{margin:6px 0 0;font-size:11px;font-weight:700;letter-spacing:.03em;color:var(--muted)}
+.hosted-ai-candidate{padding:10px 12px;border:1px solid var(--line);border-radius:4px;background:var(--surface);min-width:0}
+.hosted-ai-candidate-head{margin:0;font-size:13px;font-weight:600}
+.hosted-ai-candidate-head small{display:block;color:var(--muted);font-size:11px;font-weight:400;margin-top:3px;overflow-wrap:anywhere}
+.hosted-ai-diff{display:grid;gap:4px;margin-top:8px}
+.hosted-ai-diff p{display:grid;grid-template-columns:62px minmax(0,1fr);gap:8px;margin:0;align-items:start}
+.hosted-ai-diff-label{padding-top:5px;font-size:10px;font-weight:700;letter-spacing:.02em;color:var(--muted)}
+.hosted-ai-diff-label.is-before{color:var(--red-ink)}
+.hosted-ai-diff-label.is-after{color:#1e5c33}
+.hosted-ai-diff code{display:block;padding:5px 7px;border:1px solid var(--line);border-radius:3px;background:var(--paper);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+.hosted-ai-candidate details{margin-top:6px}
+.hosted-ai-candidate details summary{cursor:pointer;font-size:11px;color:var(--muted)}
+.hosted-ai-candidate details p{margin:4px 0 0;font-size:12px;overflow-wrap:anywhere}
+.hosted-ai #hosted-ai-edited-section{margin-top:16px;padding-top:12px;border-top:1px solid var(--line)}
+.hosted-ai #hosted-ai-edited-note{overflow-wrap:anywhere}
+.hosted-ai #hosted-ai-apply-status{min-height:0}
+@media(max-width:700px){
+.hosted-ai-diff p{grid-template-columns:1fr}
+.hosted-ai-diff-label{padding-top:0}
+}
+
+/* Secondary invite registration under the primary login. Collapsed by default. */
+.hosted-ai-register{max-width:420px;margin:10px 0 0;padding:0}
+.hosted-ai-register>summary{cursor:pointer;min-height:38px;padding:8px 0;font-size:12px;font-weight:600}
+.hosted-ai-register label{margin-top:10px}
+.hosted-ai-register .button-row{margin:12px 0 0}
+.hosted-ai-presets{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 6px}
+@media(max-width:700px){.hosted-ai-presets{flex-direction:column}.hosted-ai-presets .button{width:100%;justify-content:center}}

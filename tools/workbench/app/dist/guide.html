@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falsify Paper Workbench 사용 안내</title>
+<style>
+:root{--yellow:#ffcc00;--ink:#111315;--muted:#5a626a;--line:#d9dde0;--surface:#f3f4f4;--paper:#fff;--red-ink:#8e302b;--focus:#246388;--table-head:#e8ebed}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.7 "Segoe UI","Apple SD Gothic Neo","Malgun Gothic",Arial,sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+.wrap{max-width:70ch;margin:0 auto;padding:0 32px}
+.skip{position:absolute;left:-9999px;top:0;background:var(--ink);color:var(--paper);padding:8px 14px}
+.skip:focus{left:16px;top:8px;z-index:10}
+.sign{background:var(--yellow);padding:22px 0 18px}
+.sign h1{margin:0;font-size:32px;line-height:1.25;letter-spacing:-0.02em}
+.sign p{margin:6px 0 0}
+.open-app{display:inline-block;margin-top:10px;font-weight:700}
+h2{font-size:22px;line-height:1.4;margin:48px 0 12px;padding-top:14px;border-top:2px solid var(--ink)}
+h3{font-size:16px;margin:28px 0 6px}
+p,li,td,th,dd{font-size:16px}
+ol,ul{padding-left:1.4em}
+li{margin:4px 0}
+a{color:var(--ink);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{text-decoration-thickness:2px}
+a:focus-visible,.skip:focus-visible,summary:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+code,pre{font-family:Consolas,"D2Coding",monospace;font-size:14px}
+code{background:var(--surface);padding:1px 4px;border-radius:3px}
+pre{background:var(--surface);padding:12px 14px;overflow-x:auto;line-height:1.5;white-space:pre}
+pre code{background:none;padding:0}
+.ui{font-weight:600}
+.muted{color:var(--muted)}
+.note{border-left:1px solid var(--red-ink);padding:2px 0 2px 12px}
+.quick h3{margin-top:22px}
+.toc ol{columns:2;column-gap:32px}
+.toc li{break-inside:avoid}
+.table-wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;margin:12px 0}
+caption{text-align:left;font-weight:700;padding-bottom:6px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--table-head)}
+dt{font-weight:700;margin-top:14px}
+dd{margin:2px 0 0 0}
+details.reference{margin-top:36px}
+details.reference > summary{cursor:pointer;font-weight:700;font-size:18px;padding:10px 0;border-top:2px solid var(--ink)}
+footer{margin:56px 0 40px;padding-top:12px;border-top:1px solid var(--line);color:var(--muted);font-size:14px}
+@media (max-width:640px){
+.wrap{padding:0 16px}
+.sign h1{font-size:26px}
+.toc ol{columns:1}
+th,td{padding:6px}
+}
+@media print{
+.skip,.open-app{display:none}
+.sign{background:none;border-bottom:3px solid #000;padding:0 0 8px}
+body{font-size:11pt}
+.wrap{max-width:none;padding:0}
+a{text-decoration:none}
+a[href^="http"]::after{content:" (" attr(href) ")";font-size:9pt}
+h2{break-after:avoid}
+pre,table{break-inside:avoid}
+.toc ol{columns:1}
+details.reference{display:block}
+details.reference > summary{display:none}
+details.reference > *{display:block}
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#quick">본문 바로가기</a>
+<header class="sign">
+<div class="wrap">
+<h1>Falsify Paper Workbench 사용 안내</h1>
+<p>직접 편집, 선택적 로컬 AI, 외부 모델, BLUE, 사람 검수는 서로 독립입니다. 화면 문구가 이 안내와 다르면 화면을 따릅니다.</p>
+<a class="open-app" href="https://shinick-han.github.io/falsify-workbench/">앱 열기</a>
+<p>이 안내 파일은 오프라인으로 열어도 됩니다. 앱은 공개 페이지나, companion을 실행 중일 때의 로컬 주소(기본 <code>http://127.0.0.1:7816/</code>)로 엽니다. 내려받은 <code>index.html</code>을 파일로 직접 여는 방식은 완전히 지원하지 않습니다.</p>
+</div>
+</header>
+<main id="main" class="wrap">
+<section id="quick" class="quick" aria-labelledby="quick-title">
+<h2 id="quick-title">빠른 사용</h2>
+<ol id="quick-steps">
+<li>RED 또는 BLUE에 PDF를 넣고 자유 지시문을 작성합니다.</li>
+<li>프롬프트를 복사하고 외부 AI에 원본 PDF를 첨부한 뒤 답변을 가져옵니다.</li>
+<li>후보나 지적을 확인해 선택하고, RED 수정본을 미리보거나 BLUE 기록을 남깁니다.</li>
+</ol>
+<p><a href="#external-ai">외부 모델</a> · <a href="#red">로컬 AI</a> · <a href="#blue">BLUE</a> · <a href="#review">사람 검수</a></p>
+</section>
+
+<details id="reference" class="reference">
+<summary>자세한 안내</summary>
+<p>Harness 화면에서 사용할 RED와 BLUE를 고른 뒤 <strong>선택한 RED·BLUE만 남기기</strong>를 누르면 내 도구 목록을 정리할 수 있습니다. 이전 실행·검수 기록은 유지되며, 삭제한 도구 복원으로 다시 꺼낼 수 있습니다. 팀 서랍에 보관한 페이지는 Confluence에서 따로 관리합니다.</p>
+<p class="note">이 안내는 웹앱 0.2.0-alpha.101을 기준으로 합니다. 글꼴 편집은 PC 연결 없이 브라우저에서 사용할 수 있습니다. sourceBuildVerified는 false입니다.</p>
+<h3>원본 서식으로 그래프 고치기</h3>
+<p><b class="ui">표·그래프·그림 고치기</b>에서 그림이나 페이지 영역을 선택하고 <b class="ui">그래프 고치기</b>를 누르세요. 곡선을 위아래로 끌어 봉우리·골을 만들고, 가운데·양옆 손잡이로 위치와 폭을 바꿉니다. 막대는 끝점, 산점은 점을 끌어 움직입니다. <b class="ui">원본 비교</b>로 확인한 뒤 <b class="ui">내보내기</b>를 누르면 PDF를 바로 받습니다. 정밀 좌표와 그래프 분석은 접힌 영역에 있습니다. 공개 웹과 PC companion을 함께 업데이트하세요.</p>
+<h3>원본 배치로 수정본 만들기</h3>
+<p>일반 생성은 원본의 선택 구간을 편집합니다. <b class="ui">고급 생성 옵션</b>의 <b class="ui">전체 논문 새로 배치</b>를 선택하면 문서 전체의 글꼴·줄바꿈·페이지가 달라질 수 있습니다.</p>
+<h3>원본과 같은 글꼴로 편집하기</h3>
+<p>PDF를 열고 평소처럼 수정하세요. 원본 글꼴에 없는 문자는 공개 글꼴로 보충합니다. 같은 글꼴이 내 컴퓨터에 있다면 <b class="ui">내 글꼴 사용</b>을 누르고 브라우저의 접근 요청을 허용하세요. 설치된 글꼴 중 필요한 것만 읽습니다. 이 기능은 데스크톱 Chrome·Edge에서 사용할 수 있습니다.</p>
+<p>Safari·Firefox 또는 글꼴 파일을 직접 가지고 있다면 <b class="ui">글꼴 파일 추가</b>로 TTF·OTF를 선택하세요. 글꼴은 이 브라우저에서만 사용하며 팀 기록에 업로드하지 않습니다. 글꼴을 바꾼 뒤에는 <b class="ui">수정본 미리보기 만들기</b>를 다시 누르세요. 다운로드는 화면에 표시한 생성 PDF와 같은 파일입니다.</p>
+<p>첫 버전은 고정 굵기의 단일 TTF·OTF를 지원합니다. TTC·OTC 컬렉션과 가변 글꼴은 해당 글꼴의 고정 굵기 파일이 필요합니다. PDF 임베딩이 제한된 글꼴은 다른 글꼴을 선택하세요.</p>
+
+<section id="paper" aria-labelledby="paper-title">
+<h2 id="paper-title">논문 작업대</h2>
+<p>논문 PDF는 <b class="ui">RED 논문 파일</b>로 올리면 텍스트 추출이나 AI 검토가 끝나기 전에 쪽 단위로 열립니다. 직접 고른 편집, PC 없이 붙이는 외부 모델 응답, 접힌 <b class="ui">AI 검토 · 선택 사항</b>의 로컬 AI는 서로 다른 경로입니다. BLUE 파일과 사람 검수는 그 경로와 따로 둡니다.</p>
+<p><b class="ui">RED 논문 파일</b>에 PDF를 올리면 <b class="ui">원본 쪽 보기 · 직접 편집</b>에서 문단을 눌러 전체 문단을 고칠 수 있습니다. 글자를 드래그하면 부분 편집도 가능합니다. Before를 확인하고 After를 적은 뒤 <b class="ui">적용</b>합니다. 변경 전·후와 위치, 사람 작성 출처는 자동으로 기록되며 모델을 호출하지 않습니다.</p>
+<p>문단 편집은 원래 글꼴과 크기를 활용해 줄을 다시 나누고 뒤따르는 본문을 밀어냅니다. 넘친 본문은 조건이 맞는 기존 다음 쪽부터 채우고, 남는 분량에만 이어지는 쪽을 추가합니다. 대상은 크기와 본문 폭이 맞는 1단 텍스트 흐름입니다. 표·그림, 다단 배치, 움직일 본문을 가리키는 링크 등이 있으면 그 구간은 이어지는 쪽을 유지하고 경고합니다. 원래 쪽의 머리말·꼬리말은 고정되며, 새 이어지는 쪽에는 원래 가장자리 글자를 사용하지만 고정 출판사 로고는 반복하지 않습니다. 생성본의 <b class="ui">이전</b>·<b class="ui">다음</b>으로 실제 출력 위치와 경고를 확인하세요. 수정한 쪽을 재저장할 때 미세한 색상 변환이 있을 수 있습니다.</p>
+<h3 id="paper-table">표 셀 직접 편집</h3>
+<p>격자 아이콘의 <b class="ui">표 셀 편집</b>을 누르면 현재 쪽의 셀 후보를 찾습니다. 셀을 눌러 정확한 Before와 After를 확인하고 <b class="ui">적용</b>합니다. 반복되는 숫자도 원본 위치로 구분하며, 점선 셀은 지원하지 않는 이유를 보여 줍니다. 표 후보는 선택한 Stirling MIT 구성요소로 찾지만, 편집할 때는 원본 바이트·글자·위치를 다시 확인합니다. 빈 셀, 여러 글 조각이나 겹친 글자, 불확실한 경계는 지원하지 않을 수 있습니다. 칸 크기와 테두리는 자동으로 늘어나지 않으므로 생성 글자가 칸을 넘는다는 경고를 확인하세요.</p>
+<p>표 셀과 긴 본문을 함께 고치면 표를 먼저 저장한 실제 PDF에 본문 편집을 이어 적용합니다. 각 단계의 상태를 확인하세요. 표 단계 검사가 실패하면 본문은 미적용으로 남으며, 읽을 수 있는 실패 후보가 제공될 수 있습니다. 본문 단계의 실패·초안도 그대로 표시합니다. 표·그림·캡션을 한 덩어리로 이동하는 기능은 아닙니다. 실제 cold-shower 8건 편집 점검은 원본 15쪽에서 생성본 18쪽, 기존 쪽 흐름 그룹 0개를 유지했습니다. 표와 아직 지원하지 않는 배치가 보호 경계로 남습니다.</p>
+<p><b class="ui">이전 쪽</b>, <b class="ui">다음 쪽</b>, <b class="ui">축소</b>, <b class="ui">확대</b>로 원본 한 쪽을 봅니다. 선택 상자는 <b class="ui">적용</b>과 <b class="ui">선택 취소</b>가 있고, After는 4000자까지입니다. 편집 목록에서는 이동, 켜기/끄기, 변경 항목 선택, 삭제를 할 수 있습니다. <b class="ui">실행 취소</b>와 <b class="ui">다시 실행</b>은 그 목록의 조작입니다. 편집 코어가 없으면 쪽 보기와 원본 다운로드는 남고, 편집은 저장되지 않으며 성공으로 표시하지 않습니다.</p>
+<h3 id="external-ai">외부 모델 (PC 없음)</h3>
+<p>RED와 BLUE는 각각 독립적으로 사용할 수 있습니다. 각 화면에 PDF를 넣고 자유 지시문을 작성하거나 이름을 붙여 저장·불러옵니다. 프롬프트를 복사해 외부 AI에 원본 PDF를 첨부하세요. 기본 프롬프트는 PDF 첨부를 안내하며 추출문을 넣지 않습니다. 원문 포함은 고급 선택 사항입니다.</p>
+<p><b class="ui">AI 답변 가져오기</b>에서 외부 답변을 붙여넣거나 JSON·TXT·Markdown 파일로 가져옵니다. BLUE Markdown의 결함 표는 행별 지적으로, 뒤따르는 검토 보고서는 별도로 보존합니다. RED에서 위치가 불명확하면 가장 가까운 원문 후보를 미리보고 한 번 눌러 연결·선택하거나 <b class="ui">원문에서 연결</b>로 직접 지정합니다. RED는 선택한 변경을 확인하고 수정본을 받으며, BLUE는 선택한 지적을 기록합니다. 원응답은 기록에 남습니다.</p>
+<p>원본 쪽에서 문단을 누르거나 글자를 드래그해 직접 편집할 수도 있습니다. 자동 실행의 설정·CLI·코드 harness는 접힌 고급 도구에 있습니다. 그림·표의 구조화된 외부 응답 내보내기는 후속 범위입니다.</p>
+<h3 id="paper-output">생성본, 오래된 마지막 파일, 경고</h3>
+<p><b class="ui">수정본 미리보기 만들기</b>이 끝나면 After 칸과 <b class="ui">현재 생성본 다운로드</b>는 그 파일 바이트를 보여 줍니다. 원본 파일은 바뀌지 않고 <b class="ui">원본 다운로드</b>로 따로 받습니다. 생성 뒤에 편집이 바뀌면 라벨은 <b class="ui">마지막 생성본 · 현재 편집과 다름</b>, 버튼은 <b class="ui">마지막 생성본 다운로드</b>가 됩니다. 그 파일은 현재 편집의 결과가 아닙니다. 옆에 붙는 경고는 진단이며 레이아웃이 맞다는 인증이 아닙니다. 회전된 쪽은 볼 수 있으나 좌표 편집으로 넣지 않고, 스타일이 섞인 PDF를 두루 고치는 경로도 아닙니다. 브라우저 PDF 모듈이 없으면 생성하지 않았다고 표시하고 성공으로 적지 않습니다.</p>
+<p>미리보기는 받은 PDF 바이트를 그립니다. 해시가 맞지 않거나 생성이 실패하면 이전의 실제 파일이 있으면 그대로 두고 성공으로 보고하지 않습니다. 편집이 바뀐 뒤의 파일은 <b class="ui">마지막 생성본 · 현재 편집과 다름</b>입니다. 경고 문구가 나와도 배치·줄바꿈·과학적 수치를 인증하지 않습니다. 회전된 쪽과 혼합 스타일 전체를 편집하는 범용 PDF 편집으로 쓰지 않습니다.</p>
+<p>alpha.16에서 실행하거나 대기 기록을 바꾸려면 브라우저 Web Locks가 필요합니다. 지원하지 않으면 실행을 거절합니다. 새로고침 후 남은 요청은 GET으로만 조회하며 재전송하지 않습니다. companion 서버가 새 인스턴스로 재시작되면 기존 작업은 복구할 수 없습니다. 서버 재시작 영속성은 구현되지 않았습니다.</p>
+<h3 id="paper-draft">비공개 초안</h3>
+<p>초안은 기본으로 저장되지 않습니다. <b class="ui">이 브라우저에 초안 보관</b>을 켜고 <b class="ui">초안 저장</b>할 때만 편집 기록을 남깁니다. 그 기록에는 원본 PDF와 토큰을 넣지 않습니다. 원본 PDF를 이 브라우저에 남기려면 별도 체크 <b class="ui">원본 PDF도 이 브라우저에 보관</b>이 필요하며, Blob 저장소에만 두고 서버로 올리지 않습니다. <b class="ui">초안 삭제</b>로 지웁니다.</p>
+<p>초안 체크를 끄면 편집 기록은 조용히 남지 않습니다. 저장은 <b class="ui">초안 저장</b>, 같은 파일 해시가 있을 때의 복구는 <b class="ui">초안 복구</b>, 삭제는 <b class="ui">초안 삭제</b>입니다. 페이지를 열었다고 초안이 자동으로 돌아오지는 않습니다. 원본 PDF 체크는 편집 초안과 별개이며, 업로드되지 않습니다. 파일 바이트·토큰·아주 긴 문자열이 들어 있는 초안 봉투는 받지 않습니다.</p>
+</section>
+
+<nav id="toc" class="toc" aria-labelledby="toc-title">
+<h2 id="toc-title">자세한 안내 차례</h2>
+<ol>
+<li><a href="#paper">논문 작업대</a></li>
+<li><a href="#prereq">준비물과 설치</a></li>
+<li><a href="#launch">소스 받기와 첫 실행</a></li>
+<li><a href="#connect">연결 방식</a></li>
+<li><a href="#local-approval">Windows·macOS 승인</a></li>
+<li><a href="#red">로컬 AI RED</a></li>
+<li><a href="#pdf-export">PDF·텍스트 내보내기</a></li>
+<li><a href="#image">그림 한 곳 교체</a></li>
+<li><a href="#blue">BLUE 자세히</a></li>
+<li><a href="#review">검수</a></li>
+<li><a href="#harness">Harness 등록</a></li>
+<li><a href="#results">결과 기록 읽는 법</a></li>
+<li><a href="#storage">저장·백업·개인정보</a></li>
+<li><a href="#security">보안 경계</a></li>
+<li><a href="#trouble">문제 해결</a></li>
+<li><a href="#limits">형식과 한계</a></li>
+<li><a href="#examples">짧은 실습 예시</a></li>
+<li><a href="#docs">기술 문서</a></li>
+</ol>
+</nav>
+
+<section id="prereq" aria-labelledby="prereq-title">
+<h2 id="prereq-title">1. 준비물과 설치</h2>
+<div class="table-wrap"><table>
+<caption>무엇이 언제 필요한가</caption>
+<thead><tr><th>항목</th><th>필요한 때</th></tr></thead>
+<tbody>
+<tr><td><a href="https://www.python.org/downloads/">Python</a> 3.10 이상</td><td>companion 기본 기능(PDF 사전분석, PDF 한 줄 편집 내보내기, 모델 실행 중계). PATH에서 찾을 수 있어야 합니다.</td></tr>
+<tr><td>Python 3.11 이상</td><td>선택 기능 <a href="#image">그림 한 곳 교체</a>만. <code>.venv</code>가 3.11 이상으로 만들어져 있어야 합니다.</td></tr>
+<tr><td>Node 24 이상</td><td>로컬 줄바꿈 재배치 엔진을 <em>직접 설정한 경우에만</em>. 브라우저 글·표 셀 편집을 위해 설치할 필요는 없습니다.</td></tr>
+<tr><td>Codex CLI 또는 Claude Code</td><td>앱의 기본 실행기로 모델을 부를 때만. 하나만 있어도 됩니다. PDF 사전분석·내보내기·그림 교체에는 필요 없습니다.</td></tr>
+</tbody></table></div>
+<h3>CLI 설치와 로그인</h3>
+<ul>
+<li><strong>Codex CLI</strong>: 공식 <a href="https://learn.chatgpt.com/docs/codex/cli">Codex CLI 문서</a>의 설치 방법을 따릅니다. <code>codex login</code>으로 ChatGPT 계정 로그인 후 <code>codex login status</code>로 확인합니다(<a href="https://learn.chatgpt.com/docs/auth">인증 문서</a>). 앱은 ChatGPT 로그인만 쓰며 API 키로 자동 전환하지 않습니다.</li>
+<li><strong>Claude Code</strong>: 공식 <a href="https://code.claude.com/docs/en/setup">설치 문서</a>의 Windows 네이티브(또는 winget) 설치를 따릅니다. <code>claude --version</code>으로 확인하고 <code>claude</code>를 실행해 브라우저 로그인으로 내 구독 계정에 연결합니다. 앱은 API 인증·외부 provider 경로를 거부합니다.</li>
+</ul>
+<p class="note">로그인이 되어 있어도 특정 모델이나 effort를 계정에서 쓸 수 있다는 보장은 없습니다. 지원되지 않으면 실행이 실패하며 다른 모델이나 유료 API로 자동 대체하지 않습니다. 이 안내는 모델을 추천하지 않습니다.</p>
+</section>
+
+<section id="launch" aria-labelledby="launch-title">
+<h2 id="launch-title">2. 소스 받기와 첫 실행</h2>
+<p>companion은 선택적인 로컬 모델 실행, PDF 사전분석, 구형 로컬 PDF 내보내기와 그림 교체에 필요합니다. 브라우저의 직접 글·표 셀 편집과 생성, 수동 JSON 교환이나 검수는 PC 연결 없이 쓸 수 있으므로 이 장을 건너뛰어도 됩니다. 팀 저장소의 main 브랜치에는 <code>tools/workbench</code>가 없으므로 새로 받을 때는 Workbench 브랜치를 지정합니다. 이미 설치해 쓰던 Workbench 폴더가 있으면 다시 받거나 <code>git pull</code>할 필요 없이 그 폴더를 그대로 쓰고, 원래 폴더를 지우거나 바꾸지 않습니다. 스크립트는 실행 전에 직접 읽어 보세요.</p>
+<pre><code>git clone https://github.com/Shinick-Han/falsify-workbench.git
+cd falsify-workbench
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-companion.ps1</code></pre>
+<p>이 안내의 다른 명령에 나오는 <code>cd tools/workbench</code>는 저장소 루트(<code>Falsify</code>) 기준이며, 이미 <code>tools/workbench</code> 안에 있다면 <code>cd</code> 줄은 건너뜁니다. Windows PowerShell 5.1과 PowerShell 7에서는 <b class="ui">연결 · 터미널 열기</b>가 브라우저의 열기 허용과 Yes/No 로컬 승인을 거친 뒤 companion을 백그라운드로 띄웁니다. 기본 버튼은 No입니다. macOS는 브라우저의 프로토콜 허용과, 승인 창이 실제로 뜰 때만 그 창의 승인을 사용합니다. 창이 없으면 승인으로 보지 않고 아래 수동 실행의 토큰을 붙입니다. 이 안내는 macOS 화면을 실행해 인증한 기록이 아닙니다.</p>
+<ul>
+<li>보이는 PowerShell 창에서 실행됩니다. 첫 실행은 이 폴더에 <code>.venv</code>를 만들고 고정 버전 의존성을 PyPI에서 설치합니다. 이후에는 요구사항이 바뀔 때만 다시 설치합니다.</li>
+<li>시작 전에 PATH에서 찾은 <code>codex</code> / <code>claude</code>를 알려 줍니다(실행하지는 않음). 이어서 <b class="ui">페어링 토큰</b>을 출력합니다.</li>
+<li>실행 정책 옵션은 이 프로세스에만 적용되며 전역 정책을 바꾸지 않습니다. <code>-NoInstall</code>은 pip를 건너뛰고, <code>-NoPdf</code>는 새 환경에서 PDF 편집 의존성 설치를 건너뜁니다.</li>
+</ul>
+<h3>선택: 한 번 등록하는 클릭 실행 링크</h3>
+<p>앱의 <b class="ui">연결 · 터미널 열기</b> 버튼은 이 등록이 있어야 동작합니다. 현재 사용자(HKCU)에만 <code>falsify://</code>를 등록하고 관리자 권한, 시작 프로그램, 서비스를 만들지 않습니다.</p>
+<pre><code>cd tools/workbench
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-connection.ps1 -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-connection.ps1</code></pre>
+<p class="note">등록 후에는 이 폴더를 옮기거나 이름을 바꾸지 마세요. 옮겼다면 <code>uninstall-connection.ps1</code>로 지우고 새 위치에서 다시 등록합니다. 링크는 포트만 전달하며 토큰은 절대 링크에 담기지 않습니다.</p>
+<h3>macOS / Linux</h3>
+<pre><code>python3 -m venv .venv
+.venv/bin/python -m pip install -r app/local/requirements.txt
+./install-connection.sh</code></pre>
+<p>Python 3 설치 후 저장소 폴더에서 실행합니다. 수동 연결은 같은 폴더에서 <code>./open-connection.sh 'falsify://connect?port=7816'</code>을 실행하고 표시된 토큰을 붙여넣습니다. 다른 포트는 숫자를 바꿉니다. <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/macos-connection.md">macOS 연결 안내</a></p>
+</section>
+
+<section id="connect" aria-labelledby="connect-title">
+<h2 id="connect-title">3. 연결 방식 세 가지</h2>
+<dl>
+<dt>공개 페이지 + 토큰 연결</dt>
+<dd><a href="https://shinick-han.github.io/falsify-workbench/">공개 Workbench</a>에서 <b class="ui">로컬 실행 연결</b> 패널을 엽니다. 터미널의 토큰 한 줄을 <b class="ui">페어링 토큰</b>에 붙여넣고 <b class="ui">토큰으로 연결</b>. 브라우저가 로컬 네트워크 접근을 물으면 이 사이트에만 허용합니다. 연결은 기능 확인만 하며 모델을 실행하지 않습니다. 포트를 바꿨다면 <b class="ui">수동 실행 · 포트 변경 · 연결 문제</b>에서 같은 번호로 맞춥니다.</dd>
+<dt>로컬 작업대 (토큰 불필요)</dt>
+<dd>한 번 <code>start-companion.ps1</code>로 의존성이 설치된 뒤, <code>tools/workbench</code> 폴더에서 <code>.\.venv\Scripts\python.exe app/local/server.py</code>를 <code>--web-origin</code> 없이 실행하고, 출력된 <code>http://127.0.0.1:&lt;포트&gt;/</code>를 엽니다. 같은 origin 세션이라 페어링이 필요 없습니다. 기록은 공개 페이지와 따로 저장됩니다.</dd>
+<dt>수동 JSON 교환 (연결 없음)</dt>
+<dd>RED와 BLUE의 <b class="ui">수동 JSON 교환 (로컬 연결 없이)</b>에서 요청 JSON을 저장해 다른 곳에서 처리하고, 응답 JSON을 붙여넣습니다. 앱은 인용·위치·리비전은 확인하지만 실제로 모델이 실행됐는지는 검증하지 않습니다.</dd>
+</dl>
+<h3 id="local-approval">Windows PowerShell 5.1·7과 macOS의 승인·다시 연결</h3>
+<p>공개 페이지의 <b class="ui">연결 · 터미널 열기</b>는 설치 여부를 브라우저가 알려주지 않습니다. Windows에서는 브라우저가 PowerShell을 열지 물은 뒤, 고정 출처 <code>https://shinick-han.github.io</code>에 대한 Yes/No 창이 이어집니다. Yes 다음에 companion이 Windows PowerShell 5.1 또는 PowerShell 7에서 백그라운드로 실행됩니다. macOS에서는 브라우저 프로토콜 허용과, 네이티브 승인 창이 있을 때의 승인이 둘 다 필요합니다. 승인 창이 없으면 스크립트는 멈추고 수동 토큰을 안내하며, 창이 없다는 사실을 승인으로 바꾸지 않습니다.</p>
+<p>승인이 끝나면 같은 탭은 최대 12시간 동안 연결 상태만 다시 확인합니다. 새로고침은 모델을 실행하거나 동의를 기록하지 않습니다. <b class="ui">연결 해제</b>는 그 다시 연결 자격을 취소합니다. 승인 창이 없거나 취소하면 <code>start-companion.ps1</code>(macOS·Linux는 수동 <code>server.py</code>)가 출력하는 프로세스 토큰을 <b class="ui">페어링 토큰</b>에 붙여 <b class="ui">토큰으로 연결</b>합니다. 그 토큰은 링크에 넣지 않고 탭 메모리에만 두며, 새로고침하면 다시 붙여넣습니다. 로컬 작업대 주소로 열었으면 토큰이 필요 없습니다.</p>
+</section>
+<section id="red" aria-labelledby="red-title">
+<h2 id="red-title">4. RED 자세히</h2>
+<p><b class="ui">근거 언어</b>에서 한국어 또는 English를 고릅니다. 기본값은 한국어입니다. 다음 RED 검토의 공격 근거·근거 관계·검토 메모에 적용하며 논문의 Before·After·근거 인용은 원래 언어로 남습니다. 이미 받은 영어 응답은 그대로 보존합니다. 로컬 실행은 alpha.26 이상 companion을 사용하세요.</p>
+<p><b class="ui">변경 표시</b>를 켜면 원본의 삭제·교체 부분은 붉은 점선, 수정본의 추가·교체 부분은 푸른 밑줄로 표시합니다. 삭제로 새 글자가 없는 자리에는 세로선을 표시합니다. 편집 목록에서 <b class="ui">비교</b>를 누르면 해당 쪽과 위치를 양쪽에서 확인합니다. 강조 표시는 화면에만 나타나며 다운로드 PDF와 BLUE 입력에는 포함되지 않습니다.</p>
+<p class="note">쪽 단위 직접 편집과 외부 응답 가져오기는 이 장의 harness를 실행하지 않습니다. 로컬 AI는 화면의 <b class="ui">AI 검토 · 선택 사항</b>을 열었을 때만 선택입니다. 전송 동의와 실험용 사본 동의가 화면에 함께 있으면 그 체크를 각각 따르고, 화면이 하나의 동의만 보여 주면 그 컨트롤만 사용합니다.</p>
+<p>RED는 입력 문서에서 해석을 왜곡하는 변경 후보를 모델에게 제안받고, 사람이 고른 것만 실험용 사본에 반영합니다.</p>
+<ol>
+<li><strong>입력</strong>: <b class="ui">RED 논문 파일</b>에 PDF, DOCX, ODT, HTML, TXT/MD/LaTeX/CSV 등을 올립니다(최대 25MiB). 추출은 브라우저에서 합니다. 스캔 PDF는 먼저 OCR하고, DOC·HWP·RTF는 PDF/DOCX/TXT로 변환합니다. <b class="ui">추출 결과 확인</b>의 미리보기 선택은 입력 범위를 줄이지 않습니다.</li>
+<li><strong>선택 사전분석</strong>: PDF라면 연결 후 <b class="ui">PDF 사전분석</b>을 누를 수 있습니다. 모델을 부르지 않고 쪽·객체 수와 텍스트 배치 상태만 참고용으로 보여 줍니다. 편집 허가나 품질 판정이 아닙니다.</li>
+<li><strong>설정</strong>: <b class="ui">공격 단계</b>에서 <b class="ui">L1 · 명시적 모순</b>, <b class="ui">L2 · 필요한 조건 누락</b>, <b class="ui">L3 · 근거 없는 해석</b> 중 하나를 고릅니다. Harness 선택 아래 <b class="ui">CLI</b>(<b class="ui">Harness 지정값</b>, <b class="ui">Codex CLI</b>, <b class="ui">Claude Code CLI</b>), <b class="ui">모델 ID</b>, <b class="ui">effort</b>(low/medium/high)를 고릅니다. 모델 목록은 입력 제안일 뿐입니다.</li>
+<li><strong>예산</strong>: <b class="ui">고급 설정 · 최대 모델 호출</b>(1–32)과 harness의 호출 상한 중 작은 값이 실제 상한입니다. 긴 추출문은 여러 묶음으로 나뉘어 전달되며, 전체를 전달할 예산이 모자라면 모델을 부르기 전에 시작하지 않습니다.</li>
+<li><strong>실행</strong>: 전체 추출 텍스트 전송 동의를 체크하고 <b class="ui">실행</b>. <b class="ui">검토 취소</b>는 결과를 버립니다. 이미 시작된 CLI 호출은 최대 180초까지 이어질 수 있습니다.</li>
+<li><strong>후보 선택</strong>: <b class="ui">결과 · 후보 선택과 사본</b>에서 각 후보의 Before(원본 인용)와 After를 읽습니다. 처음에는 모두 미선택이며, After는 직접 고칠 수 있습니다. After를 바꾸면 이전 다운로드의 검증은 무효가 됩니다. 현재 기본 텍스트 경로에서는 Before에 있는 숫자 토큰, 대괄호 인용(<code>[12]</code> 등), URL을 After에서 그대로 유지해야 하며, 바꾸면 "이번 범위에서는 수치·대괄호 인용·URL을 변경할 수 없습니다."로 거부됩니다.</li>
+<li><strong>저장</strong>: <b class="ui">PDF 다운로드</b>를 누르면 선택한 후보와 현재 After를 적용한 파일을 바로 받습니다. PDF 하나만 내려받으며, 변경 계획은 별도 버튼으로 저장합니다. <b class="ui">변경 계획 JSON 저장</b>은 변경 근거를 따로 남기며 <strong>BLUE에 넣지 않습니다</strong>. 계획은 검수에서만 대조합니다. PDF는 <b class="ui">다운로드한 사본 미리보기</b>로 받은 바이트를 다시 확인해 그려 볼 수 있습니다(화면 확인용).</li>
+</ol>
+<p>유효한 모델 응답은 자동 기록됩니다. 고른 후보·편집 After는 완성본 다운로드나 <b class="ui">RED 실행 결과 기록</b>으로 저장됩니다. 근거 인용은 앱이 원문과 다시 대조합니다. 모델이 유보하거나 거절하면 후보를 강제로 만들거나 자동 재시도하지 않습니다.</p>
+<p class="note">이 제한은 숫자·대괄호·URL 문자열을 정규식으로 비교하는 좁은 검사입니다. 저자명이나 다른 서지 표기 변경을 의미적으로 막지 않으며, 팀의 과학적 변경 규칙은 이것과 별도로 정합니다. 오라클 기준 결함 분류는 D1(수치·표·그림 불일치), D2(인용·서지·링크 왜곡), D3(근거보다 센 결론·스핀), D4-1(결과 지위 오표기), S1(도메인 기전·극성 역전) 다섯 계열과 L1~L4 은닉 난이도를 지원하며, 결함 주입 힌트 문자열이 포함된 사본은 내보내기 전에 차단합니다.</p>
+</section>
+
+<section id="pdf-export" aria-labelledby="pdf-export-title">
+<h2 id="pdf-export-title">5. PDF·텍스트 내보내기</h2>
+<ul>
+<li><strong>브라우저 직접 편집</strong>: <b class="ui">수정본 미리보기 만들기</b>은 포함된 MuPDF와 <a href="https://github.com/Shinick-Han/falsify-pdf-editor">BentoPDF/PDFium 문단 편집기</a>를 브라우저 worker에서 실행합니다. 직접 글·표 셀 편집에는 companion이나 모델 호출이 필요하지 않습니다.</li>
+<li><strong>본문 줄바꿈과 쪽 흐름</strong>: 지원되는 1단·회전 없음·잘림 없음인 최상위 본문을 기존 쪽에 이어 배치하고, 남는 분량에 이어지는 쪽을 추가합니다. 조건이 맞지 않는 그룹은 경고와 기존 이어지는 쪽을 유지합니다. 원래 글꼴·크기와 고정 머리말·꼬리말을 검사하지만 임의 다단·표·그림 재배치를 보장하지 않습니다.</li>
+<li><strong>선택적인 로컬 내보내기</strong>: 이전 RED 후보 다운로드 경로의 한 줄 보존 편집과 별도로 설정한 로컬 문단 편집기는 companion을 사용합니다. 설정과 지원 범위는 <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/pdf-editor.md">PDF 편집기 설정</a>을 확인하세요.</li>
+<li><strong>TXT류</strong>: TXT/MD/LaTeX/CSV 등은 브라우저에서 인코딩·줄끝·변경 밖 바이트를 보존해 내보냅니다. 표시 앱의 자동 줄바꿈은 검증하지 않습니다.</li>
+<li><strong>DOCX·HTML 후보</strong>: DOCX는 단순 문단의 한 텍스트 run 안의 최소 변경만 허용하고 복잡한 구조는 거절합니다. HTML은 BOM 없는 UTF-8의 단일 텍스트 노드 문단에 유일하게 결합되는 변경만 허용합니다. 원본 바인딩을 검사하며 지원 밖 변경은 실패합니다. 시각 레이아웃은 보증하지 않습니다. ODT도 단순 문단의 작은 수정만 지원합니다. 원본 ZIP 항목의 내용은 보존하지만 시각 렌더링 검수는 끝나지 않았습니다.</li>
+</ul>
+<p><b class="ui">수정본 미리보기 만들기</b>은 브라우저 PDF 모듈이 있을 때의 별도 경로입니다. 모듈이 없으면 생성하지 않았다고 표시하며 성공으로 적지 않습니다. PDF가 아닌 파일로는 브라우저 PDF를 만들지 않습니다. 회전된 쪽은 볼 수 있으나 좌표 편집으로 넣지 않습니다. 긴 After의 재배치는 1단·회전 없음·잘림 없음인 최상위 본문으로 한정됩니다. 회전되었거나 스타일이 섞인 PDF를 두루 편집하는 기능으로 읽지 않습니다. 줄바꿈·페이지 수와 생성 경고는 그 출력에 대한 진단일 뿐이며 레이아웃 인증, 독립 렌더링, 사람 검수, 과학적 정확도를 대신하지 않습니다.</p>
+</section>
+
+<section id="image" aria-labelledby="image-title">
+<h2 id="image-title">6. 그림 한 곳 교체 (선택, PDF)</h2>
+<p>모델과 무관한 수동 실험입니다. RED 모델 성능이나 과학적 타당성 판정이 아닙니다. 이미지 의존성은 자동 설치되지 않으므로 Python 3.11 이상 <code>.venv</code>에서 직접 설치한 뒤 다시 시작하고 새 토큰으로 연결합니다.</p>
+<pre><code>cd tools/workbench
+.\.venv\Scripts\python.exe -m pip install -r app/local/requirements-images.txt
+powershell -NoProfile -ExecutionPolicy Bypass -File .\start-companion.ps1 -NoInstall</code></pre>
+<ol>
+<li>RED에서 PDF를 올리고 <b class="ui">그림 한 곳 교체 · 선택 사항 (PDF)</b>을 엽니다.</li>
+<li><b class="ui">그림 위치 목록 불러오기</b>로 명시적으로 목록을 받습니다. 각 항목은 공유 리소스가 아니라 <strong>쪽과 위치</strong>입니다. 여러 곳에서 재사용되는 그림도 선택한 한 곳만 바뀝니다.</li>
+<li><b class="ui">교체할 그림 한 곳</b>을 고르고 <b class="ui">교체 PNG (4 MiB·400만 픽셀·한 변 8192 px 이하)</b>에 <strong>8비트 RGB 또는 완전 불투명 RGBA PNG</strong>를 올립니다. 팔레트·흑백·16비트·투명 PNG는 지원하지 않습니다.</li>
+<li>Before/After를 확인합니다. 원래 배치 상자의 크기는 고정되므로 비율이 다르면 늘어나 보입니다. 원본 상자와 같은 비율로 준비하세요.</li>
+<li>동의 후 <b class="ui">선택한 한 곳만 교체한 사본 만들기</b> → <b class="ui">실험용 PDF 다운로드</b>와 <b class="ui">교체 보고서 JSON 다운로드</b>. 보고서는 PDF에 넣지 않는 별도 파일이며, 원본과 텍스트 후보 다운로드는 덮어쓰지 않습니다.</li>
+</ol>
+<p>선택적인 로컬 companion은 페이지에 직접 그려졌거나 단순한 Form XObject 안에 있는 불투명 래스터 이미지 한 곳을 지원합니다. Form은 최대 3단계이며, 공유 이미지·Form도 고른 호출만 분리해 바꿉니다. 인라인 이미지, 잘림·회전·투명 마스크·복잡한 합성, 선택적 표시 레이어와 태그 구조, 벡터 그림과 표는 지원하지 않습니다. 그림 크기는 원래 상자로 고정되며 캡션이나 본문과 함께 이동하지 않습니다. 입력 PDF 25 MiB, 출력 64 MiB 상한입니다. 보고서의 렌더 검사는 같은 엔진의 자체 확인이며 독립 과학 검증이 아닙니다.</p>
+</section>
+
+<section id="blue" aria-labelledby="blue-title">
+<h2 id="blue-title">7. BLUE 자세히</h2>
+<p>BLUE는 <b class="ui">BLUE 검토 파일</b>에 시험 파일을 직접 올립니다. <b class="ui">이 변경본을 BLUE에서 검토</b>는 생성 PDF만 넘기고 편집 근거는 넣지 않습니다. 외부 AI 답변을 가져오거나, 고급 도구에서 PC 연결과 하네스가 준비되어 있으면 <b class="ui">이 파일로 BLUE 검토 시작</b>을 누릅니다. 같은 하네스의 실행 허용은 유지되고, 이전에 끝난 실패는 새 검토를 막지 않습니다. 사람 판정은 <b class="ui">검수</b>의 <b class="ui">평가자</b>, <b class="ui">전체 검수 메모</b>, <b class="ui">검수 기록 추가</b>이거나 수동 편집 쪽의 <b class="ui">사람 검수 추가</b>입니다. 원격 보관은 Confluence뿐이며 <b class="ui">팀에 공개</b> 버튼만으로는 업로드되지 않습니다. 이어지는 화면의 <b class="ui">이 수동 기록을 팀원 모두에게 공개합니다</b>를 체크한 뒤 <b class="ui">공개하고 저장</b>을 누르면 텍스트·편집·검수 메모 JSON만 올라갑니다. 원본 PDF 바이트와 비공개 초안은 올리지 않습니다. 동의 체크가 화면에 하나뿐이면 그 체크와 저장 버튼을 따릅니다.</p>
+<ul>
+<li><strong>독립 입력</strong>: <b class="ui">BLUE 검토 파일</b>에 수정 사본, 원본, 대조군 등 어떤 시험 파일이든 직접 고릅니다(PDF, TXT, MD, DOCX, ODT, HTML). RED 없이 써도 됩니다. RED 계획·정답·검수 기록은 모델 입력에 넣지 않습니다.</li>
+<li><strong>입력 방식</strong>: 기본 BLUE는 추출한 텍스트만 받습니다. alpha.16에서는 PDF의 쪽 전체나 드래그한 영역 하나를 내장 Codex에 추가로 보낼 수 있습니다. 이미지와 텍스트 전송에 별도 동의해야 합니다. 전체 쪽이 크기 상한을 넘으면 영역을 직접 선택하세요. 시각 입력도 모든 그림이나 결함을 본다는 보장은 없습니다.</li>
+<li><strong>실행</strong>: BLUE용 harness와 <b class="ui">CLI</b>·<b class="ui">모델 ID</b>·<b class="ui">effort</b>를 고르고(RED와 별개), 전송 동의 후 <b class="ui">실행</b>. 문서에 제목·저자·출처가 남아 있을 수 있습니다.</li>
+<li><strong>긴 문서</strong>: 한 묶음이면 원문 전체를 한 번에 보냅니다. 여러 묶음(N개)이면 묶음 읽기 N회 + 재확인 대상 선택 1회 + 최종 판단 1회, 총 N+2회가 필요하며 예산이 모자라면 시작하지 않습니다. 재확인은 모델이 고른 <strong>일부 원문 구간</strong>(최대 8곳)만 다시 읽는 것이지 PDF 전체를 다시 읽는 것이 아닙니다.</li>
+<li><strong>결과</strong>: <b class="ui">결과 · BLUE 지적</b>에 지적과 원문 인용이 나옵니다. "전체 추출 텍스트 전달 완료"는 텍스트를 다 보냈다는 뜻일 뿐 정확도나 결함 전수 탐지를 뜻하지 않습니다. 유보·거절은 그대로 표시하고 자동 재시도하지 않습니다. 저장은 자동이며, 실패하면 <b class="ui">BLUE 실행 결과 기록</b>으로 다시 시도합니다.</li>
+</ul>
+<p class="note">BLUE 화면의 <b class="ui">Layer 0 즉시 감식</b>은 모델을 부르지 않고 오프라인(P0)에서 수치·통계 정합성(다중 검정 보정 p-값 표기 구분 포함)과 참고문헌·본문 인용 누락을 먼저 점검합니다. PC companion이 연결된 PDF에서는 하이퍼링크(<code>/URI</code>)·양식 필드(<code>AcroForm</code>) 포렌식과 명시적 <b class="ui">외부 오라클 대조 실행</b>(P2, Crossref·임상등록부)을 추가로 반영할 수 있습니다. 외부 AI 답변에서는 1단계 의심 목록과 최종 표를 대조해 근거 없이 빠진 항목을 <b class="ui">확인필요 · Zero-Drop 누락 복원</b>으로 자동 보전합니다.</p>
+</section>
+
+<section id="review" aria-labelledby="review-title">
+<h2 id="review-title">8. 검수</h2>
+<ol>
+<li><b class="ui">평가할 실행</b>에서 저장된 RED 또는 BLUE 실행을 고릅니다. 모델 원출력과 사람이 최종 선택·편집한 After는 구분되어 보입니다.</li>
+<li><b class="ui">평가자</b>, <b class="ui">사례 / 실험 조건</b>을 적습니다.</li>
+<li><b class="ui">판정</b>: <b class="ui">근거 있는 행동</b>, <b class="ui">근거 부족 / 잘못된 행동</b>, <b class="ui">일부 적절</b>, <b class="ui">유보 / 판단 불가</b>. 선택으로 <b class="ui">전반적 품질 (1–5)</b>.</li>
+<li>BLUE 기록은 지적마다 <b class="ui">이 지적은 타당한가요?</b>와 이유를 남길 수 있습니다. RED 공격별로 찾았는지·놓쳤는지도 별도로 판정합니다. 모르면 <b class="ui">확인필요</b>를 고릅니다. 판정한 항목은 이유가 필요하며, 미판정으로 남겨도 됩니다.</li>
+<li><b class="ui">전체 검수 메모</b>는 필수입니다. <b class="ui">검수 기록 추가</b>는 항목별 판정과 함께 이전 평가를 덮어쓰지 않고 <b class="ui">검수 이력</b>에 새로 쌓습니다. 이 내용은 브라우저 저장·전체 JSON 백업에 포함됩니다.</li>
+</ol>
+<p><b class="ui">RED 변경을 추가해서 함께 보기</b>: BLUE 입력 파일의 SHA-256이 RED 최종 출력 해시와 일치하면 왼쪽에 원래 문장·바꾼 문장·원래 공격 의도를 보여 줍니다. 달라진 표현을 표시하고, 오른쪽에는 인용이 겹친 BLUE 지적부터 보여 줍니다. 인용 일치만으로 탐지 성공을 정하지 않습니다. 일치 기록이 없으면 다운로드 때 받은 <b class="ui">RED 변경 계획 JSON</b>을 직접 추가할 수 있습니다. 계획만으로 알 수 없는 공격 의도는 미기록으로 표시합니다. RED 없이 BLUE만 검수해도 됩니다.</p>
+<p>RED를 보면서 판정하면 <b class="ui">RED 공개 대조 · 블라인드 아님</b>이 기록됩니다. 항목별 판정·RED 대조문은 로컬 백업과 명시적으로 팀 공유한 실험 아카이브에 보존합니다. 검수 추가 후 다시 공유해야 최신 검수가 반영됩니다. 사람 검수는 과학적 gold·팀 승인·정량 탐지율을 자동 확정하지 않으며 모델 입력에도 들어가지 않습니다.</p>
+<p class="note">정답지 외 BLUE 지적을 감사할 때는 <b class="ui">실제 원문 결함</b>(원본 자체 결함 발견), <b class="ui">스핀/과장 경계</b>, <b class="ui">정답지 오류 (Gold v2 후보)</b>, <b class="ui">순수 오탐</b>을 구분해 기록할 수 있습니다. 이를 통해 단순 정답지 불일치를 일괄 오탐으로 묶지 않고 BLUE의 실제 검증 성능과 순수 오탐을 분리합니다.</p>
+</section>
+
+<section id="harness" aria-labelledby="harness-title">
+<h2 id="harness-title">9. Harness 등록</h2>
+<p><b class="ui">Harness</b> 화면에서 역할별 실행 계약을 등록합니다. <b class="ui">harness JSON 가져오기</b>로 파일을 불러오거나 <b class="ui">RED 설정 예시</b>, <b class="ui">BLUE 설정 예시</b>, <b class="ui">로컬 코드 예시</b>, <b class="ui">외부 서버 예시</b>로 편집기를 채운 뒤 <b class="ui">새 harness 버전 등록</b>. 등록은 실행이 아닙니다. RED/BLUE 선택 메뉴에서 버전을 고릅니다.</p>
+<ul>
+<li>내용은 정렬 JSON의 SHA-256으로 고정됩니다. 같은 ID·버전이라도 내용이 다르면 별도 해시로 공존하고, 과거 실행 기록은 바뀌지 않습니다. UI에서 CLI·모델·effort를 바꾸면 새 내용 해시로 기록됩니다.</li>
+<li>기록되는 모델 표기는 <strong>요청한 ID</strong>입니다. 계정에서 실제로 어떤 버전으로 해석됐는지는 별도로 확인해야 합니다.</li>
+<li>기본 CLI(codex/claude)는 <code>settings</code>의 temperature나 도구 관련 설정을 적용하지 않습니다.</li>
+<li><code>stdio</code>는 JSON stdin/stdout 계약을 지키는 신뢰한 wrapper의 절대 경로를 씁니다. 채팅 CLI 경로만 넣어서는 동작하지 않습니다. <code>http</code>는 공인 HTTPS 주소만 허용합니다. 실행 시 사용자 코드 실행 동의를 따로 받습니다.</li>
+<li>별도의 키 보관·등록 기능은 없습니다. 등록한 harness JSON은 <code>settings</code> 같은 임의 필드까지 그대로 이 브라우저 localStorage에 저장되고 <b class="ui">전체 기록 JSON 백업</b>에도 들어가므로, 실수로 붙여넣은 API 키·토큰·로그인 정보가 남을 수 있습니다. JSON 어디에도 비밀값을 넣지 마세요. 앱은 비밀값을 자동으로 가려 주지 않으며, 백업 파일은 비공개로 보관합니다.</li>
+</ul>
+<h3>최소 예시 (Claude Code 구독, BLUE)</h3>
+<p>이미 만든 프로그램은 <b class="ui">기존 프로그램 연결 프로필 · wrapper</b>에서 실행 경로·인자·입력 방식·출력 위치를 지정합니다. prompt/JSON/template/임시 추출 텍스트 파일 입력, JSON 또는 단일 JSON 코드 블록 출력과 필드 매핑을 지원합니다. 샘플로 매핑을 확인하고 <b class="ui">편집기에 harness JSON 넣기</b> 후 직접 등록하세요. 샘플 미리보기는 실제 실행 호환성이나 과학적 판정이 아닙니다. wrapper 지원 최신 companion이 필요하며 임의 설명문 Markdown·원본 PDF 전달·AI 자동 연결은 아직 지원하지 않습니다. 자세한 계약은 저장소의 <code>docs/harness-wrapper.md</code>를 보세요.</p>
+<pre data-harness><code>{
+  "schema": "falsify.harness.v1",
+  "id": "my-blue",
+  "name": "내 BLUE",
+  "version": "1",
+  "role": "blue",
+  "instructions": "내부 근거와 결론의 논리적 연결을 검토한다.",
+  "maxCalls": 8,
+  "adapter": {"type": "claude"}
+}</code></pre>
+<h3>로컬 코드 예시 (stdio)</h3>
+<p>포함된 <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/app/examples/stdio_harness.py">stdio_harness.py</a>는 항상 <strong>정직하게 abstain</strong>하는 프로토콜 예시이며 모델이 아닙니다. 경로는 내 PC의 실제 절대 경로로 바꿉니다.</p>
+<pre data-harness><code>{
+  "schema": "falsify.harness.v1",
+  "id": "my-stdio-blue",
+  "name": "내 로컬 BLUE wrapper",
+  "version": "1",
+  "role": "blue",
+  "instructions": "입력 문서의 내부 일관성을 검토한다.",
+  "maxCalls": 4,
+  "adapter": {"type": "stdio", "executable": "C:/Python311/python.exe", "args": ["D:/harness/stdio_harness.py"]}
+}</code></pre>
+<p>필드 규칙과 호출 입출력은 <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/harness-contract.md">Harness 계약</a>을 따릅니다.</p>
+<h3>결함 주입 전용 하니스 (latex_red_harness.py)</h3>
+<p><a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/app/examples/latex_red_harness.py">latex_red_harness.py</a>는 모델을 부르지 않는 결정적 RED 하니스입니다. 전달된 추출 텍스트에서 비교·수량·완화 표현을 한 번만 나오는 구절에 한정해 바꾸고, 호출이 요구하는 필드 집합에 맞춰 <code>candidates</code>를 최대 12개까지 채웁니다. 같은 입력이면 같은 결과가 나오고 호출당 시간 제한 안에서 끝납니다. 실제 PDF 재조판은 이 하니스 밖에 있는 companion 단계가 같은 교체표를 적용해 만든다.</p>
+<pre data-harness><code>{
+  "schema": "falsify.harness.v1",
+  "id": "latex-red",
+  "name": "LaTeX RED",
+  "version": "1",
+  "role": "red",
+  "instructions": "비교 방향·수량·완화 표현을 정확히 한 번 나오는 구절에서만 바꾼다. 근거는 원문 인용 그대로.",
+  "maxCalls": 8,
+  "adapter": {"type": "stdio", "executable": "C:/Python312/python.exe", "args": ["D:/falsify-workbench/app/examples/latex_red_harness.py"]},
+  "settings": {"language": "ko"}
+}</code></pre>
+</section>
+
+<section id="results" aria-labelledby="results-title">
+<h2 id="results-title">10. 결과 기록 읽는 법</h2>
+<p><b class="ui">결과 기록</b> 표는 harness 내용 해시, 역할, 모델 표기, 입력 텍스트 해시, RED 단계, 호출 예산이 같은 것끼리 묶습니다. <b class="ui">품질 평균</b>은 실행마다 가장 최근 사람 평가 1건의 주관적 점수 평균이며 유보는 뺍니다. <strong>accuracy나 탐지율이 아닙니다.</strong></p>
+<ul>
+<li>저장된 유효 응답만 들어갑니다. 실패한 요청은 모두 기록되지 않으므로 전수 실행·실패율 지표가 아닙니다.</li>
+<li>수동 응답과 가져온 기록은 출처 미검증으로 표시됩니다.</li>
+<li>이 Workbench 실행기는 실험 진행을 돕는 제안 도구입니다. 공식 과학 벤치마크나 팀이 승인한 실험 범위가 아니며, 대조군·반복 실행 같은 비교 설계는 별도로 정해야 합니다.</li>
+</ul>
+<h3>공동 기록의 비교</h3>
+<p>후보의 Harness 비교는 명시된 전략과 rubric, 로컬 Codex 출처, 파일·텍스트 해시, 입력 방식과 시각 증거, 역할·모델·예산 등 조건이 맞는 기록만 포함합니다. 다른 파일이나 시각 범위, 수동·가져온 기록, 입력 방식이 없는 과거 기록은 제외됩니다. 실패해 기록되지 않은 시도 수와 비용은 알 수 없습니다.</p>
+<p>Confluence에서 불러온 실험은 별도의 <strong>임시 검수</strong>로 확인합니다. 새 실행으로 세거나 로컬 결과표·Harness 선택·백업에 자동 병합하지 않습니다. ID가 같은 로컬 기록도 덮어쓰지 않습니다. 기존 로컬 기록과 임시 팀 기록의 판정은 구분됩니다.</p>
+<p>입력 해시·역할·모델·난이도·예산·평가 조건을 확인하고 비교하세요. 자체 평가는 독립 검수가 아니며 점수나 버전 차이가 인과적 성능 우열을 증명하지 않습니다. 팀 전체 순위나 정답을 자동 확정하는 기능은 아닙니다.</p>
+<p>브라우저마다 원래 로컬 기록은 따로입니다. 팀 공유한 사례는 다른 브라우저에서도 임시로 열 수 있습니다. 그곳에서 추가한 검수도 Confluence에 다시 공유해야 남습니다. 저장·열람만으로 모델이나 CLI를 실행하지 않습니다.</p>
+<p class="note"><b class="ui">경찰(BLUE) ↔ 도둑(RED) 상보적 진화 아레나</b>는 실험 조건(<code>P0</code> 오프라인 · <code>P2</code> 외부 오라클 · <code>Holdout</code> 무결함 대조군)별로 RED 주입 탐지율과 BLUE 지적의 엄격·포괄 정밀도를 함께 집계합니다. 동일 모델 계열 자가 대결 편향 경고, 동일 입력 반복 실행의 판정 뒤집힘 추적, 팀 평가 스크립트용 12열 CSV·Red JSON 내보내기, 정답을 노출하지 않는 다음 세대 <code>C1</code> Harness 개선 지침 초안을 제공합니다.</p>
+</section>
+
+<section id="storage" aria-labelledby="storage-title">
+<h2 id="storage-title">11. 저장·백업·개인정보</h2>
+<ul>
+<li>기본 로컬 기록은 이 브라우저의 origin별 localStorage에 있습니다. 공개 페이지와 로컬 작업대의 기록은 서로 다릅니다. 원격 저장은 Confluence만 사용하며 직접 골라 팀 공유한 사례만 저장합니다.</li>
+<li>연결에는 본인의 Atlassian 권한을 사용합니다. 인증 중계는 최대 12시간의 암호화 연결값을 사용하며 별도의 실험 DB·파일 저장소에 기록을 보관하지 않습니다. Confluence에서 불러온 사례와 새 검수는 메모리에만 있으며 최대 12시간, 새로고침·연결 해제·닫기까지만 유지됩니다. 기존 로컬 기록·백업은 별도로 보존합니다.</li>
+<li>실험 아카이브에는 관련 논문 추출문·모델 원응답·Harness 정의·항목별 검수와 필요한 RED 대조 기록이 포함됩니다. 모두 팀에 공개하므로 비밀·개인정보·로컬 경로·논문 권리를 확인하세요. 다른 로컬 사례와 PDF 바이트는 자동 업로드하지 않습니다. 이미 내려받은 사본을 회수할 수는 없습니다.</li>
+<li>저장 기록에는 <strong>논문 추출문</strong>이 들어갑니다. 공용 PC에서는 쓰지 마세요.</li>
+<li>새로고침하면 기록하지 않은 입력·결과와 페어링 토큰이 사라집니다. 토큰은 탭 메모리에만 있습니다.</li>
+<li>옮기거나 보관하려면 <b class="ui">결과 기록</b>의 <b class="ui">전체 기록 JSON 백업</b>, 다른 곳에서 <b class="ui">백업 JSON 병합</b>. 가져온 실행은 출처 미검증으로 표시됩니다. 백업 파일도 논문 텍스트를 담으므로 비공개로 보관합니다.</li>
+<li>상한: harness 100개, 실행 100건, 검수 1,000건, 가져오기 4.5MB. 앱에 일괄 삭제는 없으며 사이트 데이터 삭제는 브라우저 설정에서 합니다.</li>
+</ul>
+</section>
+
+<section id="security" aria-labelledby="security-title">
+<h2 id="security-title">12. 보안 경계</h2>
+<ul>
+<li>companion은 <code>127.0.0.1</code>에만 열리고 LAN에는 열리지 않습니다. 공개 페이지는 토큰과 허용 origin으로만 호출합니다.</li>
+<li>브라우저 신뢰는 <strong>origin 전체</strong>(<code>https://shinick-han.github.io</code>) 단위입니다. 신뢰할 때만 연결하고, 토큰을 화면 캡처나 메시지로 공유하지 마세요. companion을 끄면 토큰이 무효가 됩니다.</li>
+<li>실행하면 추출문이 내 CLI를 통해 해당 모델 제공자에게 전송됩니다. 외부 HTTPS harness는 논문을 받습니다.</li>
+<li>사용자 harness 코드는 <strong>OS 샌드박스가 아닙니다</strong>. 최소 환경과 임시 폴더에서 실행할 뿐 PC 파일·네트워크에 접근할 수 있으므로 신뢰하는 코드만 씁니다. 기본 CLI의 도구 제한도 OS 수준 격리가 아닙니다.</li>
+<li>RED와 BLUE는 독립이지만, custom harness가 상태를 공유하거나 지침에 정답을 넣으면 블라인드 조건이 깨집니다. 이 경계는 운영자가 지킵니다.</li>
+</ul>
+</section>
+
+<section id="trouble" aria-labelledby="trouble-title">
+<h2 id="trouble-title">13. 문제 해결</h2>
+<dl>
+<dt>버튼이 눌리지 않음</dt>
+<dd>파일 미입력, 연결 없음, 동의 미체크, harness 해시 고정 중, 다른 작업 진행 중인지 확인합니다. 작업 중에는 연결 변경도 잠깁니다.</dd>
+<dt>터미널이 안 열림 / 포트 사용 중</dt>
+<dd>클릭 실행 링크가 등록되지 않았거나 브라우저가 막았을 수 있습니다. 직접 <code>start-companion.ps1</code>을 실행합니다. 다른 프로그램이 포트를 쓰면 launcher는 그 프로세스를 끄지 않습니다. <code>-Port 7817</code>처럼 빈 포트를 쓰고 앱의 <b class="ui">로컬 포트 (주소는 http://127.0.0.1 고정)</b>도 같은 값으로 맞춥니다.</dd>
+<dt>인증 거부</dt>
+<dd>companion을 다시 시작하면 이전 토큰은 무효입니다. 새 터미널의 토큰을 붙여넣습니다. 브라우저 기록은 지워지지 않습니다.</dd>
+<dt>CLI·모델 오류, 예산 부족</dt>
+<dd>CLI가 설치·로그인됐는지, 모델 ID와 effort를 계정이 지원하는지 확인합니다. 자동 대체는 없습니다. 예산 부족이면 <b class="ui">최대 모델 호출 (1–32)</b>을 늘리거나 harness 상한을 확인합니다.</dd>
+<dt>응답 적용 차단 (원문 불일치)</dt>
+<dd>후보의 Before나 인용이 추출 원문과 정확히 일치하지 않으면 적용하지 않습니다. 다시 실행합니다.</dd>
+<dt>After 거부 (수치·인용·URL 변경)</dt>
+<dd>이 메시지가 나오는 RED 후보·기존 텍스트 다운로드 경로는 Before의 숫자 토큰, 대괄호 인용, URL 보존을 요구합니다. 그 경로에서는 해당 부분을 Before와 같게 되돌립니다. 브라우저의 직접 글·표 셀 편집은 원본 위치에 묶인 별도 수동 경로이며 모델 실행으로 기록하지 않습니다. 모델의 유보·거절은 재시도로 넘기지 않습니다.</dd>
+<dt>PDF 다운로드 차단</dt>
+<dd>글꼴·글리프·원문 위치 문제나 지원하지 않는 다단·회전·잘림일 수 있습니다. 브라우저 생성과 구형 로컬 RED 다운로드는 다른 경로이므로 화면의 실패 이유를 확인하세요. 표 셀 넘침은 경고로 표시되며 칸이 자동으로 커지지 않습니다. 읽을 수 있는 실패 후보·초안이 제공되면 상태를 확인하고 검수하세요.</dd>
+<dt>그림 교체 실패</dt>
+<dd>지원 범위를 벗어난 Form, 인라인 그림, 잘림·마스크·레이어·태그 구조 등은 목록에서 지원 불가로 표시됩니다. 이 목록은 구형 그림 교체 경로입니다. RED의 <b>표·그래프·그림 고치기 → 영역 직접 선택</b>에서는 잘림·투명이 있는 그림도 보이는 영역을 선택해 교체할 수 있습니다. 선택 영역이 원본과 같으면(no-op) 실패로 처리합니다.</dd>
+<dt>저장 공간 부족</dt>
+<dd>기존 기록은 덮어쓰지 않습니다. <b class="ui">전체 기록 JSON 백업</b> 후 공간을 확보하고 다시 기록합니다.</dd>
+<dt>유보·거절</dt>
+<dd>모델의 유보나 거절은 그대로 결과입니다. 앱은 우회하거나 강제로 재시도하지 않습니다.</dd>
+</dl>
+</section>
+
+<section id="limits" aria-labelledby="limits-title">
+<h2 id="limits-title">14. 형식과 한계</h2>
+<p class="note">생성 경고, 같은 엔진의 자체검사, 모델 출력, 사람 메모는 레이아웃 인증이나 과학적 정확도·gold·도메인 승인이 아닙니다. 선택적 로컬 AI와 구형 PDF 내보내기·그림 교체만 내 PC companion이 필요합니다. Windows PowerShell 5.1·7과 macOS의 로컬 승인·다시 연결은 <a href="#local-approval">연결 안내</a>에 있습니다.</p>
+<div class="table-wrap"><table>
+<caption>입력 형식과 받을 수 있는 결과</caption>
+<thead><tr><th>입력</th><th>RED 다운로드</th><th>BLUE 입력</th></tr></thead>
+<tbody>
+<tr><td>PDF</td><td>브라우저 직접 글·표 셀 편집 PDF; 그림 교체·구형 로컬 경로는 companion 필요</td><td>텍스트; 후보에서 선택적 시각 영역</td></tr>
+<tr><td>TXT · MD · LaTeX · CSV · TSV · RST</td><td>바이트 보존 텍스트 파일</td><td>TXT · MD 가능</td></tr>
+<tr><td>DOCX · HTML</td><td>후보에서 제한된 원본 텍스트 변경만; 레이아웃 미보증</td><td>가능 (텍스트)</td></tr>
+<tr><td>ODT</td><td>내보내기 작업 중, 변경 계획 JSON</td><td>가능 (텍스트)</td></tr>
+<tr><td>PNG (그림 교체용)</td><td>교체 PDF + 별도 보고서 JSON</td><td>해당 없음</td></tr>
+</tbody></table></div>
+<p>후보의 DOCX 내보내기는 위 제한된 원본 변경만 지원합니다. <strong>경고·사용 불가</strong>(예: 사전분석 사용 불가, 독립 검사 미실행, 구버전 companion)는 해당 기능의 상태이며 다른 기능은 계속 쓸 수 있습니다. 해시·원문 바인딩 실패나 지원 불가로 파일을 만들지 못하면 이전 실제 생성본을 유지합니다. 브라우저 편집기가 읽을 수 있는 <strong>실패 후보·초안</strong>을 제공하는 경우도 있으므로, 다운로드 가능 여부와 전체 편집 적용 여부를 따로 확인하세요. 혼합 편집에서 표 단계가 실패하면 본문 미적용 표시가 남습니다.</p>
+</section>
+
+<section id="examples" aria-labelledby="examples-title">
+<h2 id="examples-title">15. 짧은 실습 예시</h2>
+<h3>RED만 쓰기</h3>
+<ol>
+<li>직접 만든 짧은 시험용 TXT를 <b class="ui">RED 논문 파일</b>에 올립니다.</li>
+<li><b class="ui">L1 · 명시적 모순</b>, <b class="ui">Codex CLI</b>를 고르고 동의 후 <b class="ui">실행</b>.</li>
+<li>후보 하나만 체크하고 After를 다듬은 뒤 <b class="ui">수정본 다운로드</b>와 <b class="ui">변경 계획 JSON 저장</b>.</li>
+</ol>
+<h3>BLUE만 쓰기 (다른 harness)</h3>
+<ol>
+<li><b class="ui">Harness</b>에서 위 stdio 예시를 경로만 고쳐 등록합니다.</li>
+<li>BLUE에서 그 harness를 고르고 아무 시험 PDF를 <b class="ui">BLUE 검토 파일</b>에 올린 뒤, 코드 실행 동의와 함께 <b class="ui">실행</b>.</li>
+<li>예시 wrapper는 abstain하므로 결과는 유보입니다. 이는 정상이며 탐지 실패가 아닙니다. 자기 모델 pipeline으로 바꿔 씁니다.</li>
+</ol>
+<h3>이어서 쓰기 (선택)</h3>
+<p>RED 사본을 내려받은 뒤 <b class="ui">이 변경본을 BLUE에서 검토</b>을 쓰거나 BLUE에 그 파일을 직접 올립니다. 이후 <b class="ui">검수</b>에서 BLUE 실행을 고르면 출력 해시 일치로 변경 위치를 대조할 수 있습니다. 판정은 사람이 합니다.</p>
+</section>
+
+<section id="latex-source">
+<h2>LaTeX 소스로 편집하기</h2>
+<ol><li>RED의 파일 입력에 <code>.tex</code>나 그림·참고문헌·스타일 파일을 포함한 <code>.zip</code>을 넣습니다.</li><li>미리보기에서 고칠 곳을 누르거나 외부 AI의 Before/After를 가져옵니다.</li><li><b>PDF 다운로드</b>로 변경본을 받고, <b>BLUE로 보내기</b>로 같은 파일을 검토합니다.</li></ol>
+<p><b>작업 JSON 저장</b>으로 보관한 파일은 새 화면의 첫 파일 입력에 넣어 복구합니다. <b>PDF 만들기</b>를 누르기 전에는 컴파일하지 않습니다.</p>
+<p>PDF만 있다면 <b>고급 생성 옵션 → PDF를 LaTeX 소스로 편집 (실험)</b>에서 원본과 재구성 기준본을 비교할 수 있습니다. 복잡한 다단·수식·첨자의 원본 복원 품질은 아직 개선 중입니다. 기존 PDF 편집이 기본입니다.</p>
+</section>
+<section id="ocr-chart">
+<h2>표·그래프·그림 고치기</h2>
+<ol><li>RED에 PDF를 넣고 PC에 연결합니다.</li><li>표를 골라 셀을 수정하거나, 그림을 골라 이미지를 바꿉니다. 목록에 없으면 <b>영역 직접 선택</b>으로 페이지에서 드래그합니다.</li><li>그래프는 아래 <b>스캔·그래프 읽기</b>로 읽은 뒤, 저장된 그래프에서 값을 바꿉니다. 원본과 수정 미리보기를 나란히 확인합니다.</li><li><b>PDF에 적용 → 결과 PDF 저장</b>으로 받습니다. <b>이 PDF로 BLUE 검토</b>는 그 파일만 전달합니다.</li></ol>
+<p>변경 전후·위치·사람 편집 출처는 자동 기록됩니다. <b>변경 기록 JSON 저장</b>으로 따로 보관할 수 있습니다. 긴 표 문장을 넣어도 칸이 자동으로 커지지는 않습니다.</p>
+<h2>스캔·그래프 읽기</h2>
+<ol><li>BLUE에 PDF를 넣고 <b>자동 실행·도구 설정 → 스캔·그래프 읽기</b>를 엽니다.</li><li>쪽을 고른 뒤 <b>글자 읽기 (OCR)</b>를 누릅니다. 한국어 논문은 언어를 한국어로 고릅니다.</li><li>그래프는 축과 범례까지 드래그하고 <b>그래프를 표로 읽기</b>를 누릅니다.</li><li>눈금이 필요하면 <b>축·곡선 지정</b>에서 X1·X2·Y1·Y2의 위치와 값을 고르고 곡선 색을 찍은 뒤 <b>보정해서 다시 읽기</b>를 누릅니다.</li><li>원본과 표를 확인한 뒤 BLUE 검토를 시작하거나 JSON·CSV로 받습니다.</li></ol>
+<p>처음에는 PC에 분석 도구를 한 번 설치합니다. 설치한 Workbench 폴더에서 <code>python app/local/setup-paper-analysis.py</code>를 실행합니다. 공개 모델을 내려받으며, 이후 분석은 PC에서 진행합니다.</p>
+<p><a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/paper-ocr-chart.md">설치·복원 범위와 에이전트 MCP 사용법</a></p>
+</section>
+<section id="docs" aria-labelledby="docs-title">
+<h2 id="docs-title">16. 기술 문서</h2>
+<ul>
+<li><a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/local-companion.md">로컬 companion 연결</a> · <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/harness-contract.md">Harness 계약과 검수</a></li>
+<li><a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/pdf-image-editing.md">그림 한 곳 교체</a> · <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/pdf-editor.md">PDF 편집기 설정</a></li>
+<li><a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/README.md">README</a> · <a href="https://github.com/Shinick-Han/falsify-workbench/blob/main/LICENSE">라이선스 (AGPL-3.0-only)</a></li>
+</ul>
+</section>
+</details>
+</main>
+<footer class="wrap">
+<p>모델 결과, 생성 경고, 같은 엔진의 자체검사, 사람 검수는 레이아웃 인증이나 과학적 정확도, gold, 도메인 승인이 아닙니다. 화면 문구가 이 안내와 다르면 화면을 따릅니다.</p>
+</footer>
+</body>
+</html>

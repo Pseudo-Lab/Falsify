@@ -1,0 +1,110 @@
+/* Refinement of the incumbent airport surfaces. All symbols come from Lucide. */
+.visual-drop{display:block;position:relative;border:2px dashed var(--border-strong,#aeb6bc);border-radius:var(--radius);background:var(--paper);margin:18px 0 8px;transition:border-color 160ms,background-color 160ms}
+.visual-drop:hover,.visual-drop:focus-within,.visual-drop.drop-valid{border-color:var(--ink);background:var(--surface)}
+.visual-drop.drop-invalid{border-color:var(--red-ink)}
+.visual-file-label{position:relative!important;display:flex!important;align-items:center;justify-content:center;gap:26px;min-height:216px;width:100%;max-width:none!important;padding:28px!important;margin:0!important;cursor:pointer}
+.visual-file-input{position:absolute!important;inset:0;width:100%!important;height:100%;opacity:0;cursor:pointer;margin:0!important}
+.visual-file-copy{display:grid;gap:8px;min-width:0;max-width:52ch}
+.visual-file-title{font-size:22px;line-height:1.4;overflow-wrap:anywhere}
+.visual-file-meta{font-size:13px;font-weight:400;color:var(--muted)}
+.visual-paper{flex:0 0 88px;min-height:112px;display:grid;place-items:center;background:var(--paper);border:1px solid var(--line)}
+.visual-paper>svg{width:42px;height:42px}.visual-paper canvas{display:block;width:88px;max-height:126px;object-fit:contain}
+.visual-drop.has-file{border-style:solid}.visual-drop.has-file .visual-file-label{min-height:168px;justify-content:flex-start}
+.visual-drop.has-file .visual-file-label{min-height:0;padding:14px!important}
+.visual-drop.has-file .visual-paper{flex-basis:48px;min-height:64px}
+.visual-drop.has-file .visual-paper canvas{width:48px;max-height:68px}
+.visual-drop+.form-feedback:empty,#import-status:empty{display:none}
+.visual-details{margin:12px 0;color:var(--ink)}.visual-details>summary{cursor:pointer;font-size:13px;font-weight:600;padding:9px 0;min-height:40px}
+.visual-details[open]>summary{margin-bottom:10px}.visual-details:focus-within>summary{color:var(--ink)}
+.visual-route{display:flex;align-items:center;gap:18px;margin:0 0 20px;color:var(--muted)}.visual-route svg{width:26px;height:26px}.visual-route svg:nth-child(even){width:18px}
+.visual-ready .visual-step.visual-waiting{padding-top:16px;padding-bottom:16px;background:transparent;border-color:var(--line)}
+.visual-ready .visual-waiting>:not(.step-head){display:none!important}
+.visual-ready .visual-waiting .step-head{margin:0}.visual-ready .visual-waiting .step-head h2{font-size:16px;color:var(--muted)}
+.visual-step.visual-current{border-color:var(--border-strong,#aeb6bc)}
+.visual-step.visual-done .step-head .step-code{background:var(--surface);color:var(--ink)}
+.visual-ready .step-code>svg{width:21px;height:21px}
+.visual-ready .visual-step .step-head p{display:none}
+.visual-run{display:inline-flex;align-items:center;gap:12px;min-height:52px;padding-left:22px!important;padding-right:26px!important}
+.visual-run>svg{width:26px;height:26px}.visual-next{min-height:20px;margin-top:8px;color:var(--muted);font-size:13px}
+.button:has(>svg),.text-button:has(>svg){display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.visual-tool{display:flex;align-items:center;gap:14px;width:100%;padding:16px;border:1px solid var(--border-strong,#aeb6bc);border-radius:var(--radius);background:var(--paper);color:var(--ink);text-align:left;font-weight:700}
+.visual-tool>svg{width:28px;height:28px}.visual-tool:hover{background:var(--surface)}.visual-tool>svg:last-child{width:18px;height:18px;margin-left:auto}
+.visual-tool-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;max-height:330px;overflow:auto}
+.visual-tool-choice{display:flex;align-items:center;gap:12px;padding:14px;min-height:58px;text-align:left;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:var(--radius)}
+.visual-tool-choice[aria-pressed=true]{border:2px solid var(--ink);padding:13px}.visual-tool-choice:hover{background:var(--surface)}
+.visual-connection{padding:0!important;border:1px solid var(--line)!important;background:var(--paper)}
+.visual-connection-details>summary{display:flex;align-items:center;gap:12px;padding:14px 22px;cursor:pointer;list-style:none}
+.visual-connection-details>summary::-webkit-details-marker{display:none}.visual-pc-state{margin-left:auto;color:var(--muted);font-size:13px}.visual-connection-body{padding:0 22px 22px}
+.visual-connection .step-head{display:none}.visual-connection-details[open]>summary{border-bottom:1px solid var(--line);margin-bottom:16px}
+.visual-ready #harness-library>article{position:relative;padding:20px 0 20px 42px;border-bottom:1px solid var(--line)}
+.visual-ready #harness-library>article>svg{position:absolute;left:0;top:22px;width:26px;height:26px}
+.visual-ready #harness-library h4{font-size:15px}.visual-ready #harness-library>article>p{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.visual-ready #harness-library .button-row{margin-top:12px}.visual-ready #harness-library details p{white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto}
+.visual-ready .connection-plan{margin-top:24px}
+.visual-verdicts{display:flex;flex-wrap:wrap;gap:7px;margin:8px 0 16px}
+.visual-field-label{display:block;font-weight:600}
+.visual-verdict{display:flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 12px;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:var(--radius);font-size:13px}
+.visual-verdict[aria-pressed=true]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.visual-verdict:hover{border-color:var(--ink)}.visual-verdict svg{width:18px;height:18px}
+.visual-ready #evaluation-form>.ledger-fields{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.visual-ready #evaluation-form>.visual-details label{display:block;margin:12px 0}
+@media(max-width:700px){.visual-file-label{flex-direction:column;gap:16px;padding:24px!important;min-height:250px;text-align:center}.visual-drop.has-file .visual-file-label{flex-direction:row;min-height:150px;text-align:left}.visual-file-title{font-size:18px}.visual-tool-list{grid-template-columns:1fr}.visual-route{gap:14px}.visual-tool{padding:14px}.visual-ready #harness-library>article{padding-left:36px}.visual-ready #evaluation-form>.ledger-fields{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){.visual-drop{transition:none}}
+@media(max-width:700px){.visual-drop.has-file .visual-file-label{min-height:0}}
+
+.blue-picker-nav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}.blue-picker-nav button{min-height:40px}.blue-picker-stage{max-height:480px;overflow:auto;background:var(--surface);border:1px solid var(--line);touch-action:none}.blue-picker-stage canvas{display:block;max-width:100%;height:auto;cursor:crosshair}.blue-picker button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+
+.blue-picker-frame{position:relative;display:inline-block;max-width:100%;vertical-align:top}.blue-picker-selection{position:absolute;box-sizing:border-box;border:2px solid #d2391f;background:rgba(255,80,40,.18);pointer-events:none}.blue-picker-selection[hidden]{display:none}
+
+/* RED to BLUE keeps the file receipt beside its next action. */
+.blue-handoff-ready{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px;background:var(--surface,#f3f4f4);margin-top:16px}
+.blue-handoff-ready[hidden]{display:none}.blue-handoff-ready p{margin:0}.blue-handoff-ready .button{flex-shrink:0}
+#red-types{display:flex;flex-wrap:wrap;gap:8px 18px;min-width:0;margin:0;padding:0;border:0}#red-types legend{margin-bottom:8px;font-weight:600}#red-types .check-row{margin:0}#visual-red-external,#visual-blue-external{margin:0 0 12px}
+.visual-advanced-execution{margin:24px 0;padding:0;border-top:1px solid var(--line)}
+.visual-advanced-execution>summary{padding:16px 0;font-weight:600;cursor:pointer}
+.visual-advanced-execution>.role-step{margin-top:16px}
+.visual-advanced-execution .visual-connection{margin:16px 0}
+.visual-external-disclosure{margin:18px 0 0;padding-top:6px;border-top:1px solid var(--line)}
+.open-access-plan-note{display:none;margin-top:8px}
+[data-open-access] .open-access-plan-note{display:block}
+@media(max-width:640px){.blue-handoff-ready{flex-direction:column;align-items:stretch}.blue-handoff-ready .button{width:100%}}
+
+/* Keep the selected paper and page controls close to the intake. */
+.paper-intake:has(#paper-workspace:not([hidden])) .step-head{margin-bottom:4px}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-drop{margin:4px 0}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-file-label{padding:6px 10px!important;gap:10px}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-paper{flex-basis:32px;min-height:42px}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-paper canvas{width:32px;max-height:42px}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-file-title{font-size:14px}
+.paper-intake:has(#paper-workspace:not([hidden])) .visual-file-copy{gap:0}
+.paper-workspace:not([hidden]){margin-top:6px;padding-top:6px}
+.paper-workspace:not([hidden])>.section-heading,.paper-workspace:not([hidden])>.section-heading+p{display:none}
+.paper-workspace:not([hidden])>.paper-font-tools{margin:4px 0}
+.paper-workspace:not([hidden])>.paper-compare-tools{margin-top:4px}
+.paper-workspace:not([hidden])>.paper-toolbar{margin-top:4px}
+.paper-workspace:not([hidden]) .form-feedback:empty{display:none}
+@media(max-width:820px){
+body:has(.rail [data-view=workbench][aria-current=page]) .wayfinding{padding-top:5px;padding-bottom:5px}
+body:has(.rail [data-view=workbench][aria-current=page]) .sign-message p{display:none}
+body:has(.rail [data-view=workbench][aria-current=page]) .content{padding-top:8px}
+}
+
+.paper-intake:has(#paper-workspace:not([hidden])) #import-status:not(.error){display:none}
+.paper-workspace:not([hidden]) .paper-edit-tools span{display:none}
+.paper-workspace:not([hidden]) .paper-edit-tools{margin-top:4px}
+.paper-workspace:not([hidden]) .paper-toolbar{gap:4px}
+.paper-workspace:not([hidden]) .paper-toolbar .button{min-height:44px;padding:6px 8px}
+
+/* A loaded RED paper keeps its airport sign while giving the page room. */
+@media(min-width:821px){
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .topbar{height:44px}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .wayfinding{padding-top:4px;padding-bottom:4px}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .gate-code{font-size:30px;min-width:48px}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .sign-message h1{font-size:17px}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .sign-message p{display:none}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .sign-action{max-width:none;padding:0;white-space:nowrap;min-height:44px}
+body:has(#view-workbench:not([hidden]) #paper-workspace:not([hidden])) .content{padding-top:8px}
+.paper-intake:has(#paper-workspace:not([hidden]))>.step-head{display:none}
+.paper-intake #paper-workspace:not([hidden]) .paper-page-jump{display:inline-flex;margin:0}
+.paper-workspace:not([hidden]) .paper-compare{margin-top:4px}
+}

@@ -1,0 +1,253 @@
+{
+  "schema": "falsify.browser-bundle.v1",
+  "inputs": [
+    {
+      "path": "dist/latex-source-ui.js",
+      "sha256": "c307980bbd708b83bbf1ae489f27454a91f6e1fda92de950f056944f7b25bdbc"
+    },
+    {
+      "path": "latex-compiler-manifest.json",
+      "sha256": "3f9a3b4f5ee5cd82530a83f6afa596a0dcd163359d89c4850af9e853455e485b"
+    },
+    {
+      "path": "src/bundled-fonts.mjs",
+      "sha256": "9ef561eea2fa2df199a094268435a1232afcf58186f464e0fbe64b82e1697962"
+    },
+    {
+      "path": "src/latex-compiler-adapter.mjs",
+      "sha256": "e3515a70d0a29d58712bf2c410feb260e203c745f92b8ed6396e5db06d7e9caa"
+    },
+    {
+      "path": "src/latex-draft-store.mjs",
+      "sha256": "1b789a70ff1b91e4677b893ce4295415188d6d57097eb6c6a565b33520e3d2ed"
+    },
+    {
+      "path": "src/latex-draft-transactions.mjs",
+      "sha256": "68ab8d38698635eab7155cce411c4ef249f91b9a26c59b4f1f4022e3662ae404"
+    },
+    {
+      "path": "src/latex-layout-audit.mjs",
+      "sha256": "61ca5c8ee745e04af1d4fa85004802ad3f80279e110c0bd23bad1484af3cd66e"
+    },
+    {
+      "path": "src/latex-project.mjs",
+      "sha256": "d3e0326fb12d138aebf0acd7d1c0e94ae20b1bd394a6e5606a044a2c195a4e14"
+    },
+    {
+      "path": "src/latex-reference-policy.mjs",
+      "sha256": "cc9dd6eb76431661544633cb8aa2c562283cddc6d251406960a89fee380ec125"
+    },
+    {
+      "path": "src/latex-runtime-catalog.mjs",
+      "sha256": "66ae393ca4fa04d68acb5f21b64cfab8af73aa44dc92d3b27c0978bf1590cff9"
+    },
+    {
+      "path": "src/latex-semantic-edits.mjs",
+      "sha256": "5815fb1390f2675c48f2299d317159a6d2235beb598a92be61b767dfdd4db805"
+    },
+    {
+      "path": "src/latex-session-archive.mjs",
+      "sha256": "ca97060b74a862f9aef291b414108e4768c9a4875bf9594942e5d00cbc7e33d9"
+    },
+    {
+      "path": "src/latex-session.mjs",
+      "sha256": "d53d474884b15ce30a194cbbd72b984e516c93407103941ed7a16d9883a4e40f"
+    },
+    {
+      "path": "src/latex-source-export.mjs",
+      "sha256": "10844dc0bd3e7092766a2ffa63aa7420a14052cdef7bca48eb85bb3c93e4081e"
+    },
+    {
+      "path": "src/latex-source-model.mjs",
+      "sha256": "08393fd9c9a07622b9815d9728402b91fcaf3aef3fbc8d4f8ea7fa25fa35d7de"
+    },
+    {
+      "path": "src/latex-source-patches.mjs",
+      "sha256": "46b9625eb4809ccea5b172f5c00e84242f8ebde0347db86a9eb99532b4b8571a"
+    },
+    {
+      "path": "src/latex-synctex-map.mjs",
+      "sha256": "af03df03953a69af5b0cee7de1411d73cae3308d81f98acea874adf76b798064"
+    },
+    {
+      "path": "src/latex-workbench.mjs",
+      "sha256": "c4642672b6ff557af829eedf7435f6fa522291093fbd3f0f385357a7c316b482"
+    },
+    {
+      "path": "src/paper-document.mjs",
+      "sha256": "e2eb03ef93265dd43312f2aa59d2b3614ddbf025ea0b2b12cc2cb4aac10c7c24"
+    },
+    {
+      "path": "src/paper-flow.mjs",
+      "sha256": "22ccfa81d106bda4710511a2a0aa41df247c610ac140a4607d3c30b125d33c8a"
+    },
+    {
+      "path": "src/paper-fonts.mjs",
+      "sha256": "1e9c459e60234987329e96c19fadeabb28f1a16c3f156b56fdbd0bc148360393"
+    },
+    {
+      "path": "src/paper-layout-agent-ui.mjs",
+      "sha256": "9fe1cf23ee78067e408ef7246a74dc41c2a185746c669b12233aeb994a6fcff2"
+    },
+    {
+      "path": "src/paper-layout-agent.mjs",
+      "sha256": "4493ab0240e6f92a4d96c3fb73a297a25c5c77db6ffbf81576a8059a4ed3bbc6"
+    },
+    {
+      "path": "src/paper-layout-asset-tools.mjs",
+      "sha256": "8ad999fd9764119b79a859d54813ee707da9da2bf886fe7df183c5b377a9faa8"
+    },
+    {
+      "path": "src/paper-layout-document-tools.mjs",
+      "sha256": "6b8009e8c1f227886b47d01b603d9f5f9bf4ff9335ea48389892a16887d3ecc6"
+    },
+    {
+      "path": "src/paper-layout-edit-tools.mjs",
+      "sha256": "7fbb634ec0c0e17eacc099b345c625ec6cd63ba5e69085fdd2f31d0cb70607ff"
+    },
+    {
+      "path": "src/paper-layout-outcome.mjs",
+      "sha256": "574f42271170cb61d064cd4dd6cc2d1464756c25aed9c5c878f4d1423dfc8373"
+    },
+    {
+      "path": "src/paper-layout-preview.mjs",
+      "sha256": "c1bbaaec7e6ad6a24c2659d8cb6eeffc504b4894849b1a6b1e83b2b1a3b60d2b"
+    },
+    {
+      "path": "src/paper-layout-quality.mjs",
+      "sha256": "01e5dd69c0ba35900ba60c697e6e32c6716268a187e179253962e9811483cdbd"
+    },
+    {
+      "path": "src/paper-layout-reference.mjs",
+      "sha256": "33a5c29a0e031534fbf835a5fa3fe196b84426d81ed72e094da4be5a34618aae"
+    },
+    {
+      "path": "src/paper-layout-run-store.mjs",
+      "sha256": "1c9f7140ce82d0cb1d18cf15a8d4b943d89f05c1995e65f67012fb9345d51e9b"
+    },
+    {
+      "path": "src/paper-layout-structure.mjs",
+      "sha256": "6439fc74bd5b3b9aaa311d51ad54949561a4532327d36c90d593f544e56e3679"
+    },
+    {
+      "path": "src/paper-layout-targets.mjs",
+      "sha256": "6416b659abe9bfa1bc0d5ab3672e4e033fce9ce697daa0deff566cdc474b5e9a"
+    },
+    {
+      "path": "src/paper-layout-tool-catalog.mjs",
+      "sha256": "d6d0d6e54d5a60c400162e48d8de4ce57633ce6c2fe445ccc17426cd59b11021"
+    },
+    {
+      "path": "src/paper-layout-toolbox.mjs",
+      "sha256": "c75dd2b01553743ec25c01e1b25082ec5a3ea735f38c3177a77033fb69c33c5a"
+    },
+    {
+      "path": "src/paper-layout-transport.mjs",
+      "sha256": "05f67ec5cc932e44dd36aa3d6ce50126b183b0bce7b2c36557d26199e9887fba"
+    },
+    {
+      "path": "src/paper-publication-semantics.mjs",
+      "sha256": "9013f0ced752b896d4740a6d9d66cbaea998efa4d3f0d0ddbfe9a52d4cddc15f"
+    },
+    {
+      "path": "src/paper-publication-tables.mjs",
+      "sha256": "7ea3065602e7bedce8361738826e15bde00bb6cb37a4a14ad7c06ebf40ae25af"
+    },
+    {
+      "path": "src/paper-source-assets.mjs",
+      "sha256": "b3d54cfa7fc423553e7b6fffe4daf5d48e16b9fe925cd61320a002b8f21fd85f"
+    },
+    {
+      "path": "src/paper-source-links.mjs",
+      "sha256": "e9d091cc0cb7e4b173b0a52f4c9cc40d676af14f7fbaae5049a1b16691db853b"
+    },
+    {
+      "path": "src/paper-typography-profile.mjs",
+      "sha256": "1567ebb58bc87b03e76732a6205526e1d4eba69ea8c43551fbaaee281a09bfd4"
+    },
+    {
+      "path": "src/paragraph-pdf-crypto.mjs",
+      "sha256": "62a669dd4576506ca5911af3baf306548e153ad6bea449ad6a4dd00b1c10f2b9"
+    },
+    {
+      "path": "src/pdf-latex-baseline.mjs",
+      "sha256": "072ed8aa2a4be68395acd8b1f7fb70896f8b070bc05dd8ae2a3d5d5e4d268b24"
+    },
+    {
+      "path": "src/pdf-latex-bibliography.mjs",
+      "sha256": "1d7f26e62d896cb184ca0e884137e1a29e06d5ccd10d1469d2ef03df6a9a711b"
+    },
+    {
+      "path": "src/pdf-latex-evidence.mjs",
+      "sha256": "0df5d2bdb9a000a08f0a76b772b71a0c44e37d6f0f1df8ceecdada336aba0b95"
+    },
+    {
+      "path": "src/pdf-latex-flow-serialize.mjs",
+      "sha256": "eb72af7297ba95d17df38f58794633fa49b6835e914aeaec67b61d6868949e48"
+    },
+    {
+      "path": "src/pdf-latex-fonts.mjs",
+      "sha256": "9a17d7c2a7cabd4212fa1a51557ad2be8c7d665e117fb7245ac582b3c5e446d9"
+    },
+    {
+      "path": "src/pdf-latex-layout.mjs",
+      "sha256": "ff2ab500d56f3363e1a557af1f084b621bdecdd326fb24e00fb482d9204a0738"
+    },
+    {
+      "path": "src/pdf-latex-reader-worker.mjs",
+      "sha256": "5842730aa2ff5c6ffe7511b34373d5b33e8305cc0d9ecab28bd31db28254274a"
+    },
+    {
+      "path": "src/pdf-latex-reader.mjs",
+      "sha256": "2d9744428683de76a67d0ae75efd7bbb07178674517c8f155e5cc7173ebc1f03"
+    },
+    {
+      "path": "src/pdf-latex-regions.mjs",
+      "sha256": "2424c7204403a5be19ce2b56ddc365b5534fc0997d8261dabeab2d08dbaadd45"
+    },
+    {
+      "path": "src/pdf-latex-serialize.mjs",
+      "sha256": "cf5bb058a77ca46f63eebaad2aacf4463c2457d5930cd40be08d5769a638a9ae"
+    },
+    {
+      "path": "src/pdf-latex-structure-audit.mjs",
+      "sha256": "22da5a482de525ee635950b0c8bb067880ed00d39a30be71aaf12cfbc7e2ba20"
+    },
+    {
+      "path": "src/pdf-latex-tables.mjs",
+      "sha256": "881fd21de2e5a3979c233a1167261cc32eace011c9fdcd0a516c7dcff779605e"
+    },
+    {
+      "path": "src/pdf-latex-unicode.mjs",
+      "sha256": "07825a6545b3febab3999913e14e1b19d2a9577ac69588db81744c4464fcfc3a"
+    },
+    {
+      "path": "src/pdf-latex-workbench.mjs",
+      "sha256": "17d4a458893cd9670cf41532e358788956b8de87e0d09286b296159a589e55ab"
+    },
+    {
+      "path": "src/table-adapter.mjs",
+      "sha256": "250a8535e71ffeb1caaa10a390ab5070182b4adc15bae5e5f289da88c7d31adc"
+    },
+    {
+      "path": "src/table-vendor/detection.mjs",
+      "sha256": "0b231b360fb92657760e51b910e8362c7025a16e469236e6521493f1bf4e88bf"
+    },
+    {
+      "path": "src/table-vendor/geometry.mjs",
+      "sha256": "33ecb121ecd8f152d2d5023b34db1afd28c32c959db07c2f0799cc4261ce57ea"
+    },
+    {
+      "path": "src/table-vendor/model.mjs",
+      "sha256": "33c211e144c5458db3e6994c3e0e2503ab5a74a575fed995d1d83c1c205b59e1"
+    }
+  ],
+  "output": {
+    "path": "latex-workbench.mjs",
+    "sha256": "25778f52a9abdc356b5129f9ab190a8c99feae2ec35182fea817ef2bc57d8de6"
+  },
+  "worker": {
+    "path": "pdf-latex-reader-worker.mjs",
+    "sha256": "a2162519028fdd7f3446f6cd396e5f8ae3e3d2ed837c83d1dacc088d52b509a1"
+  }
+}
