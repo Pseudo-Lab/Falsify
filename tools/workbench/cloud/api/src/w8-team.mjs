@@ -28,7 +28,7 @@ import { handleW8Papers, handleW8PaperSync } from './w8-paper-sync.mjs';
 import { jiraBase, downloadJiraAttachmentBytes } from './w8-jira-files.mjs';
 import { handleJiraHistory } from './w8-history-jira.mjs';
 import { handleConfluenceHistory } from './w8-history-confluence.mjs';
-import { handleW8LibraryAttachments, handleW8BluePrompts } from './w8-library-attachments.mjs';
+import { handleW8LibraryAttachments, handleW8BluePrompts, handleW8AnswerKeys, handleW8Grade } from './w8-library-attachments.mjs';
 
 export const W8_DEFAULT_ISSUE = 'FLS-18';
 export const W8_READY_LABEL = 'falsify-w8-blue-ready';
@@ -1241,6 +1241,8 @@ const ROUTES = {
   '/v1/w8/history/confluence': { GET: async ctx => handleConfluenceHistory(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/paper-attachments': { GET: async ctx => handleW8LibraryAttachments(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/blue-prompts': { GET: async ctx => handleW8BluePrompts(ctx, await confluenceInternal.bearerSession(ctx)) },
+  '/v1/w8/answer-keys': { GET: async ctx => handleW8AnswerKeys(ctx, await confluenceInternal.bearerSession(ctx)) },
+  '/v1/w8/grade': { POST: async ctx => handleW8Grade(ctx, await confluenceInternal.bearerSession(ctx)) },
   '/v1/w8/capabilities': { GET: ctx => handleCapabilities(ctx) },
   '/v1/w8/auth/start': { POST: ctx => handleAuthStart(ctx) },
   '/v1/w8/auth/refresh': { POST: async ctx => handleAuthRefresh(ctx, await confluenceInternal.bearerSession(ctx)) },
@@ -1261,6 +1263,13 @@ function isW8WriteRoute(ctx) {
   return (ctx.match.template === '/v1/w8/submit' && ctx.request.method === 'POST') ||
     (ctx.match.template === '/v1/w8/paper-sync' && ctx.request.method === 'PUT') ||
     (ctx.match.template === '/v1/w8/history/jira-link' && ctx.request.method === 'POST');
+}
+
+// Grading waits on one model call (45 s runtime timeout) but writes nothing to Atlassian,
+// so it gets its own budget instead of joining isW8WriteRoute and its write_unknown handling.
+export function w8RequestBudgetMs(ctx) {
+  if (ctx.match.template === '/v1/w8/grade' && ctx.request.method === 'POST') return 55000;
+  return isW8WriteRoute(ctx) ? 80000 : 25000;
 }
 
 function makeBudgetedFetch(ctx, budget) {
@@ -1284,7 +1293,7 @@ function budgetExpiryError(budget) {
 
 export async function handleW8(ctx) {
   const controller = new AbortController();
-  const duration = ctx.requestBudgetMs ?? (isW8WriteRoute(ctx) ? 80000 : 25000);
+  const duration = ctx.requestBudgetMs ?? w8RequestBudgetMs(ctx);
   const budget = { signal: controller.signal, end: Date.now() + duration, mutationStarted: false, pageId: null, progress: null };
   const context = { ...ctx, fetchImpl: makeBudgetedFetch(ctx, budget), budget, now: ctx.now || Date.now, refreshed: null };
   let timer;

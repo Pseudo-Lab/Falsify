@@ -168,6 +168,20 @@ export async function cancelRuntimeJob(env, { ownerId, jobId }) {
   return readRuntimeJson(response);
 }
 
+// Grades RED findings against one published answer key; the runtime owns the model call.
+export async function gradeRuntime(env, { ownerId, answerKey, findings, timeoutMs = 45000 }) {
+  const response = await send(env, '/internal/v1/grade', {
+    method: 'POST',
+    ownerId,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    body: JSON.stringify({ answerKey, findings }),
+    timeoutMs,
+  });
+  const { model, items, excludedMatches } = await readRuntimeJson(response);
+  if (typeof model !== 'string' || !Array.isArray(items) || !Array.isArray(excludedMatches)) aiFail(503, 'ai_unavailable');
+  return { model, items, excludedMatches };
+}
+
 const PAPER_TIMEOUT_MS = 120000;
 const PAPER_RESPONSE_MAX = 64 * 1024 * 1024;
 

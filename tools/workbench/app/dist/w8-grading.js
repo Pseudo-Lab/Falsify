@@ -108,7 +108,7 @@
     storage.setItem(key(run.fileHash), JSON.stringify(data));
     document.dispatchEvent(new CustomEvent('falsify:w8-grading-change', { detail: { fileHash: run.fileHash, runId: run.id } }));
   }
-  function correction(row, run, storage, index) {
+  function correction(row, run, storage, index, verdicts = Object.keys(badges)) {
     const details = element('details', undefined, 'w8-grading-links');
     details.append(element('summary', '판정 보완'));
     const status = element('span', '', 'booth-feedback');
@@ -121,7 +121,7 @@
     const select = element('select');
     select.name = 'grade-verdict-' + index;
     select.add(new Option('자동 판정', 'auto'));
-    for (const [value, [text]] of Object.entries(badges)) select.add(new Option(text, value));
+    for (const value of verdicts) select.add(new Option(badges[value][0], value));
     select.value = row.saved.verdict || 'auto';
     select.addEventListener('change', () => update('verdict', select.value === 'auto' ? null : select.value));
     label.append(select);
@@ -166,5 +166,90 @@
       host.append(card);
     });
   }
-  root.FalsifyW8Grading = { capture, summary, renderCards };
+
+  /* Published answer key graded by the server; only the person's overrides are saved on this device. */
+  const publishedVerdicts = ['detected', 'partial', 'missed'];
+  function publishedRows(run, published, storage) {
+    const decisions = load(run.fileHash, storage).decisions;
+    const items = new Map((published?.grading?.items || []).map(item => [item.defectId, item]));
+    return (published?.answerKey?.defects || []).map(defect => {
+      const id = defect.defectId || defect.id;
+      const item = items.get(id) || {};
+      const match = { verdict: publishedVerdicts.includes(item.verdict) ? item.verdict : 'missed', links: item.matchedFindingIds || [] };
+      const saved = decisions[JSON.stringify([run.id, id])] || {};
+      const verdict = publishedVerdicts.includes(saved.verdict) ? saved.verdict : match.verdict;
+      return { edit: { id }, defect, item, verdict, links: Array.isArray(saved.links) ? saved.links : match.links, match, saved };
+    });
+  }
+  function summaryPublished(run, published, storage) {
+    const rows = publishedRows(run, published, storage);
+    if (!rows.length) return null;
+    const counts = { total: rows.length, detected: 0, partial: 0, missed: 0, pending: 0 };
+    for (const row of rows) counts[row.verdict]++;
+    const weightedScore = counts.detected + 0.5 * counts.partial;
+    const { week, roundLabel, sourceMode } = published.answerKey;
+    return {
+      ...counts,
+      strictRecall: Math.round(counts.detected / counts.total * 100),
+      weightedScore,
+      weightedRecall: Math.round(weightedScore / counts.total * 100),
+      model: published.grading.model, week, roundLabel, sourceMode,
+      excludedCount: (published.grading.excludedMatches || []).length
+    };
+  }
+  function publishedSource(defect, sourceMode) {
+    if (sourceMode === 'real-retraction' || defect.kind === 'real-defect') {
+      return [element('blockquote', defect.quote, 'booth-quote'), element('p', defect.rationale, 'booth-small')];
+    }
+    if (defect.before === '') {
+      const line = element('p', '(문장 삽입) → ', 'booth-diff');
+      line.append(element('ins', defect.after));
+      return [line];
+    }
+    return [diff({ originalText: defect.before, newText: defect.after })];
+  }
+  function criteria(defect) {
+    const details = element('details', undefined, 'w8-grading-criteria');
+    details.append(element('summary', '정답 기준 · 탐지 단서'));
+    for (const [label, field] of [['탐지 단서', 'detectionCue'], ['적중 기준', 'hitCriteria'], ['부분 적중 기준', 'partialCriteria']]) {
+      if (defect[field]) details.append(element('p', label + ' · ' + defect[field], 'booth-small'));
+    }
+    if (Number.isInteger(defect.pageIndex)) details.append(locateButton(defect, defect.quote || ''));
+    return details;
+  }
+  function renderPublishedCards(host, run, published, storage) {
+    const rows = publishedRows(run, published, storage);
+    const open = new Set([...host.children].filter(card => card.querySelector?.('.w8-grading-links')?.open).map(card => card.dataset.defect));
+    host.replaceChildren();
+    host.hidden = !rows.length;
+    if (!rows.length) return;
+    const s = summaryPublished(run, published, storage);
+    host.append(element('h3', '공개 정답지 AI 채점 · ' + (s.roundLabel || s.week), 'booth-klab'),
+      element('p', '적중 ' + s.detected + '/' + s.total + ' (회수율 ' + s.strictRecall + '% · 부분0.5 환산 ' + s.weightedRecall + '%) · 부분 ' + s.partial + ' · 놓침 ' + s.missed + ' · 모델 ' + s.model, 'booth-small w8-grade-summary'));
+    rows.forEach((row, index) => {
+      const { defect } = row;
+      const card = element('section', undefined, 'booth-declared-item w8-grading-item');
+      const head = element('div', undefined, 'booth-declared-head');
+      const [badge, kind] = badges[row.verdict];
+      const pages = defect.pages?.length > 1 ? defect.pages.join(', ') : defect.page;
+      head.append(element('strong', row.edit.id + ' · ' + pages + '쪽', 'booth-klab'),
+        element('span', defect.findingType, 'w8-answer-key-badge'),
+        element('span', badge, 'booth-edit-verdict ' + kind));
+      card.append(head, ...publishedSource(defect, s.sourceMode));
+      if (row.item.reason) card.append(element('p', row.item.reason, 'w8-grade-reason'));
+      addEvidence(card, row, run);
+      const details = correction(row, run, storage, index, publishedVerdicts);
+      details.open = open.has(row.edit.id);
+      card.dataset.defect = row.edit.id;
+      card.append(criteria(defect), details);
+      host.append(card);
+    });
+    const excluded = published.grading.excludedMatches || [];
+    if (!excluded.length) return;
+    const box = element('section', undefined, 'w8-grade-excluded');
+    box.append(element('h3', '원본 기존 오류·공지 외 관찰 (순수 오탐 제외) · ' + excluded.length + '건', 'booth-klab'));
+    for (const match of excluded) box.append(element('p', match.findingId + ' · ' + match.issueId + ' — ' + match.reason, 'booth-small'));
+    host.append(box);
+  }
+  root.FalsifyW8Grading = { capture, canScore, summary, renderCards, summaryPublished, renderPublishedCards };
 })(window);

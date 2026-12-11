@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import RuntimeConfig
+from .grade_service import grade_findings
 from .service import OWNER_RE, RuntimeService, ServiceError
 
 JOB_PATH = re.compile(r'/internal/v1/jobs/([A-Za-z0-9][A-Za-z0-9_:-]{0,127})')
@@ -24,6 +25,7 @@ UPLOADS_PATH = '/internal/v1/uploads'
 JOBS_PATH = '/internal/v1/jobs'
 HEALTH_PATH = '/internal/v1/health'
 PAPER_PATH = '/internal/v1/paper'
+GRADE_PATH = '/internal/v1/grade'
 JSON_LIMIT = 1 << 20
 PAPER_JSON_LIMIT = 29360128
 
@@ -189,6 +191,12 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == JOBS_PATH:
                 self._submit(owner)
+                return
+            if path == GRADE_PATH:
+                payload = _json_body(self._read_body(JSON_LIMIT))
+                self._reply(200, grade_findings(
+                    payload.get('answerKey'), payload.get('findings'),
+                    backend_factory=getattr(self.server, 'grade_backend_factory', None)))
                 return
             match = CANCEL_PATH.fullmatch(path)
             if match:

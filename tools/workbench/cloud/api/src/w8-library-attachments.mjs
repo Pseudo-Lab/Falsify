@@ -10,6 +10,8 @@ import {
   confluenceInternal,
 } from './confluence.mjs';
 import { paperSyncConfig } from './w8-paper-sync.mjs';
+import { AiError } from './ai-identity.mjs';
+import { gradeRuntime } from './ai-runtime-client.mjs';
 
 const CURSOR_PURPOSE = 'falsify.w8-library-attachments.cursor.v1';
 const PROMPT_CURSOR_PURPOSE = 'falsify.w8-blue-prompts.cursor.v1';
@@ -24,6 +26,12 @@ const MAX_SEALED = 8192;
 const MAX_TITLE_CHARS = 500;
 const PAGE_LIMIT = 25;
 export const MAX_BLUE_PROMPT_BYTES = 64 * 1024;
+const ANSWER_KEY_TITLE = /^answer-key-[A-Za-z0-9_-]+\.json$/i;
+const FILE_HASH_RE = /^[0-9a-f]{64}$/i;
+const MAX_ANSWER_KEY_BYTES = 512 * 1024;
+const MAX_ANSWER_KEY_PAGES = 4;
+const MAX_GRADE_BODY_BYTES = 256 * 1024;
+const GRADE_OWNER_ID = 'w8:grade';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -390,14 +398,83 @@ async function downloadBluePrompt(ctx, session, cfg, rawAttachmentId) {
   });
 }
 
-async function requireAttachmentsContext(ctx, session) {
+async function requireAttachmentsContext(ctx, session, withQuery = true) {
   if (!session || typeof session.accessToken !== 'string' || typeof session.cloudId !== 'string') {
     fail(401, 'unauthorized');
   }
   const cfg = paperSyncConfig(ctx.env);
   const key = await confluenceInternal.aesKey(ctx.env);
   if (!cfg.configured || !key) fail(503, 'not_configured');
-  return { cfg, key, query: parseQueryParams(ctx.url) };
+  return { cfg, key, query: withQuery ? parseQueryParams(ctx.url) : null };
+}
+
+// A published answer key is a JSON attachment on the library root whose comment is
+// "sha256:<paper file hash>". Returns the parsed ledger, or null when none is published.
+async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
+  await confluenceInternal.confine(ctx.fetchImpl, session.accessToken, session.cloudId, cfg.parentPageId);
+  const base = confluenceInternal.cloudBase(session.cloudId);
+  const wanted = `sha256:${fileHash}`;
+  let item;
+  let cursor = null;
+  for (let page = 0; page < MAX_ANSWER_KEY_PAGES; page++) {
+    const response = await confluenceInternal.callUpstream(
+      ctx.fetchImpl,
+      `${base}/wiki/api/v2/pages/${cfg.parentPageId}/attachments?limit=${PAGE_LIMIT}&status=current&mediaType=application%2Fjson` +
+        (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''),
+      { headers: confluenceInternal.authHeaders(session.accessToken) },
+    );
+    if (response.status === 404) fail(403, 'parent_not_allowed');
+    const payload = await confluenceInternal.readUpstreamJson(response);
+    if (!Array.isArray(payload?.results)) fail(502, 'upstream_invalid');
+    item = payload.results.find(entry => entry && typeof entry === 'object' &&
+      (entry.status === undefined || entry.status === 'current') &&
+      isDirectRootContainer(entry, cfg.parentPageId, false) &&
+      baseMediaType(entry.mediaType) === 'application/json' &&
+      typeof entry.title === 'string' && ANSWER_KEY_TITLE.test(entry.title) &&
+      typeof entry.comment === 'string' && entry.comment.trim().toLowerCase() === wanted);
+    cursor = cursorFromNext(payload?._links?.next, session.cloudId, cfg.parentPageId);
+    if (item || !cursor) break;
+  }
+  if (!item) return null;
+  assertAttachmentSize(item, MAX_ANSWER_KEY_BYTES);
+  const bytes = await downloadAttachmentBytes(ctx, base, session, cfg.parentPageId, String(item.id), MAX_ANSWER_KEY_BYTES);
+  let parsed;
+  try { parsed = JSON.parse(decoder.decode(bytes)); } catch { return null; }
+  const valid = parsed && typeof parsed === 'object' &&
+    parsed.schema === 'falsify.red-gold-ledger.v1' &&
+    String(parsed.paper?.fileHash || '').toLowerCase() === fileHash &&
+    typeof parsed.week === 'string' &&
+    Array.isArray(parsed.defects) && parsed.defects.length > 0;
+  return valid ? parsed : null;
+}
+
+export async function handleW8AnswerKeys(ctx, session) {
+  const rawHash = new URL(ctx.request.url).searchParams.get('fileHash') || '';
+  if (!FILE_HASH_RE.test(rawHash)) fail(400, 'invalid_request');
+  const { cfg } = await requireAttachmentsContext(ctx, session, false);
+  const key = await findPublishedAnswerKey(ctx, session, cfg, rawHash.toLowerCase());
+  if (!key) return json(200, { ok: true, available: false });
+  return json(200, { ok: true, available: true, week: key.week, defectCount: key.defects.length });
+}
+
+export async function handleW8Grade(ctx, session) {
+  const body = await confluenceInternal.readRequestJson(ctx.request, MAX_GRADE_BODY_BYTES, ctx.budget?.signal);
+  if (typeof body.fileHash !== 'string' || !FILE_HASH_RE.test(body.fileHash) || !Array.isArray(body.findings)) {
+    fail(400, 'invalid_request');
+  }
+  const { cfg } = await requireAttachmentsContext(ctx, session, false);
+  const answerKey = await findPublishedAnswerKey(ctx, session, cfg, body.fileHash.toLowerCase());
+  if (!answerKey) fail(404, 'not_found');
+  let grading;
+  try {
+    grading = await gradeRuntime(ctx.env, { ownerId: GRADE_OWNER_ID, answerKey, findings: body.findings, timeoutMs: 45000 });
+  } catch (err) {
+    if (!(err instanceof AiError)) throw err;
+    if (err.status === 429) fail(429, 'rate_limited', err.headers || {});
+    // A runtime 404 is our outage, never "no answer key": that 404 is decided above.
+    fail(503, 'upstream_unavailable');
+  }
+  return json(200, { ok: true, answerKey, grading });
 }
 
 export async function handleW8LibraryAttachments(ctx, session) {

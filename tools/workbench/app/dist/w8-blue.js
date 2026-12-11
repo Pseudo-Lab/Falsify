@@ -802,6 +802,10 @@
       compactFindings: false,
       activeFindingKey: '',
       consensusOnly: false,
+      answerKeyMeta: null,
+      publishedGrades: new Map(),
+      gradeBusy: false,
+      gradeError: '',
       lastEmittedSig: null,
       destroyed: false,
       timers: new Set(),
@@ -999,7 +1003,9 @@
       const sync = d.paperSyncFn();
       if(sync?.ready?.then) await sync.ready.catch(() => {});
       else if(typeof team.restoreSession === 'function') await team.restoreSession().catch(() => {});
-      if(!st.destroyed) await refreshTeamPrompts();
+      if(st.destroyed) return;
+      void refreshAnswerKeyMeta(st.artifact?.sha256);
+      await refreshTeamPrompts();
     }
     function applyLoadedTeamPrompt(item, loaded){
       st.teamPromptLoading = false;
@@ -2338,8 +2344,13 @@
       nodes.runsList = createEl(d.doc, 'div', { id: 'w8-blue-runs-list', className: 'w8-blue-runs-list' });
       nodes.findingsList = createEl(d.doc, 'div', { id: 'w8-blue-findings-list', className: 'hosted-ai-candidates booth-findings' });
       nodes.resultsTitle = createEl(d.doc, 'h2', { id: 'w8-blue-results-title', className: 'w8-blue-results-title', textContent: '항목별 AI 검증 결과' });
+      nodes.gradeBtn = createEl(d.doc, 'button', { id: 'w8-blue-grade-btn', type: 'button', className: 'button secondary booth-btn line slim', hidden: true });
+      nodes.gradeBtn.addEventListener('click', () => { void gradeActiveRun(); });
+      nodes.gradeBadge = createEl(d.doc, 'span', { className: 'w8-answer-key-badge', hidden: true });
+      nodes.gradeStatus = createEl(d.doc, 'p', { id: 'w8-blue-grade-status', className: 'booth-small', role: 'status', 'aria-live': 'polite' });
       nodes.resultsHead = createEl(d.doc, 'div', { className: 'step-head w8-blue-results-head' },
-        createEl(d.doc, 'div', {}, nodes.resultsTitle, nodes.resultsSummary));
+        createEl(d.doc, 'div', {}, nodes.resultsTitle, nodes.resultsSummary),
+        createEl(d.doc, 'div', { className: 'w8-blue-grade-actions' }, nodes.gradeBtn, nodes.gradeBadge, nodes.gradeStatus));
 
       nodes.findingsSummary = createEl(d.doc, 'summary', { id: 'w8-blue-findings-summary', className: 'w8-blue-fold-summary', textContent: 'AI 전체 지적 보기' });
       nodes.findingTools = createEl(d.doc, 'div');
@@ -2959,8 +2970,10 @@
         : allRuns.length - 1;
       const run = allRuns[focusIdx];
       const runNumber = focusIdx + 1;
-      const grading = root.FalsifyW8Grading?.summary(run, d.ls);
+      const published = publishedSummary(run);
+      const grading = published || root.FalsifyW8Grading?.summary(run, d.ls);
       const view = summarizeRunTicket(run, runNumber, grading);
+      if(published) view.sub += ' · 회수율 ' + published.strictRecall + '% (부분 환산 ' + published.weightedRecall + '%) · 채점 ' + published.model;
       const unmatched = run.findings.filter(f => f.pageIndex === null).length;
       nodes.ticketSection.hidden = false;
       nodes.ticket.setAttribute('data-state', view.state);
@@ -2968,8 +2981,9 @@
       nodes.ticketCode.textContent = '#' + runNumber;
       nodes.ticketDetector.textContent = [run.detector || 'BLUE', cleanModel(run.model)].filter(Boolean).join(' · ');
       nodes.ticketPaper.textContent = shortPaperTitle(st.artifact?.name || run.fileName || '현재 논문');
-      nodes.ticketMetricLabel.textContent = grading ? '심은 결함' : '지적';
-      nodes.ticketMetric.textContent = grading ? grading.total + '곳' : run.findings.length + '건' + (unmatched ? ' (미지정 ' + unmatched + ')' : '');
+      nodes.ticketMetricLabel.textContent = published ? '공개 정답지 · ' + published.week : grading ? '심은 결함' : '지적';
+      nodes.ticketMetric.textContent = published ? '적중 ' + published.detected + ' · 부분 ' + published.partial + ' · 놓침 ' + published.missed
+        : grading ? grading.total + '곳' : run.findings.length + '건' + (unmatched ? ' (미지정 ' + unmatched + ')' : '');
       nodes.ticketDate.textContent = formatDateDot(Date.parse(run.updatedAt || run.createdAt || '') || d.nowFn());
       nodes.ticketWait.hidden = true;
       nodes.ticketResult.hidden = false;
@@ -3013,8 +3027,62 @@
       const idx = st.filterRunId !== 'all' ? allRuns.findIndex(r => r.id === st.filterRunId) : -1;
       return idx >= 0 ? allRuns[idx] : allRuns[allRuns.length - 1];
     }
+    /* ---------- published answer key: badge, AI grading, cards ---------- */
+    const gradeKey = run => run.fileHash + ':' + run.id;
+    function publishedSummary(run){
+      const published = st.publishedGrades.get(gradeKey(run));
+      return published ? root.FalsifyW8Grading.summaryPublished(run, published, d.ls) : null;
+    }
+    async function refreshAnswerKeyMeta(fileHash){
+      const team = d.teamFn();
+      if(!fileHash || !team || typeof team.getAnswerKeyMeta !== 'function' || (team.isConnected && !team.isConnected())){
+        st.answerKeyMeta = null;
+        return;
+      }
+      const res = await team.getAnswerKeyMeta(fileHash, teamPromptBaseOpts()).catch(() => null);
+      if(st.destroyed || st.artifact?.sha256 !== fileHash) return;
+      st.answerKeyMeta = { fileHash, available: Boolean(res?.available), week: res?.week, defectCount: res?.defectCount };
+      renderResults();
+    }
+    function renderGradeControls(run){
+      const meta = st.answerKeyMeta;
+      const available = Boolean(meta?.available && meta.fileHash === st.artifact?.sha256);
+      const scorable = Boolean(available && run && root.FalsifyW8Grading?.canScore?.(run));
+      const label = available ? meta.week + ' (' + meta.defectCount + '건)' : '';
+      nodes.gradeBtn.hidden = !scorable;
+      nodes.gradeBtn.disabled = st.gradeBusy;
+      nodes.gradeBtn.textContent = st.gradeBusy ? 'AI 채점 중…' : scorable && st.publishedGrades.has(gradeKey(run)) ? '다시 채점' : 'AI 채점 · ' + label;
+      nodes.gradeBadge.hidden = !available || scorable;
+      nodes.gradeBadge.textContent = '공개 정답지 있음 · ' + label;
+      nodes.gradeStatus.textContent = available ? st.gradeError : '';
+    }
+    async function gradeActiveRun(){
+      const run = activeCompletedRun(currentRunsRaw(st.artifact.sha256));
+      const findings = run.findings
+        .filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected')
+        .map(({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }) =>
+          ({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }));
+      st.gradeBusy = true;
+      st.gradeError = '';
+      renderResults();
+      try{
+        st.publishedGrades.set(gradeKey(run), await d.teamFn().gradeWithPublishedKey(run.fileHash, findings, teamPromptBaseOpts()));
+      }catch(err){
+        if(st.artifact?.sha256 === run.fileHash) st.gradeError = err?.status === 401 || err?.status === 403 || err?.code === 'auth_required' ? '팀 로그인 후 AI 채점을 사용할 수 있어요.'
+          : err?.status === 404 || err?.code === 'not_found' ? '이 논문에 공개된 정답지가 없습니다.'
+          : 'AI 채점 요청이 실패했습니다. 잠시 후 다시 눌러 주세요.';
+      }
+      st.gradeBusy = false;
+      if(!st.destroyed) renderResults();
+    }
     function renderEditResults(run){
       if(!nodes.editResults) return;
+      renderGradeControls(run);
+      const published = run && st.publishedGrades.get(gradeKey(run));
+      if(published){
+        root.FalsifyW8Grading.renderPublishedCards(nodes.editResults, run, published, d.ls);
+        return;
+      }
       const renderCards = root.FalsifyW8Grading?.renderCards;
       if(!run || typeof renderCards !== 'function'){
         clearNode(nodes.editResults);
@@ -3135,6 +3203,9 @@
       st.copyStatus = '';
       st.copyingLink = false;
       st.lastTerminalState = '';
+      st.gradeError = '';
+      st.answerKeyMeta = null;
+      void refreshAnswerKeyMeta(nextArt?.sha256);
       if(!preserveCopyEpoch) st.copyEpoch++;
       if(nodes.copyFallback){ nodes.copyFallback.value = ''; nodes.copyFallback.hidden = true; }
       if(st.activeJob && st.activePending?.fileHash !== nextArt?.sha256){
@@ -3223,8 +3294,14 @@
     onDoc('falsify:w8-paper-sync', event => {
       if(st.destroyed) return;
       const status = event?.detail?.status;
-      if(status === 'disconnected' || status === 'expired') clearTeamPrompts();
-      else if((status === 'connected' || status === 'synced') && !st.teamPrompts.length) void refreshTeamPrompts();
+      if(status === 'disconnected' || status === 'expired'){
+        st.answerKeyMeta = null;
+        renderResults();
+        clearTeamPrompts();
+      }else if(status === 'connected' || status === 'synced'){
+        void refreshAnswerKeyMeta(st.artifact?.sha256);
+        if(!st.teamPrompts.length) void refreshTeamPrompts();
+      }
     });
 
     /* ---------- bootstrap ---------- */

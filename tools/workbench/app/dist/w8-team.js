@@ -496,6 +496,7 @@
       if (method === 'POST' && bare === '/v1/w8/submit') return SUBMIT_MS;
       if (method === 'POST' && bare === '/v1/w8/history/jira-link') return SUBMIT_MS;
       if (method === 'PUT' && bare === '/v1/w8/paper-sync') return SUBMIT_MS;
+      if (method === 'POST' && bare === '/v1/w8/grade') return SUBMIT_MS;
       return READ_MS;
     }
 
@@ -728,6 +729,19 @@
     function getPaper(pageId, { base } = {}) {
       if (!/^\d+$/.test(String(pageId))) throw w8Error('invalid_request', '논문 페이지 번호가 올바르지 않습니다.');
       return paperRequest('GET', '/v1/w8/papers?pageId=' + encodeURIComponent(pageId), { base });
+    }
+
+    function answerKeyHash(fileHash) {
+      if (!/^[0-9a-f]{64}$/i.test(String(fileHash))) throw w8Error('invalid_request', '논문 파일 해시가 올바르지 않습니다.');
+      return fileHash.toLowerCase();
+    }
+
+    function getAnswerKeyMeta(fileHash, { base } = {}) {
+      return paperRequest('GET', '/v1/w8/answer-keys?fileHash=' + encodeURIComponent(answerKeyHash(fileHash)), { base });
+    }
+
+    function gradeWithPublishedKey(fileHash, findings, { base } = {}) {
+      return paperRequest('POST', '/v1/w8/grade', { base, body: { fileHash: answerKeyHash(fileHash), findings } });
     }
 
     function historyPath(source) {
@@ -1079,6 +1093,8 @@
       getPaperAttachment,
       getBluePrompt,
       getPaper,
+      getAnswerKeyMeta,
+      gradeWithPublishedKey,
       paperSync,
       checkRemote,
       submit,
@@ -1126,6 +1142,8 @@
     getPaperAttachment: (id, opts) => instance().getPaperAttachment(id, opts),
     getBluePrompt: (id, opts) => instance().getBluePrompt(id, opts),
     getPaper: (id, opts) => instance().getPaper(id, opts),
+    getAnswerKeyMeta: (fileHash, opts) => instance().getAnswerKeyMeta(fileHash, opts),
+    gradeWithPublishedKey: (fileHash, findings, opts) => instance().gradeWithPublishedKey(fileHash, findings, opts),
     paperSync: (payload, opts) => instance().paperSync(payload, opts),
     checkRemote: args => instance().checkRemote(args),
     receipt: args => instance().receipt(args),
