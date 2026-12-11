@@ -109,8 +109,10 @@ function sameAttachmentDigits(metaId, expectedDigits) {
   return match !== null && match[1] === expectedDigits;
 }
 
+export const MAX_LIBRARY_PDF_BYTES = 16 * 1024 * 1024;
+
 function resolveMaxPdfBytes(env) {
-  let limit = MAX_ARCHIVE_BYTES;
+  let limit = MAX_LIBRARY_PDF_BYTES;
   for (const raw of [env?.W8_PDF_LINK_MAX_BYTES, env?.AI_MAX_UPLOAD_BYTES]) {
     const n = Number(raw);
     if (Number.isSafeInteger(n) && n > 0 && n < limit) limit = n;
@@ -253,7 +255,7 @@ function assertRootPdfMetadata(meta, parsedId, parentPageId, maxBytes) {
   return String(meta.id);
 }
 
-function downloadAttachmentOnce(ctx, base, session, pageId, attId) {
+function downloadAttachmentOnce(ctx, base, session, pageId, attId, maxBytes) {
   const startUrl = `${base}/wiki/rest/api/content/${pageId}/child/attachment/${attId}/download`;
   return confluenceInternal.downloadAttachment(
     ctx.fetchImpl,
@@ -263,13 +265,14 @@ function downloadAttachmentOnce(ctx, base, session, pageId, attId) {
     pageId,
     attId,
     false,
+    maxBytes,
   );
 }
 
 async function downloadPdfBytes(ctx, base, session, pageId, metaId, maxBytes) {
-  let dl = await downloadAttachmentOnce(ctx, base, session, pageId, metaId);
+  let dl = await downloadAttachmentOnce(ctx, base, session, pageId, metaId, maxBytes);
   if (dl.status === 400 || dl.status === 404) {
-    dl = await downloadAttachmentOnce(ctx, base, session, pageId, alternateAttachmentId(metaId));
+    dl = await downloadAttachmentOnce(ctx, base, session, pageId, alternateAttachmentId(metaId), maxBytes);
   }
   if (dl.status === 401 || dl.status === 403) fail(403, 'permission_denied');
   if (dl.status === 404) fail(404, 'not_found');

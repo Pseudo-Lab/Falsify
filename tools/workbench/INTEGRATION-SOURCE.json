@@ -1,7 +1,7 @@
 {
   "schema": "falsify.team-workbench-source.v1",
   "upstreamRepository": "https://github.com/Shinick-Han/falsify-workbench",
-  "applicationSourceCommit": "a49435691a8f6be1bcd160db1e72d65148a0fba8",
+  "applicationSourceCommit": "c3c88ddc02b2f5a3eb2540d2fd8fdb033d371d25",
   "applicationVersion": "0.2.0-alpha.101",
   "destinationRepository": "https://github.com/Pseudo-Lab/Falsify",
   "destinationBranch": "main",

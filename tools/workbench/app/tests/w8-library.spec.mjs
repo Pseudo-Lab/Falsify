@@ -876,3 +876,45 @@ test('unsafe sourceDriveId is rejected and never renders a Drive link', async ()
   assert.equal(h.calls.openFile.length, 0);
   h.library.destroy();
 });
+
+test('registered paper falls back to SHA-verified matching Confluence PDF attachment before Drive prompt', async () => {
+  const shaAtt = createHash('sha256').update(PDF_ATT).digest('hex');
+  const h = createLibraryHarness({
+    connected: true,
+    listPapers: async () => ({
+      items: [
+        { pageId: 'p-match', pageUrl: SITE + '/wiki/spaces/Falsify/pages/201', title: 'paper_W8.pdf', sourceSha256: shaAtt },
+        { pageId: 'p-wrong', pageUrl: SITE + '/wiki/spaces/Falsify/pages/202', title: 'paper_W8.pdf', sourceSha256: SHA_C },
+      ],
+      nextCursor: null,
+    }),
+    listPaperAttachments: async () => ({
+      items: [{ attachmentId: 'att801', pageId: '20512769', title: 'paper_W8.pdf', pageUrl: SITE + '/wiki/spaces/Falsify/pages/20512769' }],
+      nextCursor: null,
+    }),
+    getPaper: async id => ({
+      pageId: id,
+      pageUrl: SITE + '/wiki/spaces/Falsify/pages/' + (id === 'p-match' ? '201' : '202'),
+      title: 'paper_W8.pdf',
+      sourceSha256: id === 'p-match' ? shaAtt : SHA_C,
+      arxivId: '',
+      sourceDriveId: '1BfMBlqSVR-tbAvuc93eywqt5M9gem4xK',
+    }),
+    getPaperAttachment: async () => new Blob([PDF_ATT], { type: 'application/pdf' }),
+  });
+  h.nodes['w8-library-toggle'].click();
+  await until(() => h.library.state().items.length === 2 && h.library.state().attachments.items.length === 1, 'both loaded');
+
+  // Matching SHA opens directly from Confluence attachment without Drive fallback.
+  h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-open')[0].click();
+  await until(() => h.calls.openFile.length === 1 && !h.library.state().openingKey, 'opened via attachment');
+  assert.equal(h.calls.openFile[0].opts.expectedSha256, shaAtt);
+  assert.equal(h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-notice').length, 0);
+
+  // Mismatched SHA refuses the attachment and falls back to Drive notice cleanly.
+  h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-open')[1].click();
+  await until(() => !h.library.state().openingKey && h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-notice').length === 1, 'mismatch fell back');
+  assert.equal(h.calls.openFile.length, 1);
+  assert.equal(h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-drive').length, 1);
+  h.library.destroy();
+});

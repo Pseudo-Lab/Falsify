@@ -6,7 +6,7 @@ import worker from '../src/index.js';
 import { handleConfluence, matchConfluence, SESSION_HEADER, MAX_ARCHIVE_BYTES } from '../src/confluence.mjs';
 import { handleW8, matchW8 } from '../src/w8-team.mjs';
 import { W8_DEFAULT_LIBRARY_PARENT_ID } from '../src/w8-paper-sync.mjs';
-import { handleW8LibraryAttachments } from '../src/w8-library-attachments.mjs';
+import { handleW8LibraryAttachments, MAX_LIBRARY_PDF_BYTES } from '../src/w8-library-attachments.mjs';
 
 const CLOUD = '33333333-3333-3333-3333-333333333333';
 const LEGACY_PARENT = '8355842';
@@ -603,6 +603,30 @@ describe('W8 library PDF attachments (/v1/w8/paper-attachments)', () => {
     const streamBigRes = await callEndpoint('/v1/w8/paper-attachments?attachmentId=att904', { env, token: session, fetchImpl: mock.fetchImpl });
     assert.equal(streamBigRes.status, 413);
     assert.equal((await streamBigRes.json()).error.code, 'payload_too_large');
+  });
+
+  test('streams PDFs larger than 6 MiB up to 16 MiB and rejects above 16 MiB', async () => {
+    const env = baseEnv();
+    const sevenMiB = Buffer.concat([Buffer.from('%PDF-1.7\n'), Buffer.alloc(7 * 1024 * 1024, 0x41)]);
+    assert.ok(sevenMiB.byteLength > MAX_ARCHIVE_BYTES && sevenMiB.byteLength < MAX_LIBRARY_PDF_BYTES);
+    const mock = createMockConfluence({
+      rootId: LIBRARY_ROOT,
+      attachments: [
+        { id: 'att701', pageId: LIBRARY_ROOT, status: 'current', title: 'round-7mb.pdf', mediaType: 'application/pdf', fileSize: sevenMiB.byteLength },
+        { id: 'att702', pageId: LIBRARY_ROOT, status: 'current', title: 'too-big-17mb.pdf', mediaType: 'application/pdf', fileSize: MAX_LIBRARY_PDF_BYTES + 1 },
+      ],
+      downloadRedirectByKey: { [`${LIBRARY_ROOT}:att701`]: MEDIA_URL },
+      mediaFiles: { [MEDIA_URL]: { bytes: sevenMiB, contentType: 'application/pdf' } },
+    });
+    const session = await mintSession(env, mock.fetchImpl);
+
+    const okRes = await callEndpoint('/v1/w8/paper-attachments?attachmentId=att701', { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(okRes.status, 200);
+    assert.equal((await okRes.arrayBuffer()).byteLength, sevenMiB.byteLength);
+
+    const overRes = await callEndpoint('/v1/w8/paper-attachments?attachmentId=att702', { env, token: session, fetchImpl: mock.fetchImpl });
+    assert.equal(overRes.status, 413);
+    assert.equal((await overRes.json()).error.code, 'payload_too_large');
   });
 
   test('supports cursor paging with sealed cursors and rejects invalid or cross-root cursors', async () => {

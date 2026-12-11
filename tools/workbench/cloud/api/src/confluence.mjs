@@ -552,7 +552,7 @@ function downloadTarget(url, cloudId, pageId, attachmentId) {
   return false;
 }
 
-async function downloadAttachment(fetchImpl, start, token, cloudId, pageId, attachmentId, writeStarted) {
+async function downloadAttachment(fetchImpl, start, token, cloudId, pageId, attachmentId, writeStarted, maxBytes = MAX_ARCHIVE_BYTES) {
   let current = start;
   let sendBearer = true;
   const seen = new Set();
@@ -565,7 +565,7 @@ async function downloadAttachment(fetchImpl, start, token, cloudId, pageId, atta
     if (!downloadTarget(parsed, cloudId, pageId, attachmentId)) refused();
     const headers = { Accept: 'application/json' };
     if (sendBearer) headers.Authorization = `Bearer ${token}`;
-    const response = await fetchAttachment(fetchImpl, parsed, headers, writeStarted, pageId);
+    const response = await fetchAttachment(fetchImpl, parsed, headers, writeStarted, pageId, maxBytes);
     if (response.status >= 300 && response.status < 400) {
       const next = attachmentRedirect(response, parsed, hop, refused);
       if (next.hostname !== parsed.hostname) sendBearer = false;
@@ -578,9 +578,9 @@ async function downloadAttachment(fetchImpl, start, token, cloudId, pageId, atta
   refused();
 }
 
-async function fetchAttachment(fetchImpl, parsed, headers, writeStarted, pageId) {
+async function fetchAttachment(fetchImpl, parsed, headers, writeStarted, pageId, maxBytes = MAX_ARCHIVE_BYTES) {
   try {
-    return await fetchBounded(fetchImpl, parsed.origin + parsed.pathname + parsed.search, { method: 'GET', headers, redirect: 'manual' }, MAX_ARCHIVE_BYTES);
+    return await fetchBounded(fetchImpl, parsed.origin + parsed.pathname + parsed.search, { method: 'GET', headers, redirect: 'manual' }, maxBytes);
   } catch (error) {
     if (error instanceof GatewayError) throw error;
     if (writeStarted) fail(409, 'write_unknown', {}, { pageId, readBack: true });

@@ -757,6 +757,44 @@
       if (detail.sourceSha256) hit.sourceSha256 = detail.sourceSha256;
     }
 
+    function normalizeAttachmentKey(title) {
+      return cleanText(title, 240).toLowerCase().replace(/\.pdf$/i, '');
+    }
+
+    function matchingLibraryAttachments(detail) {
+      const want = normalizeAttachmentKey(detail?.title);
+      if (!want || !st.attachments.items.length) return [];
+      return st.attachments.items.filter(att => normalizeAttachmentKey(att.title) === want);
+    }
+
+    async function fetchMatchingAttachment(att, detail, syncBase, sGen, oGen) {
+      let blob;
+      try { blob = await d.team.getPaperAttachment(att.attachmentId, { base: syncBase }); }
+      catch { return null; }
+      if (isStaleOpen(sGen, oGen)) return 'stale';
+      const bytes = await readBytes(blob);
+      if (isStaleOpen(sGen, oGen)) return 'stale';
+      if (!bytes || !hasPdfMagic(bytes)) return null;
+      const file = makePdfFile(bytes, detail.title || att.title, d.fileCtor);
+      const matched = await verifyPdfFileSha(file, detail.sourceSha256, d.cryptoApi);
+      if (isStaleOpen(sGen, oGen)) return 'stale';
+      return matched ? file : null;
+    }
+
+    async function tryOpenLibraryAttachment(detail, syncBase, sGen, oGen) {
+      if (!detail?.sourceSha256 || !syncBase || typeof d.team?.getPaperAttachment !== 'function' || typeof d.openFile !== 'function') {
+        return false;
+      }
+      for (const att of matchingLibraryAttachments(detail)) {
+        const res = await fetchMatchingAttachment(att, detail, syncBase, sGen, oGen);
+        if (res === 'stale') return true;
+        if (!res) continue;
+        await d.openFile(res, { title: detail.title, arxivEntry: null, expectedSha256: detail.sourceSha256 });
+        return true;
+      }
+      return false;
+    }
+
     async function resolveViaDetail(item, sGen, oGen) {
       const noticeKey = 'paper:' + item.pageId;
       const syncBase = currentSyncBase();
@@ -774,6 +812,8 @@
         if (await tryOpenCachedLink(detail, detail.sourceSha256, sGen, oGen)) return;
         if (isStaleOpen(sGen, oGen)) return;
       }
+      if (await tryOpenLibraryAttachment(detail, syncBase, sGen, oGen)) return;
+      if (isStaleOpen(sGen, oGen)) return;
       const arxivOutcome = await tryOpenArxiv(detail, sGen, oGen);
       if (arxivOutcome.opened || isStaleOpen(sGen, oGen)) return;
       st.itemNotices.set(noticeKey, fallbackNoticeFor(driveFileUrl(detail.sourceDriveId), arxivOutcome.reason));
