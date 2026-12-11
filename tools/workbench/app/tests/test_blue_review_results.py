@@ -11,16 +11,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 
 import blue_service as blue
 
-A = 'UNIQUE-A claim in abstract. ' + ('alpha prose sentence. ' * 4500)
-B = 'UNIQUE-B claim in discussion. ' + ('beta prose sentence. ' * 4500)
+# Control characters JSON-escape to six characters each, so these two provider-sized segments exceed the
+# 400,000-char single-call prompt and keep exercising the multi-batch path.
+A = 'UNIQUE-A claim in abstract. ' + ('alpha\x1f\x1f ' * 12000)
+B = 'UNIQUE-B claim in discussion. ' + ('beta\x1f\x1f ' * 13500)
 TWO_BATCH_SEGMENTS = [
     {'id': 'p1-b1', 'label': 'page 1', 'text': A},
     {'id': 'p20-b1', 'label': 'page 20', 'text': B},
 ]
 TWO_BATCH_HASH = hashlib.sha256('\n\n'.join([A, B]).encode('utf-8')).hexdigest()
 
-LONG_A = 'UNIQUE-LONG-A claim. ' + ('first section prose. ' * 3500)
-LONG_B = 'UNIQUE-LONG-B qualifier. ' + ('second section prose. ' * 3500)
+LONG_A = 'UNIQUE-LONG-A claim. ' + ('first\x1f\x1f ' * 12000)
+LONG_B = 'UNIQUE-LONG-B qualifier. ' + ('second\x1f\x1f ' * 10500)
 LONG_SEGMENTS = [
     {'id': 'p1-b1', 'label': 'page 1', 'text': LONG_A},
     {'id': 'p12-b1', 'label': 'page 12', 'text': LONG_B},
@@ -123,7 +125,13 @@ class HostedBatchReviewResultTests(unittest.TestCase):
             self.assertEqual(res['status'], 'ok')
             self.assertEqual(res['findings'], [])
             self.assertTrue(res['coverage']['complete'])
-            self.assertEqual(res['coverage']['batchStatuses'], ['ok'] * n_calls)
+            if n_calls == 1:
+                # A document that fits one prompt is reviewed in a single full-context call.
+                self.assertEqual(res['coverage']['calls'], 1)
+                self.assertEqual(res['coverage']['chunks'], 1)
+                self.assertEqual(res['coverage']['reread']['status'], 'not-needed')
+            else:
+                self.assertEqual(res['coverage']['batchStatuses'], ['ok'] * n_calls)
             self.assertEqual(res['coverage']['resultCoverage']['modelStatus'], 'ok')
             self.assertEqual(res['coverage']['resultCoverage']['rejected'], 0)
 

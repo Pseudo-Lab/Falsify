@@ -14,8 +14,10 @@ import blue_service
 import red_service
 from anthropic_backend import AnthropicBackend
 
-A = 'UNIQUE-A claim. ' + ('alpha sentence. ' * 4500)
-B = 'UNIQUE-B claim. ' + ('beta sentence. ' * 4500)
+# Control characters JSON-escape to six characters each, so these two provider-sized segments exceed the
+# 400,000-char single-call prompt and keep exercising the multi-batch path.
+A = 'UNIQUE-A claim. ' + ('alpha\x1f\x1f ' * 12000)
+B = 'UNIQUE-B claim. ' + ('beta\x1f\x1f ' * 13500)
 SEGMENTS = [{'id': 's0', 'label': 'page 1', 'text': A}, {'id': 's1', 'label': 'page 2', 'text': B}]
 SOURCE_HASH = hashlib.sha256('\n\n'.join([A, B]).encode('utf-8')).hexdigest()
 

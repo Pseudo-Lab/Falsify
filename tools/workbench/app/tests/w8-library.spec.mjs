@@ -918,3 +918,58 @@ test('registered paper falls back to SHA-verified matching Confluence PDF attach
   assert.equal(h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-drive').length, 1);
   h.library.destroy();
 });
+
+test('[W<N>] prefixed attachment still matches the registered paper title and opens after SHA verification', async () => {
+  const shaAtt = createHash('sha256').update(PDF_ATT).digest('hex');
+  const h = createLibraryHarness({
+    connected: true,
+    listPapers: async () => ({
+      items: [{ pageId: 'p-w10', pageUrl: SITE + '/wiki/spaces/Falsify/pages/301', title: 's41598-025-00400-z (1).pdf', sourceSha256: shaAtt }],
+      nextCursor: null,
+    }),
+    listPaperAttachments: async () => ({
+      items: [{ attachmentId: 'att1010', pageId: '20512769', title: '[W10] s41598-025-00400-z (1).pdf', pageUrl: SITE + '/wiki/spaces/Falsify/pages/20512769' }],
+      nextCursor: null,
+    }),
+    getPaper: async id => ({
+      pageId: id,
+      pageUrl: SITE + '/wiki/spaces/Falsify/pages/301',
+      title: 's41598-025-00400-z (1).pdf',
+      sourceSha256: shaAtt,
+      arxivId: '',
+      sourceDriveId: '1BfMBlqSVR-tbAvuc93eywqt5M9gem4xK',
+    }),
+    getPaperAttachment: async () => new Blob([PDF_ATT], { type: 'application/pdf' }),
+  });
+  h.nodes['w8-library-toggle'].click();
+  await until(() => h.library.state().items.length === 1 && h.library.state().attachments.items.length === 1, 'both loaded');
+
+  h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-open')[0].click();
+  await until(() => h.calls.openFile.length === 1 && !h.library.state().openingKey, 'opened via prefixed attachment');
+  assert.deepEqual(plain(h.calls.getPaperAttachment), [{ attachmentId: 'att1010', opts: { base: SYNC_API_BASE } }]);
+  assert.equal(h.calls.openFile[0].opts.expectedSha256, shaAtt);
+  assert.equal(h.nodes['w8-library-list'].findAll(n => n.className === 'w8-library-notice').length, 0);
+  h.library.destroy();
+});
+
+test('attachments sort by [W<N>] week number, then week-less PDFs in server order, across load-more', async () => {
+  const att = (n, title) => ({ attachmentId: 'att' + n, pageId: '20512769', title, pageUrl: SITE + '/wiki/spaces/Falsify/pages/20512769' });
+  const h = createLibraryHarness({
+    connected: true,
+    listPaperAttachments: async ({ cursor }) => (cursor
+      ? { items: [att(6, '[W4] late page.pdf'), att(7, 'Appendix.pdf')], nextCursor: null }
+      : {
+        items: [att(1, '[W10] s41598-025-00400-z (1).pdf'), att(2, 'Ragas_2309.15217.pdf'), att(3, '[W3] first.pdf'), att(4, '[W6] middle.pdf'), att(5, 'Extra.pdf')],
+        nextCursor: 'a-cursor-2',
+      }),
+  });
+  const titles = () => h.nodes['w8-library-att-list'].findAll(n => n.className === 'w8-library-title').map(n => n.textContent);
+  h.nodes['w8-library-toggle'].click();
+  await until(() => h.library.state().attachments.items.length === 5, 'attachments listed');
+  assert.deepEqual(titles(), ['[W3] first.pdf', '[W6] middle.pdf', '[W10] s41598-025-00400-z (1).pdf', 'Ragas_2309.15217.pdf', 'Extra.pdf']);
+
+  h.nodes['w8-library-att-more'].click();
+  await until(() => h.library.state().attachments.items.length === 7, 'attachments page 2 listed');
+  assert.deepEqual(titles(), ['[W3] first.pdf', '[W4] late page.pdf', '[W6] middle.pdf', '[W10] s41598-025-00400-z (1).pdf', 'Ragas_2309.15217.pdf', 'Extra.pdf', 'Appendix.pdf']);
+  h.library.destroy();
+});

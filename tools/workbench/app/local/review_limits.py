@@ -1,9 +1,10 @@
 """Execution profiles: per-batch provider capacity is separate from overall review coverage.
 
-Local CLI runs keep their historical conservative bounds. Hosted Anthropic runs split the supplied text (and images)
-into bounded batches, accumulate every valid item across batches, and report any batch not attempted because the
-job's own call budget was reached. Nothing is silently truncated: a partial run says so and lists the remaining
-coverage. Per-batch values are server-configurable so an operator can tune them to the provider/model capacity.
+Local CLI runs keep their historical conservative bounds. Hosted BLUE reviews a document whose full text and policy
+fit within HOSTED_AI_PROMPT_CHARS in one call. Larger hosted documents are split (with images) into bounded batches
+that accumulate every valid item, and any batch not attempted because the job's own call budget was reached is
+reported. Nothing is silently truncated: a partial run says so and lists the remaining coverage. Per-batch values
+are server-configurable so an operator can tune them to the provider/model capacity.
 """
 import os
 from types import MappingProxyType
@@ -53,7 +54,7 @@ def hosted_profile():
     """Read tunables at call time; each job snapshots the resulting profile through its request."""
     return MappingProxyType({
         'hosted': True,
-        # Legacy hosted chunking is retained only for the paper-evidence fallback path.
+        # Hosted BLUE chunks/batches only documents over HOSTED_AI_PROMPT_CHARS; this is the paper-evidence fallback size.
         'red_chunk_chars': _env_int('HOSTED_AI_RED_CHUNK_CHARS', 120000, 20000, 1000000),
         'red_max_candidates': _env_int('HOSTED_AI_RED_MAX_CANDIDATES', 40, 1, 512),
         'red_notes_budget': _env_int('HOSTED_AI_RED_NOTES_BUDGET', 240000, 20000, 2000000),

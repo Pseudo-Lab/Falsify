@@ -654,8 +654,8 @@
     return isJsonLike ? tryParseTeamPromptJson(trimmed, def) : def;
   }
   function promptWeekRank(label){
-    const m = /^(\d+)\s*주차/.exec(String(label || '').trim());
-    return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+    const m = /^(?:W(\d+)|(\d+)\s*주차)/i.exec(String(label || '').trim());
+    return m ? Number(m[1] || m[2]) : Number.MAX_SAFE_INTEGER;
   }
   function compareTeamPrompts(a, b){
     const diff = promptWeekRank(a.label) - promptWeekRank(b.label);

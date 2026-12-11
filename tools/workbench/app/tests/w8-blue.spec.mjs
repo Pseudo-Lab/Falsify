@@ -2190,3 +2190,28 @@ test('Confluence weekly BLUE harnesses appear sorted in selector, stay memory-on
   assert.equal(h.host.querySelector('#w8-blue-prompt-text').value.includes('SYNTHETIC_W8_HARNESS_BODY'), false);
   assert.equal(h.host.querySelector('#w8-blue-team-prompt-hint').hidden, false);
 });
+
+test('W<N> and N주차 BLUE harness labels sort together by week number', async () => {
+  let connected = false;
+  const labels = ['W10 BLUE 하네스', 'W3 BLUE 하네스', 'W6 BLUE 하네스', '9주차 BLUE 하네스'];
+  const team = {
+    isConnected: () => connected,
+    restoreSession: async () => null,
+    status: () => ({ connected, authBase: 'https://team.falsify.test' }),
+    listBluePrompts: async () => ({
+      items: labels.map((label, i) => ({ attachmentId: 'att' + (i + 1), title: label + '.txt', label })),
+      nextCursor: null
+    }),
+    getBluePrompt: async id => ({ attachmentId: id, title: id + '.txt', text: 'SYNTHETIC_BODY' })
+  };
+  const paperSync = { ready: Promise.resolve(), state: () => ({ connected, syncBase: 'https://team.falsify.test' }) };
+  const h = createHarness({ ls: makeStorage(), config: { hostedAi: { enabled: false } }, team, paperSync });
+  await h.handle.ready;
+
+  connected = true;
+  h.doc.dispatchEvent(new CustomEvent('falsify:w8-paper-sync', { detail: { status: 'connected' } }));
+  await tick(30);
+  const group = h.host.querySelector('#w8-blue-prompt-select').find(n => n.tagName === 'OPTGROUP' && n.getAttribute('label') === '주차별 BLUE 하네스');
+  assert.ok(group);
+  assert.deepEqual(group.children.map(o => o.textContent), ['W3 BLUE 하네스', 'W6 BLUE 하네스', '9주차 BLUE 하네스', 'W10 BLUE 하네스']);
+});

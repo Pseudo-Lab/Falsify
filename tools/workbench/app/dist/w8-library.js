@@ -650,6 +650,7 @@
       const idKey = sourceKey === 'attachments' ? 'attachmentId' : 'pageId';
       const clean = rawItems.map(sanitize).filter(Boolean);
       src.items = reset ? clean : mergeUniqueByKey(src.items, clean, idKey);
+      if (sourceKey === 'attachments') src.items.sort(compareAttachments);
       src.nextCursor = typeof res?.nextCursor === 'string' && res.nextCursor.trim() ? res.nextCursor.trim() : '';
       src.loaded = true;
       src.loading = false;
@@ -758,7 +759,17 @@
     }
 
     function normalizeAttachmentKey(title) {
-      return cleanText(title, 240).toLowerCase().replace(/\.pdf$/i, '');
+      return cleanText(title, 240).replace(/^\[W\d+\]\s*/i, '').toLowerCase().replace(/\.pdf$/i, '');
+    }
+
+    function attachmentWeekRank(title) {
+      const m = /^\[W(\d+)\]/i.exec(title);
+      return m ? Number(m[1]) : 9999;
+    }
+
+    // Week-less titles tie, so the stable sort keeps their server order after the [W<N>] ones.
+    function compareAttachments(a, b) {
+      return attachmentWeekRank(a.title) - attachmentWeekRank(b.title);
     }
 
     function matchingLibraryAttachments(detail) {

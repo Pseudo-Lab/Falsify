@@ -603,7 +603,7 @@ class RuntimeService:
             raise ServiceError('not_found', 404) from None
         progress = {
             'completedCalls': 0,
-            'requiredCalls': 0 if validated['applyOnly'] else validated['maxCalls'],
+            'requiredCalls': 0,
             'phase': 'queued',
         }
         try:
@@ -776,7 +776,7 @@ class RuntimeService:
             return None
         self.store.update_progress(request.owner_id, request.job_id, {
             'completedCalls': 0,
-            'requiredCalls': 0 if request.apply_only else request.max_calls,
+            'requiredCalls': 0,
             'phase': 'applying' if request.apply_only else 'running',
         })
         upload, raw = self.store.read_upload_bytes(request.owner_id, request.upload_id)

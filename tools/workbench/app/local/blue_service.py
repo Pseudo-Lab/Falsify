@@ -275,6 +275,15 @@ def _hosted_evidence_budget_plan(data, limits, harness, images, structured):
     return batches, len(batches) * len(image_groups)
 
 
+def _hosted_single_call_fits(segments, limits, harness, structured):
+    policy, _ = _blue_policy(harness, structured)
+    try:
+        _first_review_prompts(policy, _blue_final_instruction(limits), [segments], limits)
+    except ValueError:
+        return False
+    return True
+
+
 def _legacy_blue_chunks(data, limits, harness):
     doc_data = {k: v for k, v in data.items() if k not in _DOC_STRIP_KEYS}
     chunks, required = validate_document({**doc_data, 'schema': 'falsify.document-red.v1', 'level': 1,
@@ -289,6 +298,10 @@ def _plan_review(data):
     limits = review_limits.for_data(data)
     harness, harness_hash, images, structured = _blue_envelope(data, limits)
     hosted_direct = limits['hosted'] and data.get('autoVisualReread') is not True
+    if limits['hosted']:
+        segments = _hosted_segments(data, limits)
+        if _hosted_single_call_fits(segments, limits, harness, structured):
+            return 'legacy', [segments], 1, structured, harness, harness_hash, images, limits
     if hosted_direct and structured is None:
         batches, required = _hosted_blue_plan(data, limits, images)
         return 'hosted-batches', batches, required, structured, harness, harness_hash, images, limits
