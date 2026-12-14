@@ -1,18 +1,12 @@
 """Bounded ClinicalTrials.gov v2 lookup and protocol/outcome-switching comparison."""
 from datetime import datetime, timezone
 import hashlib
-import http.client
-import ipaddress
-import json
 import re
-import socket
-import ssl
-import time
+
+from paper_external_grounding import MAX_BYTES, TIMEOUT_SECONDS, _fetch_api_json
 
 HOST = 'clinicaltrials.gov'
 MAX_TRIAL_IDS = 10
-MAX_BYTES = 500_000
-TIMEOUT_SECONDS = 7
 USER_AGENT = 'Falsify-Blue-Evidence/0.3.6 (bounded registry lookup)'
 COMPARISON_FRAMING = 'Registry protocol comparison; check published protocol amendments before concluding outcome switching.'
 REGISTRY_SCOPE = 'ClinicalTrials.gov API v2 protocolSection summary only; not full published protocol amendments or statistical analysis plan.'
@@ -66,56 +60,10 @@ def _validate_nct_id(nct_id):
     return norm
 
 
-def _resolve_global_ip(host):
-    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global for a in addresses):
-        raise ValueError('non_public_api_address')
-    return addresses[0][4][0]
-
-
-def _read_bounded_body(response, tls, deadline):
-    parts, size = [], 0
-    while True:
-        tls.settimeout(max(0.01, deadline - time.monotonic()))
-        if time.monotonic() >= deadline:
-            raise TimeoutError('api_deadline')
-        chunk = response.read1(min(16384, MAX_BYTES + 1 - size))
-        if not chunk:
-            break
-        parts.append(chunk)
-        size += len(chunk)
-        if size > MAX_BYTES:
-            raise ValueError('api_response_bound')
-    return b''.join(parts)
-
-
-def fetch_study_json(nct_id):
+def fetch_study_json(nct_id, *, deadline=None, cancelled=None):
     """Bounded HTTPS GET to clinicaltrials.gov/api/v2/studies/NCT########. No redirects/cookies/auth."""
     norm = _validate_nct_id(nct_id)
-    ip = _resolve_global_ip(HOST)
-    path = f'/api/v2/studies/{norm}?format=json'
-    connection = http.client.HTTPSConnection(HOST, timeout=TIMEOUT_SECONDS)
-    deadline = time.monotonic() + TIMEOUT_SECONDS
-    try:
-        sock = socket.create_connection((ip, 443), timeout=TIMEOUT_SECONDS)
-        connection.sock = sock
-        sock.settimeout(max(0.01, deadline - time.monotonic()))
-        tls = ssl.create_default_context().wrap_socket(sock, server_hostname=HOST)
-        connection.sock = tls
-        tls.settimeout(max(0.01, deadline - time.monotonic()))
-        connection.request('GET', path, headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'})
-        response = connection.getresponse()
-        if response.status == 404:
-            raw = _read_bounded_body(response, tls, deadline)
-            return 404, None, hashlib.sha256(raw).hexdigest()
-        if response.status != 200:
-            raise ValueError(f'api_status_{response.status}')
-        if 'json' not in response.getheader('Content-Type', '').lower():
-            raise ValueError('api_content_type')
-        raw = _read_bounded_body(response, tls, deadline)
-        return 200, json.loads(raw), hashlib.sha256(raw).hexdigest()
-    finally:
-        connection.close()
+    return _fetch_api_json(HOST, f'/api/v2/studies/{norm}?format=json', deadline, cancelled, USER_AGENT)
 
 
 def _call_transport(transport, norm):

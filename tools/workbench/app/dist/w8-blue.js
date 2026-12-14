@@ -61,7 +61,6 @@
     failed: '실패',
     interrupted: '중단됨(부분 결과)'
   };
-  const GEMINI_BLUE_MODEL = 'gemini-4-neon-high';
   const GEMINI_BLUE_EFFORT = 'high';
   const ALLOWED_PROVIDERS = new Set(['agy-cli', 'anthropic', 'openai']);
   const PROVIDER_LABELS = { 'agy-cli': '로컬 Gemini', anthropic: 'Claude', openai: 'OpenAI' };
@@ -501,12 +500,19 @@
   function cleanSensorSummary(value){
     if(!isObj(value) || !Number.isInteger(value.signalCount) || value.signalCount < 0) return null;
     const byFamily = {};
-    for(const family of ['D1', 'D2', 'D3', 'D4', 'D4-1', 'D5', 'D6', 'D7', 'S1']){
+    for(const family of ['D1', 'D2', 'D3', 'D4', 'D4-1', 'D4-2', 'D5', 'D6', 'D7', 'S1']){
       const count = value.byFamily?.[family];
       if(Number.isInteger(count) && count > 0) byFamily[family] = count;
     }
-    return { schema: cleanStr(value.schema), tier: cleanStr(value.tier), signalCount: value.signalCount,
+    const summary = { schema: cleanStr(value.schema), tier: cleanStr(value.tier), signalCount: value.signalCount,
       byFamily, truncated: value.truncated === true };
+    const oracle = value.oracle;
+    if(oracle?.enabled === true){
+      const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+      summary.oracle = { enabled: true, checkedRefs: count(oracle.checkedRefs), mismatches: count(oracle.mismatches),
+        retracted: count(oracle.retracted), partialTimeout: oracle.partialTimeout === true };
+    }
+    return summary;
   }
 
   function normalizeHostedFinding(item, idx, segments){
@@ -587,13 +593,19 @@
     if(!isObj(raw)) return null;
     const map = {};
     for(const k of Object.keys(raw)){
-      if(/^[A-Za-z0-9._-]{1,64}$/.test(k) && ALLOWED_PROVIDERS.has(raw[k])) map[k] = raw[k];
+      const provider = raw[k] === 'agy' ? 'agy-cli' : raw[k];
+      if(/^[A-Za-z0-9._-]{1,64}$/.test(k) && ALLOWED_PROVIDERS.has(provider)) map[k] = provider;
     }
     return map;
   }
   function isLocalGeminiModel(model, caps){
     if(!model) return false;
-    return model === GEMINI_BLUE_MODEL || caps?.modelProviders?.[model] === 'agy-cli';
+    return /^(gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
+  }
+  function supportsVisual(model, caps){
+    if(isLocalGeminiModel(model, caps)) return false;
+    const provider = caps?.modelProviders?.[model];
+    return provider ? ['anthropic', 'openai'].includes(provider) : /^(claude-|gpt-|o\d)/.test(model);
   }
   function defaultBlueModel(caps){
     if(!caps) return '';
@@ -685,7 +697,7 @@
     const phase = cleanStr(p.phase, 32);
     const parts = [STATE_LABELS[job.state] || job.state];
     if(done !== null) parts.push('호출 ' + done + (req !== null ? '/' + req : ''));
-    if(phase) parts.push(phase);
+    if(phase) parts.push(phase === 'verifying' ? '2차 자체 검증 중' : phase);
     return '내장 BLUE ' + parts.join(' · ');
   }
 
@@ -778,6 +790,9 @@
       model: '',
       effort: '',
       useEvidence: true,
+      twoPass: true,
+      useVisual: true,
+      externalOracle: false,
       maxCalls: '',
       promptSource: 'preset:p0',
       promptText: '',
@@ -1048,6 +1063,7 @@
       }
     }
     function applyPromptSelection(sourceId){
+      st.externalOracle = sourceId === 'preset:p2';
       if(sourceId.startsWith('team-prompt:')){
         void selectTeamPrompt(sourceId.slice('team-prompt:'.length));
         return;
@@ -1079,7 +1095,8 @@
       const source = typeof draft?.source === 'string' ? draft.source : '';
       const choice = source === 'custom' ? { format: st.promptFormat, label: CUSTOM_PROMPT_LABEL } : resolvePromptChoice(source);
       if(!choice || typeof draft.text !== 'string') return;
-      Object.assign(st, { promptSource: source, promptText: draft.text, promptFormat: choice.format, promptLabel: choice.label, condition: cleanStr(draft.condition, 160) });
+      const promptText = source.startsWith('preset:') ? choice.prompt : draft.text;
+      Object.assign(st, { promptSource: source, promptText, promptFormat: choice.format, promptLabel: choice.label, condition: cleanStr(draft.condition, 160) });
     }
     function editPromptText(){
       st.promptText = nodes.promptText.value;
@@ -1162,9 +1179,10 @@
         : (target?.name
           ? '원본 파일 ' + target.name + '을 이 대화에 첨부하고 그 파일을 기준으로 작업하세요.'
           : '검수 대상 PDF 파일을 이 대화에 첨부하고 그 파일을 기준으로 작업하세요.');
-      const base = cleanStr(st.promptText) || presetEntry('p0').prompt;
-      const fmt = st.privatePrompt ? cleanStr(st.promptFormat) : (cleanStr(st.promptFormat) || DEFAULT_BLUE_FORMAT);
       const api = d.promptApiFn();
+      const rules = st.promptSource.startsWith('preset:') ? api?.BLUE_EXTERNAL_RULES : '';
+      const base = [cleanStr(st.promptText) || presetEntry('p0').prompt, rules].filter(Boolean).join('\n\n');
+      const fmt = st.privatePrompt ? cleanStr(st.promptFormat) : (cleanStr(st.promptFormat) || DEFAULT_BLUE_FORMAT);
       return api && typeof api.compose === 'function' ? api.compose(base, fmt, attach) : [base, attach, fmt].filter(Boolean).join('\n\n');
     }
 
@@ -1605,9 +1623,10 @@
     function effectiveHostedEffort(){
       return isLocalGeminiModel(st.model, st.capabilities) ? GEMINI_BLUE_EFFORT : st.effort;
     }
-    function buildHostedJobBody(prompt, uploadId, idempotencyKey){
+    function buildHostedJobBody(){
       // Strict RED/BLUE separation: only allowlisted BLUE fields enter /v1/ai/jobs.
-      const body = { role: 'blue', prompt, uploadId, idempotencyKey, useEvidence: st.useEvidence === true };
+      const body = { role: 'blue', prompt: st.promptText.normalize('NFC').trim(), useEvidence: st.useEvidence,
+        twoPass: st.twoPass, useVisual: st.useVisual && supportsVisual(st.model, st.capabilities), externalOracle: st.externalOracle };
       if(st.model) body.model = st.model;
       const effort = effectiveHostedEffort();
       if(effort) body.effort = effort;
@@ -1615,22 +1634,27 @@
       return body;
     }
     async function prepareHostedPending(art, reusePending){
+      // Snapshot the click before upload. Keep only its digest for comparing unanswered submissions.
+      const body = buildHostedJobBody();
+      const meta = { model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
+        promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: body.useEvidence };
       const upload = reusePending?.uploadId && reusePending.fileHash === art.sha256
         ? { id: reusePending.uploadId, sha256: art.sha256 }
         : await ensureHostedUpload(art);
-      const key = reusePending?.idempotencyKey
-        || ('w8blue-' + (await digestText(art.sha256 + '\n' + makeId('run', d.cryptoApi) + '\n' + d.nowFn(), d.cryptoApi, d.Encoder)).slice(0, 40));
+      body.uploadId = upload.id;
+      const requestHash = await digestText(JSON.stringify(body), d.cryptoApi, d.Encoder);
+      const retry = reusePending?.requestHash === requestHash;
+      body.idempotencyKey = retry ? reusePending.idempotencyKey
+        : 'w8blue-' + (await digestText(art.sha256 + '\n' + makeId('run', d.cryptoApi) + '\n' + d.nowFn(), d.cryptoApi, d.Encoder)).slice(0, 40);
       const nowIso = new Date(d.nowFn()).toISOString();
       const pending = upsertPending({
         id: reusePending?.id || makeId('pend', d.cryptoApi),
         apiBase: st.apiBase, fileHash: art.sha256, revision: art.revision, fileName: art.name,
-        uploadId: upload.id, idempotencyKey: key, jobId: '', state: 'queued',
-        model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
-        promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: st.useEvidence === true,
-        createdAt: reusePending?.createdAt || nowIso, updatedAt: nowIso
+        uploadId: upload.id, idempotencyKey: body.idempotencyKey, requestHash, jobId: '', state: 'queued',
+        ...meta, createdAt: retry ? reusePending.createdAt : nowIso, updatedAt: nowIso
       });
       st.activePending = pending;
-      return { upload, key, pending };
+      return { body, pending };
     }
     async function handleHostedSubmitResponse(data, pending){
       const job = isObj(data.job) && typeof data.job.id === 'string' ? data.job : null;
@@ -1652,7 +1676,7 @@
       st.lastTerminalState = 'failed';
       st.hostedStatus = '';
       if(error?.kind === 'network' || error?.kind === 'timeout'){
-        st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다.';
+        st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 같은 설정으로 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다. 지시문이나 실행 옵션을 바꾸면 새 요청을 보냅니다.';
       }else{
         if(pending && !pending.jobId) dropPending(pending.id);
         st.hostedError = describeHostedError(error, 'submit');
@@ -1670,17 +1694,16 @@
       const problem = validateHostedLaunch(art);
       if(problem){ st.hostedError = problem; render(); return; }
       st.busy = 'submit'; st.hostedError = ''; st.lastTerminalState = ''; st.jobStartedAt = d.nowFn(); st.hostedStatus = 'PDF 업로드 확인 중…'; render();
-      // A submit whose answer never arrived keeps its key, so this click continues that request instead of paying twice.
+      // Reuse the upload for this PDF. Only an unchanged request also reuses its key.
       const unanswered = st.activePending && !st.activePending.jobId && st.activePending.fileHash === art.sha256 ? st.activePending : null;
       let pending = unanswered;
       try{
         const prep = await prepareHostedPending(art, unanswered);
         pending = prep.pending;
-        const prompt = String(st.promptText || '').normalize('NFC').trim();
         st.hostedStatus = '내장 BLUE 작업 접수 중…'; render();
         const data = await jsonCall('/v1/ai/jobs', {
           method: 'POST', token: currentToken(), headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(buildHostedJobBody(prompt, prep.upload.id, prep.key)), timeout: TIMEOUTS.job
+          body: JSON.stringify(prep.body), timeout: TIMEOUTS.job
         });
         await handleHostedSubmitResponse(data, pending);
       }catch(error){
@@ -2077,8 +2100,8 @@
       if(!nodes.promptSelect) return;
       clearNode(nodes.promptSelect);
       nodes.promptSelect.append(
-        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 2단계)' }),
-        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 표·그림 근거)' })
+        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 v8)' }),
+        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 외부 오라클 v8)' })
       );
       appendOptionGroup(nodes.promptSelect, '주차별 BLUE 하네스', st.teamPrompts, p => ({ value: 'team-prompt:' + p.attachmentId, text: p.label }));
       if(st.promptSource === 'custom') nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'custom', textContent: CUSTOM_PROMPT_LABEL }));
@@ -2123,6 +2146,20 @@
         createEl(d.doc, 'div', { className: 'w8-blue-prompt-bar' }, nodes.promptName, nodes.promptSaveBtn, nodes.promptDeleteBtn),
         nodes.promptFeedback);
     }
+    function hostedOption(key, suffix, label){
+      const id = 'w8-blue-hosted-' + suffix;
+      const input = createEl(d.doc, 'input', { id, type: 'checkbox', checked: st[key] });
+      nodes[key] = input;
+      input.addEventListener('change', () => { st[key] = input.checked; syncHostedOptions(); });
+      return createEl(d.doc, 'label', { className: 'check-row', for: id }, input, createEl(d.doc, 'span', { textContent: label }));
+    }
+    function syncHostedOptions(){
+      nodes.useVisual.disabled = !supportsVisual(st.model, st.capabilities);
+      nodes.useVisual.checked = !nodes.useVisual.disabled && st.useVisual;
+      nodes.geminiNote.hidden = !isLocalGeminiModel(st.model, st.capabilities);
+      nodes.externalOracle.checked = st.externalOracle;
+      nodes.oracleNote.hidden = !st.externalOracle;
+    }
     function buildHostedPanel(){
       nodes.hostedStatus = createEl(d.doc, 'p', { id: 'w8-blue-hosted-status', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
       nodes.hostedError = createEl(d.doc, 'p', { id: 'w8-blue-hosted-error', className: 'form-feedback error', role: 'alert', hidden: true });
@@ -2152,30 +2189,34 @@
       nodes.hostedCancelBtn.addEventListener('click', () => { void cancelHostedBlue(); });
       nodes.hostedRefreshBtn = createEl(d.doc, 'button', { id: 'w8-blue-hosted-refresh', type: 'button', className: 'text-button booth-btn line slim', textContent: '상태 새로고침', hidden: true });
       nodes.hostedRefreshBtn.addEventListener('click', () => { const id = st.activeJob?.id || st.activePending?.jobId; if(id) void refreshHostedJob(id, st.activePending); });
-      nodes.hostedSendNote = createEl(d.doc, 'span', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', textContent: '실행 시 현재 PDF를 검수 서비스에 전송합니다.' });
+      nodes.oracleNote = createEl(d.doc, 'div', { id: 'w8-blue-hosted-oracle-note', hidden: true,
+        textContent: '서지 메타데이터(제목·저자·연도·인용문 일부, DOI, NCT)를 외부 API(Crossref/Europe PMC/OpenAlex/DataCite/ClinicalTrials.gov)로 조회합니다.' });
+      nodes.hostedSendNote = createEl(d.doc, 'div', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', 'aria-live': 'polite' },
+        '실행 시 현재 PDF를 검수 서비스에 전송합니다.', nodes.oracleNote);
+      nodes.geminiNote = createEl(d.doc, 'p', { id: 'w8-blue-hosted-gemini-note', className: 'muted booth-small', textContent: 'Gemini 모델은 텍스트+구조화 근거로만 검토합니다' });
 
       nodes.hostedModel = createEl(d.doc, 'select', { id: 'w8-blue-hosted-model', 'aria-label': '내장 BLUE 모델' });
-      nodes.hostedModel.addEventListener('change', () => { st.model = nodes.hostedModel.value; syncHostedEffortSelect(); });
+      nodes.hostedModel.addEventListener('change', () => { st.model = nodes.hostedModel.value; syncHostedEffortSelect(); syncHostedOptions(); });
       nodes.hostedEffort = createEl(d.doc, 'select', { id: 'w8-blue-hosted-effort', 'aria-label': '추론 강도' });
       nodes.hostedEffort.addEventListener('change', () => { st.effort = isLocalGeminiModel(st.model, st.capabilities) ? GEMINI_BLUE_EFFORT : nodes.hostedEffort.value; });
       nodes.hostedMaxCalls = createEl(d.doc, 'input', { id: 'w8-blue-hosted-budget', type: 'number', min: 1, max: 32, step: 1, placeholder: '서버 기본값', 'aria-label': '최대 모델 호출 수' });
       nodes.hostedMaxCalls.addEventListener('input', () => { st.maxCalls = nodes.hostedMaxCalls.value.trim(); });
       nodes.hostedBudgetLabel = createEl(d.doc, 'span', { textContent: '최대 호출 수 (1–32)' });
-      nodes.hostedUseEvidence = createEl(d.doc, 'input', { id: 'w8-blue-hosted-evidence', type: 'checkbox', checked: true });
-      nodes.hostedUseEvidence.addEventListener('change', () => { st.useEvidence = nodes.hostedUseEvidence.checked === true; });
-
       nodes.hostedAdvanced = createEl(d.doc, 'details', { className: 'red-help hosted-ai-advanced', id: 'w8-blue-hosted-advanced' },
-        createEl(d.doc, 'summary', { textContent: '모델 · 예산 설정 (선택)' }),
+        createEl(d.doc, 'summary', { textContent: '모델 · 예산 · 검토 옵션' }),
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-model' }, '모델', nodes.hostedModel),
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-effort' }, '추론 강도', nodes.hostedEffort),
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-budget' }, nodes.hostedBudgetLabel, nodes.hostedMaxCalls)),
-        createEl(d.doc, 'label', { className: 'check-row', for: 'w8-blue-hosted-evidence' },
-          nodes.hostedUseEvidence, createEl(d.doc, 'span', { textContent: '표·그림 구조화 근거 사용' })));
+        hostedOption('useEvidence', 'evidence', '표·그림 구조화 근거 사용'),
+        hostedOption('twoPass', 'two-pass', '2단계 자체 검증'),
+        hostedOption('useVisual', 'visual', '그림·수식 이미지 함께 검토'),
+        hostedOption('externalOracle', 'external-oracle', '외부 서지·임상시험 오라클'));
 
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
+        nodes.geminiNote, nodes.hostedSendNote,
         createEl(d.doc, 'div', { className: 'button-row' },
-          nodes.hostedRunBtn, nodes.hostedSendNote, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
+          nodes.hostedRunBtn, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
         nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.hostedRetryCapBtn, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
       return nodes.hostedPanel;
     }
@@ -2410,6 +2451,7 @@
     }
     function renderHostedControls(){
       if(!nodes.hostedPanel) return;
+      syncHostedOptions();
       const isHosted = st.mode === 'hosted';
       nodes.hostedPanel.hidden = !isHosted;
       nodes.externalPanel.hidden = isHosted;
@@ -2613,11 +2655,17 @@
     function buildSensorSummaryCard(runs){
       const run = runs.find(r => r.id === st.filterRunId) || runs.at(-1);
       const summary = run?.sensorSummary;
-      if(!summary?.signalCount) return null;
+      const oracle = summary?.oracle;
+      if(!summary?.signalCount && !oracle?.enabled) return null;
       const breakdown = Object.entries(summary.byFamily).map(([key, n]) => key + ' ' + n + '건').join(' · ');
-      return createEl(d.doc, 'details', { className: 'red-help w8-blue-sensor-box' },
+      const lookup = oracle?.enabled ? '외부 조회 ' + oracle.checkedRefs + '편 · 불일치 ' + oracle.mismatches
+        + '건 · 철회 ' + oracle.retracted + '건 · ' + (oracle.partialTimeout ? '일부 시간 초과' : '시간 초과 없음') : '';
+      const card = createEl(d.doc, 'details', { className: 'red-help w8-blue-sensor-box' },
         createEl(d.doc, 'summary', { textContent: 'Layer-0 자동 점검 (신호 ' + summary.signalCount + '건)' }),
-        createEl(d.doc, 'p', { textContent: breakdown }));
+        lookup ? createEl(d.doc, 'p', { textContent: lookup }) : null,
+        breakdown ? createEl(d.doc, 'p', { textContent: breakdown }) : null);
+      card.open = Boolean(lookup);
+      return card;
     }
     function buildFindingCard(run, runNumber, f, findingIndex, segments, agreement){
       const fid = cleanStr(f.id) || ('F-' + (findingIndex + 1));
@@ -2876,6 +2924,7 @@
     function checkingTicketCopy(activeJob, queued){
       if(st.busy === 'submit') return { state: st.hostedStatus || 'PDF 업로드 확인 중…', step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
       if(queued) return { state: 'AI 검증 차례를 기다리는 중', step: '차례가 오면 AI가 앞뒤 문장과 표를 대조해요' };
+      if(activeJob?.progress?.phase === 'verifying') return { state: '2차 자체 검증 중', step: '1차 지적을 원문과 다시 대조하는 중' };
       return { state: activeJob ? 'AI가 논문을 읽는 중' : (st.hostedStatus || 'AI 검증을 준비하는 중'), step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
     }
     function checkingModelName(activeJob, pending){
@@ -2963,6 +3012,21 @@
       nodes.verdictMeta.textContent = '';
       nodes.verdictMeta.hidden = true;
     }
+    function resultMeta(run, allRuns){
+      const parts = [];
+      const { verifyPass, visual } = run.coverage || {};
+      if(verifyPass){
+        const count = verifyPass.applied ? verifyPass.pass2Count : verifyPass.pass1Count;
+        parts.push((verifyPass.applied ? '2차 검증 후 ' : '1차 결과 ') + (count ?? run.findings.length) + '건');
+      }
+      if(visual?.attached > 0) parts.push('이미지 ' + visual.attached + '장 함께 검토');
+      else if(visual?.skippedReason === 'provider_text_only' || (run.sourceKind === 'hosted' && isLocalGeminiModel(run.model, st.capabilities))) parts.push('텍스트 전용 모델');
+      if(allRuns.length > 1){
+        const total = allRuns.reduce((sum, r) => sum + r.findings.length, 0);
+        parts.push('전체 실행 ' + allRuns.length + '건 · 누적 지적 ' + total + '건');
+      }
+      return parts.join(' · ');
+    }
     function renderResultTicket(allRuns){
       stopClock();
       const focusIdx = st.filterRunId !== 'all'
@@ -2993,12 +3057,9 @@
       paintVerdictHeading(view.lead, view.strong);
       nodes.verdictSub.textContent = view.sub;
       nodes.verdictSub.hidden = !view.sub;
-      const totalFindings = allRuns.reduce((sum, r) => sum + r.findings.length, 0);
-      const multiMeta = allRuns.length > 1
-        ? '전체 실행 ' + allRuns.length + '건 · 누적 지적 ' + totalFindings + '건'
-        : '';
-      nodes.verdictMeta.textContent = multiMeta;
-      nodes.verdictMeta.hidden = !multiMeta;
+      const meta = resultMeta(run, allRuns);
+      nodes.verdictMeta.textContent = meta;
+      nodes.verdictMeta.hidden = !meta;
     }
     function renderTicket(allRuns){
       if(!nodes.ticketSection) return;

@@ -1,5 +1,6 @@
 """Bounded bibliography verification and in-text claim grounding via fixed HTTPS APIs."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import BoundedSemaphore
 from datetime import datetime, timezone
 import hashlib
 import html
@@ -123,12 +124,17 @@ def _resolve_global_ip(host):
     return addresses[0][4][0]
 
 
-def _read_bounded_body(response, tls, deadline):
+def _remaining(deadline, cancelled):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0 or (cancelled is not None and cancelled.is_set()):
+        raise TimeoutError('api_deadline')
+    return seconds
+
+
+def _read_bounded_body(response, tls, deadline, cancelled=None):
     parts, size = [], 0
     while True:
-        tls.settimeout(max(0.01, deadline - time.monotonic()))
-        if time.monotonic() >= deadline:
-            raise TimeoutError('api_deadline')
+        tls.settimeout(_remaining(deadline, cancelled))
         chunk = response.read1(min(16384, MAX_BYTES + 1 - size))
         if not chunk:
             break
@@ -139,29 +145,35 @@ def _read_bounded_body(response, tls, deadline):
     return b''.join(parts)
 
 
-def fetch_json(provider, path):
+def fetch_json(provider, path, *, deadline=None, cancelled=None):
     """Bounded HTTPS GET on fixed scholarly API hosts. No redirects, cookies, or auth."""
-    host = _validate_request(provider, path)
+    return _fetch_api_json(_validate_request(provider, path), path, deadline, cancelled)
+
+
+def _fetch_api_json(host, path, deadline, cancelled, user_agent=USER_AGENT, require_json=True):
+    deadline = min(time.monotonic() + TIMEOUT_SECONDS, deadline if deadline is not None else float('inf'))
+    _remaining(deadline, cancelled)
     ip = _resolve_global_ip(host)
-    connection = http.client.HTTPSConnection(host, timeout=TIMEOUT_SECONDS)
-    deadline = time.monotonic() + TIMEOUT_SECONDS
+    connection = http.client.HTTPSConnection(host, timeout=_remaining(deadline, cancelled))
     try:
-        sock = socket.create_connection((ip, 443), timeout=TIMEOUT_SECONDS)
+        sock = socket.create_connection((ip, 443), timeout=_remaining(deadline, cancelled))
         connection.sock = sock
-        sock.settimeout(max(0.01, deadline - time.monotonic()))
-        tls = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        context = ssl.create_default_context()
+        sock.settimeout(_remaining(deadline, cancelled))
+        tls = context.wrap_socket(sock, server_hostname=host)
         connection.sock = tls
-        tls.settimeout(max(0.01, deadline - time.monotonic()))
-        connection.request('GET', path, headers={'User-Agent': USER_AGENT, 'Accept': 'application/json'})
+        tls.settimeout(_remaining(deadline, cancelled))
+        connection.request('GET', path, headers={'User-Agent': user_agent, 'Accept': 'application/json'})
+        tls.settimeout(_remaining(deadline, cancelled))
         response = connection.getresponse()
         if response.status == 404:
-            raw = _read_bounded_body(response, tls, deadline)
+            raw = _read_bounded_body(response, tls, deadline, cancelled)
             return 404, None, hashlib.sha256(raw).hexdigest()
         if response.status != 200:
             raise ValueError(f'api_status_{response.status}')
-        if 'json' not in response.getheader('Content-Type', '').lower():
+        if require_json and 'json' not in response.getheader('Content-Type', '').lower():
             raise ValueError('api_content_type')
-        raw = _read_bounded_body(response, tls, deadline)
+        raw = _read_bounded_body(response, tls, deadline, cancelled)
         return 200, json.loads(raw), hashlib.sha256(raw).hexdigest()
     finally:
         connection.close()
@@ -1236,6 +1248,65 @@ def _empty_bibliography(manuscript_parts):
     return result
 
 
+_LOOKUP_SLOTS = BoundedSemaphore(4)
+
+
+def parallel_lookups(items, lookup, deadline=None, cancelled=None):
+    """Refill four slots in completion order. A late DNS return still owns its slot."""
+    pool = ThreadPoolExecutor(max_workers=4)
+    if deadline is None and cancelled is None:
+        with pool:
+            return list(pool.map(lookup, items))
+    pending, done = {}, {}
+    queue = iter(enumerate(items))
+    end = deadline if deadline is not None else float('inf')
+
+    def worker(item):
+        while True:
+            seconds = _remaining(end, cancelled)
+            if _LOOKUP_SLOTS.acquire(timeout=min(seconds, 0.1)):
+                break
+        try:
+            _remaining(end, cancelled)
+            value = lookup(item)
+            return time.monotonic(), value
+        finally:
+            _LOOKUP_SLOTS.release()
+
+    def collect(future):
+        index = pending.pop(future)
+        finished, value = future.result()
+        if finished < end:
+            done[index] = value
+
+    def refill():
+        while len(pending) < 4:
+            job = next(queue, None)
+            if job is None:
+                break
+            index, item = job
+            pending[pool.submit(worker, item)] = index
+
+    try:
+        while time.monotonic() < end and not (cancelled and cancelled.is_set()):
+            refill()
+            if not pending:
+                break
+            try:
+                future = next(as_completed(pending, timeout=min(0.1, end - time.monotonic())))
+            except TimeoutError:
+                continue
+            collect(future)
+    except TimeoutError:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    for future in list(pending):
+        if future.done() and not future.cancelled() and not future.exception():
+            collect(future)
+    return [done[i] for i in sorted(done)]
+
+
 def verify_bibliography(references, *, max_refs=25, transport=fetch_json, manuscript_date=None):
     """Verify up to max_refs (1..50) bibliography entries against Crossref and Europe PMC.
 
@@ -1251,8 +1322,7 @@ def verify_bibliography(references, *, max_refs=25, transport=fetch_json, manusc
     sliced = [parse_reference_entry(r) for r in references[:max_refs]]
     if not sliced:
         return _empty_bibliography(manuscript_parts)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(lambda p: _verify_one(p, transport), sliced))
+    results = parallel_lookups(sliced, lambda p: _verify_one(p, transport))
     hints = _collect_chronology(results, manuscript_date, manuscript_parts)
     out = _summarize_bib_results(results, len(references) > max_refs)
     if hints is not None:

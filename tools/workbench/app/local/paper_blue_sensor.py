@@ -1,10 +1,8 @@
 """BLUE Layer 0 offline PDF forensic sensor with optional P2 external oracle pack."""
 from datetime import datetime, timezone
-import hashlib
-import http.client
 import json
 import re
-import ssl
+import time
 from urllib.parse import quote, urlsplit
 
 import pymupdf
@@ -32,14 +30,11 @@ from paper_evidence_text import (
 )
 from paper_argument_outline import audit_argument_outline
 from paper_external_grounding import (
-    MAX_BYTES as ORACLE_MAX_BYTES,
-    TIMEOUT_SECONDS as ORACLE_TIMEOUT,
-    USER_AGENT as ORACLE_USER_AGENT,
+    _fetch_api_json, _collect_chronology, _summarize_bib_results, _verify_one, _remaining,
+    parallel_lookups,
     _compare_record,
     _is_chimera_mismatch,
     _parse_manuscript_date,
-    _read_bounded_body,
-    _resolve_global_ip,
     fetch_json,
     parse_reference_entry,
     plain,
@@ -767,26 +762,8 @@ def _collect_d1_signals(paper_id, actual_hash, max_signals, store):
     return out
 
 
-def _fetch_datacite_json(path):
-    ip = _resolve_global_ip(DATACITE_HOST)
-    conn = http.client.HTTPSConnection(DATACITE_HOST, timeout=ORACLE_TIMEOUT)
-    deadline = __import__("time").monotonic() + ORACLE_TIMEOUT
-    try:
-        sock = __import__("socket").create_connection((ip, 443), timeout=ORACLE_TIMEOUT)
-        conn.sock = sock
-        tls = ssl.create_default_context().wrap_socket(sock, server_hostname=DATACITE_HOST)
-        conn.sock = tls
-        conn.request("GET", path, headers={"User-Agent": ORACLE_USER_AGENT, "Accept": "application/json"})
-        resp = conn.getresponse()
-        if resp.status == 404:
-            raw = _read_bounded_body(resp, tls, deadline)
-            return 404, None, hashlib.sha256(raw).hexdigest()
-        if resp.status != 200:
-            raise ValueError(f"api_status_{resp.status}")
-        raw = _read_bounded_body(resp, tls, deadline)
-        return 200, json.loads(raw), hashlib.sha256(raw).hexdigest()
-    finally:
-        conn.close()
+def _fetch_datacite_json(path, *, deadline=None, cancelled=None):
+    return _fetch_api_json(DATACITE_HOST, path, deadline, cancelled, require_json=False)
 
 
 def _call_datacite(doi, bib_transport):
@@ -948,29 +925,30 @@ def _oracle_bib_signals(results, entries):
     fallback_page = entries[0]["pageIndex"] if entries else 0
     signals, mismatched, retracted_refs = [], [], []
     for item in results:
-        page_idx = by_idx.get(item.get("index"), fallback_page)
+        page_idx = item.get("pageIndex", by_idx.get(item.get("index"), fallback_page))
         if item.get("retracted") is True:
             ret_sig, ret_entry = _retraction_bib_signal(item, page_idx)
+            if "pageIndex" in item:
+                ret_sig["provider"] = item["provider"]
             signals.append(ret_sig)
             retracted_refs.append(ret_entry)
         if item.get("status") in ("metadata_mismatch", "doi_not_found_in_crossref"):
             mis_sig, mis_entry = _mismatch_bib_signal(item, page_idx)
+            if "pageIndex" in item:
+                mis_sig["provider"] = "crossref" if mis_sig["kind"] == "doi_not_found" else item["provider"]
             signals.append(mis_sig)
             mismatched.append(mis_entry)
     return signals, mismatched, retracted_refs
 
 
-def _oracle_trial_checks(page_texts, trial_transport):
-    full_text = "\n\n".join(txt for _p, txt in page_texts)
-    trial_ids = extract_trial_ids(full_text)
-    if not trial_ids:
-        return [], []
-    records = []
-    for nct in trial_ids:
-        try:
-            records.append(fetch_trial_record(nct, transport=trial_transport or fetch_study_json))
-        except Exception:
-            records.append({"nctId": nct, "status": "lookup_failed"})
+def _trial_record(nct, transport):
+    try:
+        return fetch_trial_record(nct, transport=transport or fetch_study_json)
+    except Exception:
+        return {"nctId": nct, "status": "lookup_failed"}
+
+
+def _oracle_trial_checks(full_text, records, hosted):
     comp = compare_paper_with_registry(full_text, records)
     signals = []
     for rec in comp.get("registryComparisons", []):
@@ -978,42 +956,131 @@ def _oracle_trial_checks(page_texts, trial_transport):
             if flag in ("potential_outcome_switch", "enrollment_discrepancy_candidate"):
                 matched_chk = next((c for c in rec.get("checks", []) if flag in c.get("flags", [])), {})
                 excerpt = matched_chk.get("paperExcerpt") or rec.get("briefTitle", "")
+                comparison = {"registeredEnrollment": rec.get("registeredEnrollment"), "flag": flag}
+                if hosted and flag == "potential_outcome_switch":
+                    comparison["primaryMeasures"] = [o["measure"] for o in rec["registeredPrimaryOutcomes"]]
                 signals.append(_signal(
                     "D4-1", flag, "trial-registry-mismatch", 0, excerpt,
                     f"Registry check for {rec.get('nctId')} flagged {flag}",
                     {"nctId": rec.get("nctId"), "excerpt": excerpt},
-                    {"registeredEnrollment": rec.get("registeredEnrollment"), "flag": flag},
+                    comparison,
                 ))
     return signals, comp.get("registryComparisons", [])
+
+
+def _oracle_refs(paper_id, entries, store, limit):
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("max_refs_bound")
+    refs = list_references(paper_id, offset=0, limit=200, store=store).get("references") or []
+    if not refs:
+        refs = [{"index": e["index"], "pageIndex": e["pageIndex"], "rawText": e["rawText"],
+                 "doi": e["dois"][0] if e["dois"] else None, "year": e["year"]} for e in entries[:200]]
+
+    def priority(ref):
+        return not (ref.get("doi") or re.search(r"https?://|www\.|10\.\d{4,9}/", ref["rawText"], re.I))
+
+    return sorted(refs, key=priority)[:limit]
+
+
+def _oracle_transport(bib, trial, deadline, cancelled):
+    limited = set()
+
+    def request(provider, path):
+        _remaining(deadline, cancelled)
+        if provider in limited:
+            raise ValueError("api_status_429")
+        try:
+            if provider == "clinicaltrials":
+                reply = trial(path) if trial else fetch_study_json(path, deadline=deadline, cancelled=cancelled)
+            elif bib:
+                reply = bib(provider, path)
+            elif provider == "datacite":
+                reply = _fetch_datacite_json(path, deadline=deadline, cancelled=cancelled)
+            else:
+                reply = fetch_json(provider, path, deadline=deadline, cancelled=cancelled)
+        except ValueError as error:
+            if str(error) == "api_status_429":
+                limited.add(provider)
+            raise
+        if isinstance(reply, tuple) and len(reply) == 3 and reply[0] == 429:
+            limited.add(provider)
+            raise ValueError("api_status_429")
+        return reply
+    return request
+
+
+def _scheduled_oracle(refs, trials, transport, deadline, cancelled, manuscript_date):
+    def lookup(item):
+        if isinstance(item, str):
+            return _trial_record(item, lambda nct: transport("clinicaltrials", nct))
+        result = _verify_one(parse_reference_entry(item), transport)
+        updated, _ = _apply_datacite_fallback([result], transport)
+        return {**updated[0], "pageIndex": item.get("pageIndex", 0)}
+
+    jobs = trials[:1] + refs[:3] + trials[1:] + refs[3:]
+    completed = parallel_lookups(jobs, lookup, deadline, cancelled)
+    records = [r for r in completed if "nctId" in r]
+    results = sorted((r for r in completed if "parsed" in r), key=lambda r: (r["pageIndex"], r["index"] or 0))
+    parts = _parse_manuscript_date(manuscript_date) if manuscript_date else None
+    hints = _collect_chronology(results, manuscript_date, parts) or []
+    out = _summarize_bib_results(results, False)
+    dc = sum(r["status"] == "verified_by_datacite" for r in results)
+    if dc:
+        out["summary"]["verifiedByDatacite"] = dc
+    return out, hints, records, len(completed) < len(jobs) and time.monotonic() >= deadline
+
+
+def _oracle_counts(results, signals, timed_out):
+    checked = set()
+    for item in results:
+        if item.get("retrievedRecord") or any(r["status"] in ("ok", "not_found") for r in item["requests"]):
+            key = item["parsed"]["doi"] or re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s*", "", item["rawText"])
+            checked.add(key.casefold())
+    return {"enabled": True, "checkedRefs": len(checked), "partialTimeout": timed_out,
+            "mismatches": sum(s["kind"] == "doi_metadata_mismatch" for s in signals),
+            "retracted": sum(s["kind"] == "retracted_citation" for s in signals)}
 
 
 def _run_external_oracle(
     paper_id, entries, page_texts, store, bib_transport, trial_transport,
     extracted_identifiers=None, identifier_transport=None, manuscript_date=None,
+    max_oracle_refs=MAX_ORACLE_REFS, oracle_deadline_seconds=None, include_registry_identifiers=True, cancelled=None,
 ):
-    refs = list_references(paper_id, offset=0, limit=MAX_ORACLE_REFS, store=store).get("references") or []
-    if not refs and entries:
-        refs = [{"index": e["index"], "rawText": e["rawText"], "doi": e["dois"][0] if e["dois"] else None, "year": e["year"]}
-                for e in entries[:MAX_ORACLE_REFS]]
-    bib_out, citation_hints = _verified_bibliography(refs, bib_transport, manuscript_date)
-    updated_results, dc_count = _apply_datacite_fallback(bib_out.get("results", []), bib_transport)
+    deadline = time.monotonic() + oracle_deadline_seconds if oracle_deadline_seconds is not None else None
+    refs = _oracle_refs(paper_id, entries, store, max_oracle_refs)
+    full_text = "\n\n".join(txt for _p, txt in page_texts)
+    trials = extract_trial_ids(full_text)
+    if deadline is not None or cancelled is not None:
+        end = deadline if deadline is not None else float("inf")
+        transport = _oracle_transport(bib_transport, trial_transport, end, cancelled)
+        bib_out, citation_hints, records, timed_out = _scheduled_oracle(
+            refs, trials, transport, end, cancelled, manuscript_date)
+        updated_results, dc_count = bib_out["results"], 0
+    else:
+        bib_out, citation_hints = _verified_bibliography(refs, bib_transport, manuscript_date, max_oracle_refs)
+        updated_results, dc_count = _apply_datacite_fallback(bib_out.get("results", []), bib_transport)
+        records = [_trial_record(nct, trial_transport) for nct in trials]
     bib_summary = dict(bib_out.get("summary") or {})
     if dc_count:
         bib_summary["verifiedByDatacite"] = dc_count
         bib_summary["doiNotFoundInCrossref"] = max(0, bib_summary.get("doiNotFoundInCrossref", 0) - dc_count)
         bib_summary["verifiedMatch"] = bib_summary.get("verifiedMatch", 0)
     bib_signals, mismatched, retracted_refs = _oracle_bib_signals(updated_results, entries)
-    trial_signals, registry_comparisons = _oracle_trial_checks(page_texts, trial_transport)
-    id_res = verify_identifiers_online(extracted_identifiers or {}, transport=identifier_transport)
+    trial_signals, registry_comparisons = _oracle_trial_checks(full_text, records, deadline is not None)
+    id_res = (verify_identifiers_online(extracted_identifiers or {}, transport=identifier_transport)
+              if include_registry_identifiers else {})
     id_signals = id_res.get("signals", [])
     oracle_pack = {
         "tier": "P2",
         "bibliographySummary": {"status": bib_out.get("status"), "checkedCount": bib_out.get("checkedCount", 0), "counts": bib_summary},
-        "mismatchedReferences": mismatched[:MAX_ORACLE_REFS],
-        "retractedReferences": retracted_refs[:MAX_ORACLE_REFS],
+        "mismatchedReferences": mismatched[:max_oracle_refs],
+        "retractedReferences": retracted_refs[:max_oracle_refs],
         "registryComparisons": registry_comparisons,
         "identifierChecks": {k: v for k, v in id_res.items() if k != "signals"},
     }
+    if deadline is not None:
+        oracle_pack["oracle"] = _oracle_counts(updated_results, bib_signals, timed_out)
+        oracle_pack["bibliographySummary"]["checkedCount"] = oracle_pack["oracle"]["checkedRefs"]
     _assert_no_red_keys(oracle_pack)
     return bib_signals + id_signals + trial_signals, oracle_pack, citation_hints
 
@@ -1166,11 +1233,11 @@ def _citation_postdate_hints(bib_out, manuscript_date):
     return hints
 
 
-def _verified_bibliography(refs, transport, manuscript_date):
+def _verified_bibliography(refs, transport, manuscript_date, max_refs):
     if not refs and manuscript_date is None:
         empty = {"status": "empty", "checkedCount": 0, "summary": {}, "results": []}
         return empty, []
-    kwargs = {"max_refs": MAX_ORACLE_REFS, "transport": transport or fetch_json}
+    kwargs = {"max_refs": max_refs, "transport": transport or fetch_json}
     if manuscript_date is not None:
         kwargs["manuscript_date"] = manuscript_date
     bib_out = verify_bibliography(refs, **kwargs)
@@ -1245,12 +1312,31 @@ def _attach_named(result, key, summary):
         result[key] = summary
 
 
+def _offline_checks(doc, page_limit, entries, ref_keys, page_texts):
+    link_sigs, entry_targets, uri_summary = _scan_page_links(doc, page_limit, entries)
+    shared_sigs, shared_count = _detect_shared_targets(entries, entry_targets)
+    uri_summary["sharedTargetCount"] = shared_count
+    dup_sigs, dup_count = _detect_duplicate_entries(entries)
+    cite_sigs, out_of_range = _detect_citation_numbering(doc, page_limit, entries, ref_keys)
+    mal_sigs = _detect_malformed_dois(entries, uri_summary["links"])
+    acro_sigs, acro_summary = _scan_acroform_widgets(doc, page_limit)
+    audit = audit_identifiers_offline(page_texts)
+    signals = link_sigs + shared_sigs + dup_sigs + cite_sigs + mal_sigs + audit["signals"] + acro_sigs
+    return signals, uri_summary, acro_summary, audit["identifiers"], dup_count, out_of_range
+
+
 def run_blue_sensor(
     paper_id,
     file_hash=None,
     *,
     max_signals=50,
     include_external_oracle=False,
+    max_oracle_refs=MAX_ORACLE_REFS,
+    oracle_deadline_seconds=None,
+    include_registry_identifiers=True,
+    cancelled=None,
+    oracle_only=False,
+    signal_priority=None,
     store=None,
     bib_transport=None,
     trial_transport=None,
@@ -1285,35 +1371,30 @@ def run_blue_sensor(
         page_limit = min(doc.page_count, MAX_AUDIT_PAGES)
         page_texts = [(idx, doc[idx].get_text("text") or "") for idx in range(page_limit)]
         entries, ref_keys, bib_status = _extract_bib_entries(doc, page_limit)
-        link_sigs, entry_targets, uri_summary = _scan_page_links(doc, page_limit, entries)
-        shared_sigs, shared_count = _detect_shared_targets(entries, entry_targets)
-        uri_summary["sharedTargetCount"] = shared_count
-        dup_sigs, dup_count = _detect_duplicate_entries(entries)
-        cite_sigs, out_of_range = _detect_citation_numbering(doc, page_limit, entries, ref_keys)
-        mal_sigs = _detect_malformed_dois(entries, uri_summary["links"])
-        acro_sigs, acro_summary = _scan_acroform_widgets(doc, page_limit)
-
-    id_audit = audit_identifiers_offline(page_texts)
-    id_offline_sigs = id_audit["signals"]
-    extracted_identifiers = id_audit["identifiers"]
-    d1_sigs = _collect_d1_signals(paper_id, actual_hash, max_signals, store)
+        if oracle_only:
+            offline, uri_summary, acro_summary, extracted_identifiers, dup_count, out_of_range = [], {}, {}, {}, 0, 0
+        else:
+            offline, uri_summary, acro_summary, extracted_identifiers, dup_count, out_of_range = _offline_checks(
+                doc, page_limit, entries, ref_keys, page_texts)
+    d1_sigs = [] if oracle_only else _collect_d1_signals(paper_id, actual_hash, max_signals, store)
     oracle_sigs, oracle_pack, citation_hints = (
         _run_external_oracle(
             paper_id, entries, page_texts, store, bib_transport, trial_transport,
             extracted_identifiers=extracted_identifiers, identifier_transport=identifier_transport,
-            manuscript_date=manuscript_date,
+            manuscript_date=manuscript_date, max_oracle_refs=max_oracle_refs,
+            oracle_deadline_seconds=oracle_deadline_seconds, include_registry_identifiers=include_registry_identifiers,
+            cancelled=cancelled,
         )
         if include_external_oracle else ([], None, [])
     )
-    opt_sigs, opt_summaries = _collect_optional_packs(
+    opt_sigs, opt_summaries = ([], {}) if oracle_only else _collect_optional_packs(
         paper_id, actual_hash, raw, page_texts, max_signals, store,
         include_figure_forensics, include_flow_triage, include_internal_consistency,
         include_meta_and_tables, include_pdf_security, include_argument_outline,
     )
-    all_signals = (
-        link_sigs + shared_sigs + dup_sigs + cite_sigs + mal_sigs
-        + id_offline_sigs + acro_sigs + oracle_sigs + d1_sigs + opt_sigs
-    )
+    all_signals = offline + oracle_sigs + d1_sigs + opt_sigs
+    if signal_priority:
+        all_signals.sort(key=signal_priority)
     capped, truncated = _dedupe_and_number(all_signals, max_signals)
     result = {
         "schema": SCHEMA,

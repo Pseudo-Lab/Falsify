@@ -1081,9 +1081,10 @@ async function reconcileActiveJobs(db, env, ownerId, excludeId, limit) {
 
 // ---- job submission -----------------------------------------------------------------------
 
+const BLUE_OPTION_KEYS = ['externalOracle', 'useVisual', 'twoPass'];
 const JOB_KEYS = [
   'role', 'prompt', 'uploadId', 'idempotencyKey', 'model', 'effort', 'budget', 'harness',
-  'applyOnly', 'edits', 'visualEdits', 'useEvidence',
+  'applyOnly', 'edits', 'visualEdits', 'useEvidence', ...BLUE_OPTION_KEYS,
 ];
 const REQUIRED_JOB_KEYS = ['role', 'prompt', 'uploadId', 'idempotencyKey'];
 const BUDGET_KEYS = ['maxCalls'];
@@ -1133,6 +1134,17 @@ function readJobFlags(body) {
   return { applyOnly: body.applyOnly === true, useEvidence: body.useEvidence !== false };
 }
 
+function readBlueOptionFlags(body) {
+  const flags = {};
+  for (const key of BLUE_OPTION_KEYS) {
+    if (Object.hasOwn(body, key) && (body.role !== 'blue' || typeof body[key] !== 'boolean')) {
+      aiFail(400, 'invalid_request');
+    }
+    flags[key] = body[key] === true;
+  }
+  return flags;
+}
+
 function readBudget(body) {
   if (body.budget === undefined) return null;
   if (!isObject(body.budget) || !keysWithin(body.budget, BUDGET_KEYS)) aiFail(400, 'invalid_request');
@@ -1167,6 +1179,7 @@ function parseJobRequest(body, settings) {
   const prompt = normalizePrompt(body, settings);
   const { model, effort } = selectJobModel(body, settings);
   const { applyOnly, useEvidence } = readJobFlags(body);
+  const blueOptions = readBlueOptionFlags(body);
   const maxCalls = jobMaxCalls(body, settings, applyOnly);
   const { edits, visualEdits } = jobEdits(body, body.role, applyOnly);
   const harness = validateHarness(body.harness, { role: body.role, prompt, maxCalls, model, effort, settings });
@@ -1179,6 +1192,7 @@ function parseJobRequest(body, settings) {
     effort,
     applyOnly,
     useEvidence,
+    ...blueOptions,
     maxCalls,
     edits,
     visualEdits,
@@ -1223,6 +1237,9 @@ function jobHashParts(job) {
   if (!job.useEvidence) parts.push(['noEvidence']);
   if (job.edits.length) parts.push(['edits', job.edits]);
   if (job.visualEdits.length) parts.push(['visualEdits', job.visualEdits]);
+  for (const key of BLUE_OPTION_KEYS) {
+    if (job[key]) parts.push(`${key}=true`);
+  }
   return parts;
 }
 
@@ -1365,6 +1382,9 @@ function runtimeJobPayload(job, reservation, upload, ownerId) {
   if (!job.useEvidence) payload.useEvidence = false;
   if (job.edits.length) payload.edits = job.edits;
   if (job.visualEdits.length) payload.visualEdits = job.visualEdits;
+  for (const key of BLUE_OPTION_KEYS) {
+    if (job[key]) payload[key] = true;
+  }
   return payload;
 }
 

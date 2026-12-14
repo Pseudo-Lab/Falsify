@@ -1109,6 +1109,141 @@ function typeInto(node, value){
   node.dispatchEvent(new Event('input'));
 }
 
+function change(node, value){
+  if(node.type === 'checkbox') node.checked = value;
+  else node.value = value;
+  node.dispatchEvent(new Event('change'));
+}
+
+async function blueOptionsHarness(options = {}){
+  const bodies = [];
+  const caps = { ...CAPS, models: [...CAPS.models, 'gemini-test', 'local-model'],
+    modelProviders: { ...CAPS.modelProviders, 'local-model': 'agy' } };
+  const h = createHarness({ ...options, routes: rec => {
+    if(rec.path === '/v1/ai/capabilities') return { status: 200, body: caps };
+    if(rec.path === '/v1/ai/uploads') return { status: 200, body: { upload: { id: UPLOAD_UUID, sha256: PDF_V1_SHA, bytes: PDF_V1_BYTES.length } } };
+    if(rec.path === '/v1/ai/jobs') bodies.push(JSON.parse(rec.body));
+    return 'network-error';
+  } });
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-' + id);
+  async function submit(){
+    const before = bodies.length;
+    q('hosted-run').click();
+    for(let i = 0; i < 50 && (bodies.length === before || h.handle.state().busy); i++) await tick(5);
+    assert.equal(bodies.length, before + 1);
+    return bodies.at(-1);
+  }
+  return { h, q, submit };
+}
+
+test('v8 hosted options follow Claude, OpenAI and Gemini, and unanswered retries compare the effective payload', async () => {
+  const { q, submit } = await blueOptionsHarness();
+  const model = q('hosted-model'), visual = q('hosted-visual'), note = q('hosted-gemini-note');
+  const first = await submit();
+  assert.equal(first.model, CAPS.models[0]);
+  assert.deepEqual([first.twoPass, first.useVisual, first.externalOracle], [true, true, false]);
+  assert.doesNotMatch(first.prompt, /candidateLedger|맞음/);
+  assert.deepEqual(await submit(), first);
+  change(q('hosted-two-pass'), false);
+  const single = await submit();
+  assert.equal(single.twoPass, false);
+  assert.notEqual(single.idempotencyKey, first.idempotencyKey);
+  change(q('hosted-two-pass'), true);
+  for(const name of ['gemini-test', 'local-model']){
+    change(model, name);
+    assert.equal(visual.disabled, true);
+    assert.equal(visual.checked, false);
+    assert.equal(note.hidden, false);
+    assert.match(note.textContent, /Gemini 모델은 텍스트\+구조화 근거로만 검토합니다/);
+    assert.equal((await submit()).useVisual, false);
+  }
+  change(model, 'gpt-5');
+  assert.equal(note.hidden, true);
+  assert.equal(visual.disabled, false);
+  assert.equal(visual.checked, true);
+  const gpt = await submit();
+  assert.deepEqual([gpt.twoPass, gpt.useVisual, gpt.externalOracle], [true, true, false]);
+  change(visual, false);
+  const textOnly = await submit();
+  assert.equal(textOnly.useVisual, false);
+  assert.notEqual(textOnly.idempotencyKey, gpt.idempotencyKey);
+  change(model, 'gemini-test');
+  change(model, 'gpt-5');
+  assert.equal(visual.checked, false);
+  assert.deepEqual(await submit(), textOnly);
+});
+
+test('only direct P2 selection opts in, and only external copy adds the ledger and resolved verdict', async () => {
+  const team = {
+    isConnected: () => true,
+    listBluePrompts: async () => ({ items: [{ attachmentId: 'att8', label: 'W8 BLUE', title: 'W8 BLUE.txt' }] }),
+    getBluePrompt: async () => ({ title: 'W8 BLUE.txt', text: 'SYNTHETIC_TEAM_BODY' })
+  };
+  const { h, q, submit } = await blueOptionsHarness({ team });
+  const preset = q('prompt-select'), oracle = q('hosted-external-oracle'), note = q('hosted-oracle-note');
+  assert.equal(note.hidden, true);
+  change(preset, 'preset:p2');
+  assert.equal(oracle.checked, true);
+  assert.equal(note.hidden, false);
+  assert.match(note.textContent, /제목·저자·연도·인용문 일부, DOI, NCT.*Crossref\/Europe PMC\/OpenAlex\/DataCite\/ClinicalTrials.gov/);
+  const p2 = await submit();
+  assert.equal(p2.externalOracle, true);
+  assert.match(p2.prompt, /\[EXTERNAL_ORACLE\].*일차평가변수/);
+  assert.match(p2.prompt, /Crossref 404는 미검색/);
+  assert.doesNotMatch(p2.prompt, /candidateLedger|맞음/);
+  change(oracle, false);
+  typeInto(q('condition'), 'P2');
+  q('tab-external').click();
+  q('copy-prompt').click();
+  await tick(20);
+  assert.ok(h.getClipboard().includes(p2.prompt));
+  assert.match(h.getClipboard(), /candidateLedger.*모든 후보.*맞음/);
+  q('tab-hosted').click();
+  assert.equal(note.hidden, true);
+  const off = await submit();
+  assert.equal(off.externalOracle, false);
+  assert.notEqual(off.idempotencyKey, p2.idempotencyKey);
+  assert.deepEqual(await submit(), off);
+  change(oracle, true);
+  change(preset, 'preset:p0');
+  assert.equal(oracle.checked, false);
+  assert.equal(note.hidden, true);
+  for(let i = 0; i < 2; i++){
+    change(preset, 'preset:p2');
+    change(preset, 'team-prompt:att8');
+    assert.equal(oracle.checked, false);
+    await tick(5);
+    const body = await submit();
+    assert.equal(body.externalOracle, false);
+    assert.equal(body.prompt, 'SYNTHETIC_TEAM_BODY');
+    assert.ok(!JSON.stringify([...h.ls.map]).includes(body.prompt));
+  }
+});
+
+test('restored presets use v8 without restoring consent, while custom and saved prompt drafts keep their text', async () => {
+  for(const source of ['preset:p0', 'preset:p2', 'custom', 'saved:v1']){
+    const text = 'USER_OR_LEGACY_TEXT';
+    const ls = makeStorage({
+      [PROMPT_DRAFT_KEY]: JSON.stringify({ source, text, condition: 'P2' }),
+      'falsify.prompt-versions.v1.blue': JSON.stringify([{ id: 'v1', name: 'P2', text }])
+    });
+    const { q, submit } = await blueOptionsHarness({ ls });
+    assert.equal(q('prompt-select').value, source);
+    assert.equal(q('hosted-external-oracle').checked, false);
+    const body = await submit();
+    assert.equal(body.externalOracle, false);
+    if(source.startsWith('preset:')){
+      assert.match(body.prompt, /BLUE v8/);
+      assert.equal(body.prompt.includes('[EXTERNAL_ORACLE]'), source === 'preset:p2');
+      assert.match(body.prompt, /D1.*\nD2.*\nD3.*\nD4.*\nMATH \/ ALGO.*\nTERM \/ D5 \/ D6/);
+      assert.match(body.prompt, /Bonferroni.*q-value/);
+      assert.match(body.prompt, /findingType.*\nverdictLabel.*\nseverity/);
+      assert.doesNotMatch(body.prompt, /USER_OR_LEGACY_TEXT|candidateLedger|맞음/);
+    }else assert.equal(body.prompt, text);
+  }
+});
+
 test('custom prompt edits persist across reload and a private team prompt edit never reaches localStorage', async () => {
   const ls = makeStorage();
   const h1 = createHarness({ ls, config: { hostedAi: { enabled: false } } });
@@ -1963,6 +2098,56 @@ test('hosted trust metadata survives reload, while older runs retain their origi
   ls.setItem(W8Blue.RUNS_STORE_KEY, JSON.stringify(updated));
   buttonNamed(panel, '전체 실행 (2)').click();
   assert.ok(!panel.find(n => hasClass(n, 'w8-blue-sensor-box')));
+});
+
+test('verifying progress appears on the hosted status and the active ticket', async () => {
+  const schema = 'falsify.w8-blue.pending.v1';
+  const pending = { id: 'pending', jobId: 'checking', fileHash: PDF_V1_SHA, apiBase: 'https://api.falsify.test' };
+  const ls = makeStorage({ [schema]: JSON.stringify({ schema, jobs: [pending] }) });
+  const h = createHarness({ ls, routes: rec => {
+    if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
+    if(rec.path === '/v1/ai/jobs/checking') return { status: 200, body: { job: { id: 'checking', role: 'blue',
+      state: 'running', progress: { phase: 'verifying', completedCalls: 1, requiredCalls: 2 } } } };
+    return { status: 404 };
+  } });
+  await h.handle.ready;
+  assert.match(h.host.querySelector('#w8-blue-hosted-status').textContent, /호출 1\/2 · 2차 자체 검증 중/);
+  assert.equal(h.host.querySelector('#w8-blue-ticket-state').textContent, '2차 자체 검증 중');
+  h.handle.destroy();
+});
+
+test('oracle summary keeps only five fields and displays zero signals, timeout and pass metadata on reload', async () => {
+  const config = { hostedAi: { enabled: false } };
+  const { doc, ls, handle } = createHarness({ config });
+  await handle.ready;
+  const oracle = { enabled: true, checkedRefs: 7, mismatches: 0, retracted: 0, partialTimeout: true };
+  async function record(id, sensorSummary, coverage, findings){
+    const saved = new Promise(resolve => doc.addEventListener('falsify:w8-runs-change', resolve, { once: true }));
+    doc.dispatchEvent(new CustomEvent('falsify:hosted-blue-result', { detail: { fileHash: PDF_V1_SHA,
+      job: { id, role: 'blue', state: 'completed', createdAt: '2026-01-0' + id, result: { findings, sensorSummary, coverage } }
+    } }));
+    await saved;
+  }
+  await record('1', { signalCount: 1, byFamily: { 'D4-2': 1 }, oracle: { enabled: false } },
+    { verifyPass: { applied: false, pass1Count: 1, pass2Count: 0 }, visual: { attached: 0, skippedReason: 'provider_text_only' } }, [FIVE_FINDINGS[0]]);
+  await record('2', { signalCount: 0, byFamily: {}, oracle: { ...oracle, raw: 'PRIVATE_LOOKUP', retracted: -3 } },
+    { verifyPass: { applied: true, pass1Count: 2, pass2Count: 0 }, visual: { attached: 3 } }, []);
+  const [first, second] = JSON.parse(ls.getItem(W8Blue.RUNS_STORE_KEY)).runs;
+  assert.deepEqual(first.sensorSummary.byFamily, { 'D4-2': 1 });
+  assert.equal('oracle' in first.sensorSummary, false);
+  assert.deepEqual(second.sensorSummary.oracle, oracle);
+  handle.destroy();
+  const reload = createHarness({ ls, config });
+  await reload.handle.ready;
+  const { host } = reload;
+  const card = () => host.find(n => hasClass(n, 'w8-blue-sensor-box'));
+  const meta = host.querySelector('#w8-blue-verdict-meta');
+  assert.equal(card().open, true);
+  assert.match(card().textContent, /신호 0건.*외부 조회 7편.*불일치 0건.*철회 0건.*일부 시간 초과/);
+  assert.match(meta.textContent, /2차 검증 후 0건 · 이미지 3장 함께 검토/);
+  host.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#1 ')).click();
+  assert.match(card().textContent, /D4-2 1건/);
+  assert.match(meta.textContent, /1차 결과 1건 · 텍스트 전용 모델/);
 });
 
 test('consensus requires a folded quote, page and verdict shared by distinct runs', async () => {

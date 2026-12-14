@@ -1051,6 +1051,87 @@ test('CORS allows the upload headers and still rejects foreign origins', async (
   });
 });
 
+test('BLUE options preserve the legacy hash and payload when omitted or false', async () => {
+  await withApp({ CONFLUENCE_ONLY: 'false' }, async (mf, call) => {
+    const { token } = (await register(mf, call, 'bluelegacy')).body;
+    const up = await upload(call, token, pdfBytes('blue-legacy'));
+    const body = jobBody(up.body.upload.id, { role: 'blue' });
+    const off = { externalOracle: false, useVisual: false, twoPass: false };
+    const plain = await postJob(call, token, body);
+    assert.equal(plain.status, 202);
+    const payload = await stubJobPayload(mf, plain.body.job.id);
+    assert.equal(payload.requestHash, sha256(JSON.stringify([
+      'blue', body.prompt, body.uploadId, body.model, body.effort, body.budget.maxCalls,
+    ])));
+    assert.deepEqual(Object.keys(payload).sort(), [
+      'budget', 'effort', 'harness', 'idempotencyKey', 'jobId', 'model', 'ownerId',
+      'prompt', 'requestHash', 'role', 'uploadId',
+    ].sort());
+
+    const replay = await postJob(call, token, { ...body, ...off });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.replayed, true);
+    assert.equal(replay.body.job.id, plain.body.job.id);
+    assert.equal(await stubCalls(mf, '/internal/v1/jobs', 'POST'), 1);
+
+    const idempotencyKey = 'op-blue-off-0001';
+    const explicit = await postJob(call, token, { ...body, ...off, idempotencyKey });
+    assert.equal(explicit.status, 202);
+    const jobId = explicit.body.job.id;
+    assert.deepEqual(await stubJobPayload(mf, jobId), { ...payload, jobId, idempotencyKey });
+  });
+});
+
+test('BLUE forwards only enabled options and replays only the same selection', async () => {
+  await withApp({ CONFLUENCE_ONLY: 'false', AI_ACTIVE_JOBS_PER_OWNER: '8' }, async (mf, call) => {
+    const { token } = (await register(mf, call, 'blueoptions')).body;
+    const up = await upload(call, token, pdfBytes('blue-options'));
+    const keys = ['externalOracle', 'useVisual', 'twoPass'];
+    const selections = [...keys.map(key => [key]), keys];
+    for (const [index, enabled] of selections.entries()) {
+      const body = jobBody(up.body.upload.id, { role: 'blue', idempotencyKey: `op-blue-flags-000${index}` });
+      const options = { twoPass: false, useVisual: false, externalOracle: false };
+      for (const key of enabled) options[key] = true;
+      const created = await postJob(call, token, { ...body, ...options });
+      assert.equal(created.status, 202);
+      const jobId = created.body.job.id;
+      const payload = await stubJobPayload(mf, jobId);
+      for (const key of keys) assert.equal(payload[key], enabled.includes(key) ? true : undefined, key);
+      assert.equal(payload.requestHash, sha256(JSON.stringify([
+        'blue', body.prompt, body.uploadId, body.model, body.effort, body.budget.maxCalls,
+        ...enabled.map(key => `${key}=true`),
+      ])));
+
+      const retry = Object.fromEntries(enabled.map(key => [key, true]));
+      const replay = await postJob(call, token, { ...body, ...retry });
+      assert.equal(replay.status, 200);
+      assert.equal(replay.body.replayed, true);
+      assert.equal(replay.body.job.id, jobId);
+      const conflict = await postJob(call, token, { ...body, ...retry, [enabled[0]]: false });
+      assert.equal(conflict.status, 409);
+      assert.equal(conflict.body.error.code, 'idempotency_conflict');
+      assert.equal(await stubCalls(mf, '/internal/v1/jobs', 'POST'), index + 1);
+    }
+  });
+});
+
+test('BLUE options reject non-booleans and are forbidden on RED even when false', async () => {
+  await withApp({ CONFLUENCE_ONLY: 'false' }, async (mf, call) => {
+    const { token } = (await register(mf, call, 'bluevalidation')).body;
+    const up = await upload(call, token, pdfBytes('blue-validation'));
+    for (const key of ['externalOracle', 'useVisual', 'twoPass']) {
+      for (const [role, values] of [['blue', [0, 1, 'true', null]], ['red', [false, true]]]) {
+        for (const value of values) {
+          const res = await postJob(call, token, jobBody(up.body.upload.id, { role, [key]: value }));
+          assert.equal(res.status, 400, `${role} ${key}=${value}`);
+          assert.equal(res.body.error.code, 'invalid_request');
+        }
+      }
+    }
+    assert.equal(await stubCalls(mf, '/internal/v1/jobs', 'POST'), 0);
+  });
+});
+
 test('RED edit selection is validated, forwarded and part of the idempotency hash', async () => {
   await withApp({
     AI_HOSTING_ENABLED: 'true',

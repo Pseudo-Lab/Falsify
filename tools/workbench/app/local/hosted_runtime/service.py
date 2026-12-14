@@ -14,8 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from review_limits import hosted_profile
+
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
                                  run_hosted_blue_sensor, summarize_sensor)
+from .blue_visual_crops import select_hosted_blue_visual_crops
 from .config import EFFORTS, RuntimeConfig, provider_for_model
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
@@ -345,11 +348,15 @@ class _JobRequest:
     apply_only: bool
     use_evidence: bool
     cancelled: threading.Event
+    external_oracle: bool = False
+    use_visual: bool = False
+    two_pass: bool = False
 
 
+BLUE_FLAGS = ('externalOracle', 'useVisual', 'twoPass')
 JOB_BODY_KEYS = {'jobId', 'ownerId', 'idempotencyKey', 'requestHash', 'role', 'prompt',
                  'uploadId', 'model', 'effort', 'budget', 'harness', 'edits',
-                 'visualEdits', 'attackTypes', 'level', 'applyOnly', 'useEvidence'}
+                 'visualEdits', 'attackTypes', 'level', 'applyOnly', 'useEvidence', *BLUE_FLAGS}
 HARNESS_KEYS = {'schema', 'id', 'name', 'version', 'role', 'instructions', 'maxCalls', 'adapter'}
 
 
@@ -388,6 +395,9 @@ def _job_flags(body):
     _require(type(apply_only) is bool)
     use_evidence = body.get('useEvidence', True)
     _require(type(use_evidence) is bool)
+    for key in BLUE_FLAGS:
+        if key in body:
+            _require(role == 'blue' and type(body[key]) is bool)
     _require(not (apply_only and role != 'red'))
     return role, apply_only, use_evidence
 
@@ -646,6 +656,9 @@ class RuntimeService:
             apply_only=validated['applyOnly'],
             use_evidence=validated['useEvidence'],
             cancelled=threading.Event(),
+            external_oracle=validated['externalOracle'],
+            use_visual=validated['useVisual'],
+            two_pass=validated['twoPass'],
         )
         self._schedule(request)
         return self.snapshot(job), False
@@ -799,17 +812,13 @@ class RuntimeService:
             self._finish_cancelled(request)
             return
         evidence = self._prepare_evidence(request, upload, raw)
-        sensor = None
-        sensor_advisory = None
+        sensor, engine_options, visual_meta = None, {}, None
         if request.role == 'blue' and evidence is not None and not request.cancelled.is_set():
-            sensor = run_hosted_blue_sensor(self.evidence_store, evidence['paperId'], upload['sha256'])
-            self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
-                                    'application/json', _json_bytes(sensor))
-            sensor_advisory = lambda cap: format_sensor_advisory(sensor, cap)
+            sensor, engine_options, visual_meta = self._blue_inputs(request, evidence, extraction['segments'])
         if request.cancelled.is_set():
             self._finish_cancelled(request)
             return
-        evidence_handle_value = self._evidence_handle_value(evidence)
+        evidence_handle_value = self._evidence_handle_value(evidence) if request.use_evidence else None
         envelope = build_review_envelope(
             request.role,
             revision=upload['sha256'],
@@ -825,7 +834,7 @@ class RuntimeService:
             paper_evidence=evidence_handle_value,
             file_hash=upload['sha256'] if evidence_handle_value is not None else None,
         )
-        result = self._run_engine(envelope, request, sensor_advisory=sensor_advisory)
+        result = self._run_engine(envelope, request, **engine_options)
         if request.cancelled.is_set():
             self._finish_cancelled(request, usage=_usage(result),
                                    provider_request_id=_provider_request_id(result),
@@ -833,10 +842,37 @@ class RuntimeService:
             return
         if not self._review_result_ok(result, request.role):
             raise ServiceError('invalid_output', 502)
+        if visual_meta is not None:
+            coverage = result.setdefault('coverage', {})
+            coverage['visual'] = {'requested': True, **coverage.get('visual', visual_meta)}
         if sensor is not None:
             annotate_quote_status(result, raw)
             result['sensorSummary'] = summarize_sensor(sensor)
         self._complete_review(request, upload, raw, result)
+
+    def _blue_inputs(self, request, evidence, segments):
+        paper_id = evidence['paperId']
+        sensor, engine_options = None, {}
+        if request.use_evidence or request.external_oracle:
+            options = {}
+            if request.external_oracle:
+                options.update(include_external_oracle=True, oracle_only=not request.use_evidence,
+                               cancelled=request.cancelled)
+            sensor = run_hosted_blue_sensor(self.evidence_store, paper_id, evidence['fileHash'], **options)
+            self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
+                                    'application/json', _json_bytes(sensor))
+            engine_options['sensor_advisory'] = lambda cap: format_sensor_advisory(sensor, cap)
+        if not request.use_visual or request.cancelled.is_set():
+            return sensor, engine_options, None
+        if provider_for_model(request.model) not in ('anthropic', 'openai'):
+            return sensor, engine_options, {'attached': 0, 'skippedReason': 'provider_text_only'}
+        images, labels = select_hosted_blue_visual_crops(
+            self.evidence_store, paper_id, segments,
+            max_images=min(8, hosted_profile()['images_per_batch']), cancelled=request.cancelled)
+        if not images:
+            return sensor, engine_options, {'attached': 0, 'skippedReason': 'no_visual_candidates'}
+        engine_options.update(visual_images=images, visual_labels=labels)
+        return sensor, engine_options, {'attached': 0}
 
     @staticmethod
     def _evidence_handle_value(evidence):
@@ -895,12 +931,14 @@ class RuntimeService:
             self._finish_cancelled(request)
 
     def _prepare_evidence(self, request, upload, raw):
-        """Prepare and record evidence when requested, or when visual apply needs it."""
+        """Bind the PDF for BLUE supplements even when structured evidence is off."""
         required = request.use_evidence or (request.apply_only and bool(request.visual_edits))
-        if not required:
+        if not (required or request.use_visual or request.external_oracle):
             return None
         summary = prepare_evidence(self.evidence_store, raw, upload['sha256'],
                                    cancelled=request.cancelled)
+        if not required:
+            return summary
         self.store.add_artifact(request.owner_id, request.job_id, 'evidence.json',
                                 'application/json',
                                 _json_bytes(evidence_artifact(self.evidence_store, summary)))
@@ -940,15 +978,20 @@ class RuntimeService:
         provider = provider_for_model(request.model)
         return provider != 'agy-cli' and not _provider_key_configured(provider)
 
-    def _run_engine(self, data, request, *, sensor_advisory=None):
+    def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=()):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
             return self.review_runner(data, progress, request.cancelled)
         module_name = 'red_service' if request.role == 'red' else 'blue_service'
         module = importlib.import_module(module_name)
         kwargs = {}
-        if sensor_advisory is not None:
-            kwargs['sensor_advisory'] = sensor_advisory
+        if request.role == 'blue':
+            if sensor_advisory is not None:
+                kwargs['sensor_advisory'] = sensor_advisory
+            if request.two_pass:
+                kwargs['two_pass'] = True
+            if visual_images:
+                kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
         if self.backend_factory is not None:
             kwargs['backend_factory'] = self.backend_factory
         if (request.role == 'blue' and self.config.agy_socket is not None
@@ -1053,6 +1096,7 @@ class RuntimeService:
             'level': level,
             'applyOnly': apply_only,
             'useEvidence': use_evidence,
+            **{key: body.get(key, False) for key in BLUE_FLAGS},
         }
 
     # --------------------------------------------------------------------- close
