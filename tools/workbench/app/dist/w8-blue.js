@@ -61,6 +61,7 @@
     failed: '실패',
     interrupted: '중단됨(부분 결과)'
   };
+  const PHASE_LABELS = { reviewing: '1차 원문 검토 중', reread: '심층 재독 중', verifying: '2차 자체 검증 중' };
   const GEMINI_BLUE_EFFORT = 'high';
   const ALLOWED_PROVIDERS = new Set(['agy-cli', 'anthropic', 'openai']);
   const PROVIDER_LABELS = { 'agy-cli': '로컬 Gemini', anthropic: 'Claude', openai: 'OpenAI' };
@@ -275,9 +276,23 @@
       sub: leadParts.concat(metaParts).join(' · ')
     };
   }
-  function summarizeRunTicket(run, runNumber, grading){
+  function summarizePublishedTicket(g, metaParts){
+    const sub = metaParts.join(' · ');
+    if(g.detected === g.total){
+      return { state: 'caught', stamp: { kind: 'pass', word: '전부 적중', latin: '100%', wide: true },
+        lead: '정답 ', strong: g.total + '개를 모두 찾아냈어요', sub };
+    }
+    if(g.detected + g.partial > 0){
+      return { state: 'partial', stamp: { kind: 'pass', word: '환산 ' + g.weightedRecall + '%', latin: 'RECALL', wide: true },
+        lead: '정답 ' + g.total + '건 중 ', strong: g.detected + '건 적중' + (g.partial ? ' · 부분 ' + g.partial + '건' : ''), sub };
+    }
+    return { state: 'missed', stamp: { kind: 'void', word: '미적중', latin: '0%' },
+      lead: '정답 ', strong: g.total + '건을 찾지 못했어요', sub };
+  }
+  function summarizeRunTicket(run, runNumber, grading, published){
     const metaParts = ['#' + runNumber, run.detector || 'BLUE', cleanModel(run.model), cleanStr(run.condition)].filter(Boolean);
     if(run.partial || run.status === 'interrupted') metaParts.push('부분 결과');
+    if(published) return summarizePublishedTicket(published, metaParts);
     if (!grading) return summarizeUngradedTicket(run, metaParts);
     if (grading.pending === grading.total) return {
       state: 'review', stamp: { kind: 'void', word: '판정 보류', latin: 'REVIEW', wide: true },
@@ -697,7 +712,7 @@
     const phase = cleanStr(p.phase, 32);
     const parts = [STATE_LABELS[job.state] || job.state];
     if(done !== null) parts.push('호출 ' + done + (req !== null ? '/' + req : ''));
-    if(phase) parts.push(phase === 'verifying' ? '2차 자체 검증 중' : phase);
+    if(phase && phase !== 'queued' && phase !== 'running') parts.push(Object.hasOwn(PHASE_LABELS, phase) ? PHASE_LABELS[phase] : phase);
     return '내장 BLUE ' + parts.join(' · ');
   }
 
@@ -812,6 +827,8 @@
       externalError: '',
       copyStatus: '',
       filterRunId: 'all',
+      filterType: 'all',
+      filterSeverityOnly: false,
       filterUnmatchedOnly: false,
       filterVerdict: 'all',
       compactFindings: false,
@@ -819,8 +836,8 @@
       consensusOnly: false,
       answerKeyMeta: null,
       publishedGrades: new Map(),
-      gradeBusy: false,
-      gradeError: '',
+      gradeBusyKey: '',
+      gradeError: null,
       lastEmittedSig: null,
       destroyed: false,
       timers: new Set(),
@@ -1544,7 +1561,10 @@
         try{
           const saved = await persistHostedBlueResult(job, meta);
           const count = saved ? saved.findings.length : 0;
-          if(saved && st.artifact?.sha256 === saved.fileHash && st.filterRunId !== 'all') st.filterRunId = saved.id;
+          if(saved && st.artifact?.sha256 === saved.fileHash){
+            if(st.filterRunId !== 'all') st.filterRunId = saved.id;
+            nodes.ticketSection?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+          }
           st.hostedStatus = job.state === 'interrupted'
             ? '중단된 부분 결과를 기록했습니다 · 지적 ' + count + '건'
             : '내장 BLUE 완료 · 지적 ' + count + '건 자동 기록됨';
@@ -2159,6 +2179,8 @@
       nodes.geminiNote.hidden = !isLocalGeminiModel(st.model, st.capabilities);
       nodes.externalOracle.checked = st.externalOracle;
       nodes.oracleNote.hidden = !st.externalOracle;
+      nodes.p2OracleWarn.hidden = !(st.promptSource === 'preset:p2' && !st.externalOracle);
+      nodes.hostedAdvancedSummary.textContent = '모델 · 예산 · 검토 옵션' + (st.model ? ' · ' + st.model : '');
     }
     function buildHostedPanel(){
       nodes.hostedStatus = createEl(d.doc, 'p', { id: 'w8-blue-hosted-status', className: 'form-feedback', role: 'status', 'aria-live': 'polite' });
@@ -2193,7 +2215,9 @@
         textContent: '서지 메타데이터(제목·저자·연도·인용문 일부, DOI, NCT)를 외부 API(Crossref/Europe PMC/OpenAlex/DataCite/ClinicalTrials.gov)로 조회합니다.' });
       nodes.hostedSendNote = createEl(d.doc, 'div', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', 'aria-live': 'polite' },
         '실행 시 현재 PDF를 검수 서비스에 전송합니다.', nodes.oracleNote);
-      nodes.geminiNote = createEl(d.doc, 'p', { id: 'w8-blue-hosted-gemini-note', className: 'muted booth-small', textContent: 'Gemini 모델은 텍스트+구조화 근거로만 검토합니다' });
+      nodes.p2OracleWarn = createEl(d.doc, 'p', { id: 'w8-blue-hosted-p2-oracle-warn', className: 'muted booth-small', hidden: true,
+        textContent: 'P2 외부 조회가 꺼져 있습니다. 검토 옵션에서 오라클을 켜세요.' });
+      nodes.geminiNote = createEl(d.doc, 'p', { id: 'w8-blue-hosted-gemini-note', className: 'muted booth-small', textContent: 'Gemini 모델은 텍스트+구조화 근거로만 검토합니다.' });
 
       nodes.hostedModel = createEl(d.doc, 'select', { id: 'w8-blue-hosted-model', 'aria-label': '내장 BLUE 모델' });
       nodes.hostedModel.addEventListener('change', () => { st.model = nodes.hostedModel.value; syncHostedEffortSelect(); syncHostedOptions(); });
@@ -2202,8 +2226,9 @@
       nodes.hostedMaxCalls = createEl(d.doc, 'input', { id: 'w8-blue-hosted-budget', type: 'number', min: 1, max: 32, step: 1, placeholder: '서버 기본값', 'aria-label': '최대 모델 호출 수' });
       nodes.hostedMaxCalls.addEventListener('input', () => { st.maxCalls = nodes.hostedMaxCalls.value.trim(); });
       nodes.hostedBudgetLabel = createEl(d.doc, 'span', { textContent: '최대 호출 수 (1–32)' });
+      nodes.hostedAdvancedSummary = createEl(d.doc, 'summary');
       nodes.hostedAdvanced = createEl(d.doc, 'details', { className: 'red-help hosted-ai-advanced', id: 'w8-blue-hosted-advanced' },
-        createEl(d.doc, 'summary', { textContent: '모델 · 예산 · 검토 옵션' }),
+        nodes.hostedAdvancedSummary,
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-model' }, '모델', nodes.hostedModel),
           createEl(d.doc, 'label', { for: 'w8-blue-hosted-effort' }, '추론 강도', nodes.hostedEffort),
@@ -2214,7 +2239,7 @@
         hostedOption('externalOracle', 'external-oracle', '외부 서지·임상시험 오라클'));
 
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
-        nodes.geminiNote, nodes.hostedSendNote,
+        nodes.geminiNote, nodes.hostedSendNote, nodes.p2OracleWarn,
         createEl(d.doc, 'div', { className: 'button-row' },
           nodes.hostedRunBtn, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
         nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.hostedRetryCapBtn, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
@@ -2420,13 +2445,12 @@
       const signed = !!st.session;
       const open = openMode();
       const caps = st.capabilities;
-      const allowed = !!caps && caps.blueJobs && caps.modelJobs;
+      const allowed = !!caps?.blueJobs && caps.modelJobs;
       const activeJob = !!st.activeJob && !TERMINAL_STATES.includes(st.activeJob.state);
       const hasFile = !!(st.artifact?.file || (st.artifact && readCachedUpload(st.artifact.sha256)));
-      return {
-        disabled, signed, open, allowed, activeJob,
-        canRun: !disabled && (open || signed) && allowed && hasFile && cleanStr(st.promptText).length > 0 && !st.busy && !activeJob && !st.teamPromptLoading
-      };
+      const ready = !disabled && (open || signed) && allowed && hasFile && !st.busy && !activeJob && !st.teamPromptLoading;
+      const emptyPrompt = ready && !cleanStr(st.promptText);
+      return { disabled, signed, open, allowed, activeJob, emptyPrompt, canRun: ready && !emptyPrompt };
     }
     function renderHostedSessionUI(f){
       nodes.loginForm.hidden = f.disabled || f.open || hookPresent() || f.signed;
@@ -2443,7 +2467,8 @@
       nodes.hostedAdvanced.hidden = f.disabled || !f.allowed;
       nodes.hostedRetryCapBtn.hidden = !f.disabled;
       nodes.hostedRunBtn.disabled = !f.canRun;
-      nodes.hostedRunBtn.textContent = st.busy === 'submit' ? '접수 중…' : (f.activeJob ? '검수 중…' : '내장 BLUE 실행');
+      nodes.hostedRunBtn.textContent = st.busy === 'submit' ? '접수 중…' : f.activeJob ? '검수 중…'
+        : st.teamPromptLoading ? '프롬프트 불러오는 중…' : '내장 BLUE 실행';
       nodes.hostedCancelBtn.hidden = !f.activeJob;
       nodes.hostedCancelBtn.disabled = !!st.busy;
       nodes.hostedRefreshBtn.hidden = !(f.activeJob || st.activePending?.jobId);
@@ -2460,7 +2485,8 @@
       nodes.tabExternal.className = isHosted ? 'booth-tab' : 'booth-tab is-active';
       nodes.tabExternal.setAttribute('aria-pressed', String(!isHosted));
       const f = hostedViewFlags();
-      nodes.hostedStatus.textContent = st.hostedStatus || '';
+      nodes.launcherSummary.textContent = isHosted && !f.disabled ? '다시 검수 · 내장 BLUE' : '다시 검수 · 내 AI';
+      nodes.hostedStatus.textContent = f.emptyPrompt ? '검수 지시문이 비어 있습니다. 프롬프트를 입력하거나 프리셋을 선택하세요.' : (st.hostedStatus || '');
       nodes.hostedError.textContent = st.hostedError || '';
       nodes.hostedError.hidden = !st.hostedError;
       nodes.hostedDisabled.textContent = st.hostedDisabledMsg || '';
@@ -2569,18 +2595,25 @@
       if(f.confidence) parts.push('확신 ' + f.confidence);
       return parts.join(' · ');
     }
+    function appendFindingAction(card, f){
+      const locBtn = createEl(d.doc, 'button', { type: 'button', className: 'button secondary booth-btn line slim', textContent: '원문에서 보기' });
+      locBtn.addEventListener('click', () => locateFinding(f));
+      card.append(createEl(d.doc, 'div', { className: 'button-row w8-finding-actions' }, locBtn));
+    }
     function appendFindingBody(card, f){
       if(f.zeroDropRecovered) card.append(createEl(d.doc, 'p', { className: 'blue-verdict-label is-recovered booth-small', textContent: 'Zero-Drop 복원 · 확인필요' }));
       if(f.quote){
         card.append(
           createEl(d.doc, 'p', { className: 'booth-klab', textContent: 'AI가 짚은 문장' }),
           createEl(d.doc, 'blockquote', { className: 'booth-quote', translate: 'no', textContent: f.quote }));
+        appendFindingAction(card, f);
       }
       if(f.rationale){
         card.append(
           createEl(d.doc, 'p', { className: f.quote ? 'booth-klab gap' : 'booth-klab', textContent: 'AI 의견' }),
           createEl(d.doc, 'p', { className: 'booth-txt', textContent: f.rationale }));
       }
+      if(!f.quote && (Number.isInteger(f.pageIndex) || f.locationLabel)) appendFindingAction(card, f);
       const ev = normalizeEvidence(f.evidence);
       if(ev.length){
         const wrap = createEl(d.doc, 'div', { className: 'booth-edit-evidence' });
@@ -2679,11 +2712,6 @@
       const card = createEl(d.doc, 'article', { className: 'hosted-ai-candidate booth-declared-item w8-finding-card', 'data-run-id': run.id, 'data-finding-id': fid }, head);
       appendFindingBadges(head, f, agreement);
       appendFindingBody(card, f);
-      if(f.quote || Number.isInteger(f.pageIndex) || f.locationLabel){
-        const locBtn = createEl(d.doc, 'button', { type: 'button', className: 'button secondary booth-btn line slim', textContent: '원문에서 보기' });
-        locBtn.addEventListener('click', () => locateFinding(f));
-        card.append(createEl(d.doc, 'div', { className: 'button-row w8-finding-actions' }, locBtn));
-      }
       appendCandidateButtons(card, run.id, findingIndex, f, segments);
       card.append(buildLocationDetails(run.id, findingIndex, f, segments));
       return card;
@@ -2729,8 +2757,11 @@
       btn.addEventListener('click', () => { select(); renderResults(); });
       group.append(btn);
     }
+    const HIGH_SEVERITY = '결론이 바뀌는 불일치';
     function matchesConditions(entry){
-      return (!st.filterUnmatchedOnly || entry.f.pageIndex === null) && (!st.consensusOnly || entry.agreement >= 2);
+      return (!st.filterUnmatchedOnly || entry.f.pageIndex === null) && (!st.consensusOnly || entry.agreement >= 2)
+        && (st.filterType === 'all' || entry.typeLabel === st.filterType)
+        && (!st.filterSeverityOnly || entry.f.severity === HIGH_SEVERITY);
     }
     function appendVerdictChoices(group, entries){
       const available = new Set(entries.map(entry => entry.kind));
@@ -2756,6 +2787,13 @@
       }
     }
     function renderFilterButtons(allRuns, entries){
+      const types = new Map();
+      for(const { typeLabel } of entries){
+        if(typeLabel) types.set(typeLabel, (types.get(typeLabel) || 0) + 1);
+      }
+      const severe = entries.filter(e => e.f.severity === HIGH_SEVERITY).length;
+      if(types.size < 2 || !types.has(st.filterType)) st.filterType = 'all';
+      if(!severe) st.filterSeverityOnly = false;
       const compare = allRuns.length > 1;
       nodes.resultsTitle.textContent = compare ? '검수 결과 · 전체 실행 비교' : '항목별 AI 검증 결과';
       nodes.resultsSummary.hidden = !compare;
@@ -2764,8 +2802,18 @@
         appendRunChoices(group, allRuns);
         nodes.runFilterBar.append(group);
       }
+      if(types.size >= 2){
+        const group = filterGroup('유형');
+        for(const [label, count] of types){
+          const selected = st.filterType === label;
+          filterChip(group, label + ' (' + count + ')', selected, () => { st.filterType = selected ? 'all' : label; });
+        }
+        nodes.runFilterBar.append(group);
+      }
       const filters = filterGroup('필터');
       appendConditionChoices(filters, entries, allRuns);
+      if(severe) filterChip(filters, HIGH_SEVERITY + '만 (' + severe + ')', st.filterSeverityOnly,
+        () => { st.filterSeverityOnly = !st.filterSeverityOnly; });
       appendVerdictChoices(filters, entries);
       if(filters.children.length > 1) nodes.runFilterBar.append(filters);
       nodes.runFilterBar.hidden = !nodes.runFilterBar.children.length;
@@ -2788,6 +2836,7 @@
         .filter(({run}) => st.filterRunId === 'all' || run.id === st.filterRunId)
         .map(pair => ({ ...pair, entries: pair.run.findings.map((f, index) => ({
           f, index, key: pair.run.id + ':' + index, kind: findingVerdictInfo(f).kind,
+          typeLabel: cleanStr(koLabel(f.findingType)),
           agreement: votes.get(consensusKey(f))?.size || 0
         })) }));
     }
@@ -2810,11 +2859,11 @@
       return matchesConditions(entry) && (st.filterVerdict === 'all' || entry.kind === st.filterVerdict);
     }
     function emptyFilterMessage(){
-      return st.filterUnmatchedOnly && !st.consensusOnly && st.filterVerdict === 'all'
+      return st.filterUnmatchedOnly && !st.consensusOnly && !st.filterSeverityOnly && st.filterType === 'all' && st.filterVerdict === 'all'
         ? '선택한 실행에는 위치 미지정 지적이 없습니다.' : '선택한 필터 조건에 맞는 지적이 없습니다.';
     }
     function renderVisibleFindings(pairs, segments, openKeys){
-      const filtered = st.filterUnmatchedOnly || st.consensusOnly || st.filterVerdict !== 'all';
+      const filtered = st.filterUnmatchedOnly || st.consensusOnly || st.filterSeverityOnly || st.filterType !== 'all' || st.filterVerdict !== 'all';
       for(const pair of pairs){
         if(!pair.entries.length && !filtered) nodes.findingsList.append(emptyRunCard(pair.run, pair.runNumber));
         for(const entry of pair.entries.filter(findingVisible)) appendVisibleEntry(entry, pair, segments, openKeys);
@@ -3012,13 +3061,17 @@
       nodes.verdictMeta.textContent = '';
       nodes.verdictMeta.hidden = true;
     }
+    function verifyPassLabel(verifyPass, fallback){
+      const count = (verifyPass.applied ? verifyPass.pass2Count : verifyPass.pass1Count) ?? fallback;
+      if(verifyPass.applied && Number.isInteger(verifyPass.pass1Count) && verifyPass.pass1Count !== count){
+        return '1차 ' + verifyPass.pass1Count + '건 → 2차 검증 후 ' + count + '건';
+      }
+      return (verifyPass.applied ? '2차 검증 후 ' : '1차 결과 ') + count + '건';
+    }
     function resultMeta(run, allRuns){
       const parts = [];
       const { verifyPass, visual } = run.coverage || {};
-      if(verifyPass){
-        const count = verifyPass.applied ? verifyPass.pass2Count : verifyPass.pass1Count;
-        parts.push((verifyPass.applied ? '2차 검증 후 ' : '1차 결과 ') + (count ?? run.findings.length) + '건');
-      }
+      if(verifyPass) parts.push(verifyPassLabel(verifyPass, run.findings.length));
       if(visual?.attached > 0) parts.push('이미지 ' + visual.attached + '장 함께 검토');
       else if(visual?.skippedReason === 'provider_text_only' || (run.sourceKind === 'hosted' && isLocalGeminiModel(run.model, st.capabilities))) parts.push('텍스트 전용 모델');
       if(allRuns.length > 1){
@@ -3036,7 +3089,7 @@
       const runNumber = focusIdx + 1;
       const published = publishedSummary(run);
       const grading = published || root.FalsifyW8Grading?.summary(run, d.ls);
-      const view = summarizeRunTicket(run, runNumber, grading);
+      const view = summarizeRunTicket(run, runNumber, grading, published);
       if(published) view.sub += ' · 회수율 ' + published.strictRecall + '% (부분 환산 ' + published.weightedRecall + '%) · 채점 ' + published.model;
       const unmatched = run.findings.filter(f => f.pageIndex === null).length;
       nodes.ticketSection.hidden = false;
@@ -3110,12 +3163,22 @@
       const available = Boolean(meta?.available && meta.fileHash === st.artifact?.sha256);
       const scorable = Boolean(available && run && root.FalsifyW8Grading?.canScore?.(run));
       const label = available ? meta.week + ' (' + meta.defectCount + '건)' : '';
+      const key = run && gradeKey(run);
+      const busy = key === st.gradeBusyKey;
       nodes.gradeBtn.hidden = !scorable;
-      nodes.gradeBtn.disabled = st.gradeBusy;
-      nodes.gradeBtn.textContent = st.gradeBusy ? 'AI 채점 중…' : scorable && st.publishedGrades.has(gradeKey(run)) ? '다시 채점' : 'AI 채점 · ' + label;
+      nodes.gradeBtn.disabled = !!st.gradeBusyKey;
+      nodes.gradeBtn.textContent = busy ? 'AI 채점 중…' : st.publishedGrades.has(key) ? '다시 채점' : 'AI 채점 · ' + label;
       nodes.gradeBadge.hidden = !available || scorable;
       nodes.gradeBadge.textContent = '공개 정답지 있음 · ' + label;
-      nodes.gradeStatus.textContent = available ? st.gradeError : '';
+      clearNode(nodes.gradeStatus);
+      if(!scorable || busy) return;
+      if(st.gradeError?.key === key){
+        nodes.gradeStatus.textContent = st.gradeError.message;
+        return;
+      }
+      const g = publishedSummary(run);
+      if(g) nodes.gradeStatus.append(createEl(d.doc, 'span', { className: 'w8-grade-summary',
+        textContent: '채점 완료 · 적중 ' + g.detected + ' · 부분 ' + g.partial + ' · 놓침 ' + g.missed + ' (회수율 ' + g.strictRecall + '%)' }));
     }
     async function gradeActiveRun(){
       const run = activeCompletedRun(currentRunsRaw(st.artifact.sha256));
@@ -3123,23 +3186,32 @@
         .filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected')
         .map(({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }) =>
           ({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }));
-      st.gradeBusy = true;
-      st.gradeError = '';
+      const key = gradeKey(run);
+      st.gradeBusyKey = key;
+      st.gradeError = null;
       renderResults();
+      let published;
       try{
-        st.publishedGrades.set(gradeKey(run), await d.teamFn().gradeWithPublishedKey(run.fileHash, findings, teamPromptBaseOpts()));
+        published = await d.teamFn().gradeWithPublishedKey(run.fileHash, findings, teamPromptBaseOpts());
+        st.publishedGrades.set(key, published);
       }catch(err){
-        if(st.artifact?.sha256 === run.fileHash) st.gradeError = err?.status === 401 || err?.status === 403 || err?.code === 'auth_required' ? '팀 로그인 후 AI 채점을 사용할 수 있어요.'
+        const message = err?.status === 401 || err?.status === 403 || err?.code === 'auth_required' ? '팀 로그인 후 AI 채점을 사용할 수 있어요.'
           : err?.status === 404 || err?.code === 'not_found' ? '이 논문에 공개된 정답지가 없습니다.'
           : 'AI 채점 요청이 실패했습니다. 잠시 후 다시 눌러 주세요.';
+        if(st.artifact?.sha256 === run.fileHash) st.gradeError = { key, message };
       }
-      st.gradeBusy = false;
-      if(!st.destroyed) renderResults();
+      st.gradeBusyKey = '';
+      if(st.destroyed) return;
+      renderResults();
+      if(!published || nodes.editResults.hidden) return;
+      const active = activeCompletedRun(currentRunsRaw());
+      if(active && gradeKey(active) === key) nodes.editResults.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
     function renderEditResults(run){
       if(!nodes.editResults) return;
       renderGradeControls(run);
       const published = run && st.publishedGrades.get(gradeKey(run));
+      nodes.editResults.setAttribute('aria-label', published ? '공개 정답지 채점 결과' : '내가 심은 결함');
       if(published){
         root.FalsifyW8Grading.renderPublishedCards(nodes.editResults, run, published, d.ls);
         return;
@@ -3254,6 +3326,8 @@
     /* ---------- refresh & lifecycle ---------- */
     function resetForNewArtifact(nextArt, preserveCopyEpoch){
       st.filterRunId = 'all';
+      st.filterType = 'all';
+      st.filterSeverityOnly = false;
       st.filterUnmatchedOnly = false;
       st.filterVerdict = 'all';
       st.compactFindings = false;
@@ -3264,7 +3338,7 @@
       st.copyStatus = '';
       st.copyingLink = false;
       st.lastTerminalState = '';
-      st.gradeError = '';
+      st.gradeError = null;
       st.answerKeyMeta = null;
       void refreshAnswerKeyMeta(nextArt?.sha256);
       if(!preserveCopyEpoch) st.copyEpoch++;

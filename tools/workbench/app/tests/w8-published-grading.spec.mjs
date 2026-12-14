@@ -291,6 +291,60 @@ test('w8-blue: the answer key badge follows the open PDF and team connection, an
   assert.equal(h.badge().hidden, true);
 });
 
+test('published grades stay with the requested paper and run, including late responses and failed retries', async t => {
+  const runs = ['run-1', 'run-2'].map(id => ({ id, fileHash: HASH, status: 'ok', detector: '내 AI', findings: FINDINGS }));
+  const h = blueHarness({ runs });
+  t.after(() => h.handle.destroy());
+  h.team.connected = true;
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-' + id);
+  const select = n => q('run-filters').find(node => node.tagName === 'BUTTON' && node.textContent.startsWith('#' + n + ' ')).click();
+  const cards = q('edit-results'), scrolls = [];
+  cards.scrollIntoView = options => scrolls.push({ ...options });
+  h.btn().click();
+  await tick();
+  assert.deepEqual(scrolls, [{ behavior: 'smooth', block: 'start' }]);
+  assert.equal(cards.getAttribute('aria-label'), '공개 정답지 채점 결과');
+  const summary = '채점 완료 · 적중 1 · 부분 1 · 놓침 1 (회수율 33%)';
+  assert.equal(h.status().textContent, summary);
+  assert.equal(h.status().children[0].className, 'w8-grade-summary');
+  let resolve, reject;
+  h.team.grade = () => new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  select(1);
+  assert.equal(cards.getAttribute('aria-label'), '내가 심은 결함');
+  assert.equal(h.status().textContent, '');
+  h.btn().click();
+  select(2);
+  assert.equal(h.btn().textContent, '다시 채점');
+  assert.equal(h.status().textContent, summary);
+  reject(new Error('network'));
+  await tick();
+  assert.equal(h.status().textContent, summary);
+  select(1);
+  assert.match(h.status().textContent, /실패/);
+  h.btn().click();
+  select(2);
+  resolve(published());
+  await tick();
+  assert.equal(scrolls.length, 1);
+  h.btn().click();
+  assert.equal(h.status().textContent, '');
+  reject(new Error('network'));
+  await tick();
+  assert.match(h.status().textContent, /실패/);
+  assert.equal(h.status().children.length, 0);
+  assert.equal(cards.hidden, false);
+  assert.equal(scrolls.length, 1);
+  h.btn().click();
+  h.setArtifact({ file: { name: 'other.pdf', size: 8, type: 'application/pdf' }, sha256: HASH_2, revision: 'rev-2' });
+  await h.handle.refresh();
+  resolve(published());
+  await tick();
+  assert.equal(h.status().textContent, '');
+  assert.equal(cards.hidden, true);
+  assert.equal(scrolls.length, 1);
+});
+
 test('w8-blue: AI 채점 sends reviewable findings, shows published cards and ticket, reports failures, and keeps the key out of BLUE requests', async t => {
   let postedJob = null;
   const h = blueHarness({
@@ -313,6 +367,8 @@ test('w8-blue: AI 채점 sends reviewable findings, shows published cards and ti
   assert.equal(h.btn().hidden, false);
   assert.equal(h.btn().textContent, 'AI 채점 · W8 (3건)');
   assert.equal(h.badge().hidden, true);
+  let scrolls = 0;
+  h.host.querySelector('#w8-blue-edit-results').scrollIntoView = () => scrolls++;
 
   const failures = [
     [Object.assign(new Error('x'), { status: 401 }), '팀 로그인 후 AI 채점을 사용할 수 있어요.'],
@@ -358,6 +414,32 @@ test('w8-blue: AI 채점 sends reviewable findings, shows published cards and ti
   cards.findAll(n => n.tagName === 'SELECT')[2].value = 'detected';
   cards.findAll(n => n.tagName === 'SELECT')[2].dispatchEvent(new Event('change'));
   assert.match(h.host.querySelector('#w8-blue-ticket-metric').textContent, /적중 2 · 부분 1 · 놓침 0/);
+  assert.equal(h.status().textContent, '채점 완료 · 적중 2 · 부분 1 · 놓침 0 (회수율 67%)');
+  function checkTicket(state, kind, word, latin, headline){
+    const q = id => h.host.querySelector('#w8-blue-' + id);
+    assert.equal(q('ticket').getAttribute('data-state'), state);
+    assert.equal(q('live').getAttribute('data-state'), state);
+    assert.equal(q('stamp').className, 'booth-stamp ' + kind);
+    assert.equal(q('stamp-word').textContent, word);
+    assert.equal(q('stamp-latin').textContent, latin);
+    assert.equal(q('verdict-title').textContent, headline);
+  }
+  function decide(index, verdict){
+    const select = cards.findAll(n => n.tagName === 'SELECT')[index];
+    select.value = verdict;
+    select.dispatchEvent(new Event('change'));
+  }
+  checkTicket('partial', 'pass wide', '환산 83%', 'RECALL', '정답 3건 중 2건 적중 · 부분 1건');
+  decide(1, 'detected');
+  checkTicket('caught', 'pass wide', '전부 적중', '100%', '정답 3개를 모두 찾아냈어요');
+  decide(0, 'missed');
+  checkTicket('partial', 'pass wide', '환산 67%', 'RECALL', '정답 3건 중 2건 적중');
+  decide(1, 'missed');
+  decide(2, 'partial');
+  checkTicket('partial', 'pass wide', '환산 17%', 'RECALL', '정답 3건 중 0건 적중 · 부분 1건');
+  decide(2, 'missed');
+  checkTicket('missed', 'void', '미적중', '0%', '정답 3건을 찾지 못했어요');
+  assert.equal(scrolls, 1);
 
   // Neither the hosted BLUE job nor the copied prompt carries the answer key or its grading.
   const leak = /KEY_|W8-D1-1|answerKey|excludedMatches|검산 불일치|defectCount/;

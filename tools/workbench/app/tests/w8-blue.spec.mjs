@@ -1137,6 +1137,25 @@ async function blueOptionsHarness(options = {}){
   return { h, q, submit };
 }
 
+test('hosted launcher explains an empty prompt only when ready and restores the current status', async () => {
+  const { q } = await blueOptionsHarness();
+  assert.equal(q('launcher-summary').textContent, '다시 검수 · 내장 BLUE');
+  q('tab-external').click();
+  assert.equal(q('launcher-summary').textContent, '다시 검수 · 내 AI');
+  q('tab-hosted').click();
+  const ready = q('hosted-status').textContent;
+  typeInto(q('prompt-text'), '  \n ');
+  assert.equal(q('hosted-run').disabled, true);
+  assert.equal(q('hosted-status').textContent, '검수 지시문이 비어 있습니다. 프롬프트를 입력하거나 프리셋을 선택하세요.');
+  typeInto(q('prompt-text'), '검수');
+  assert.equal(q('hosted-run').disabled, false);
+  assert.equal(q('hosted-status').textContent, ready);
+  const noPdf = await blueOptionsHarness({ artifact: null });
+  typeInto(noPdf.q('prompt-text'), ' ');
+  assert.doesNotMatch(noPdf.q('hosted-status').textContent, /검수 지시문/);
+  assert.equal(noPdf.q('hosted-run').disabled, true);
+});
+
 test('v8 hosted options follow Claude, OpenAI and Gemini, and unanswered retries compare the effective payload', async () => {
   const { q, submit } = await blueOptionsHarness();
   const model = q('hosted-model'), visual = q('hosted-visual'), note = q('hosted-gemini-note');
@@ -1152,6 +1171,8 @@ test('v8 hosted options follow Claude, OpenAI and Gemini, and unanswered retries
   change(q('hosted-two-pass'), true);
   for(const name of ['gemini-test', 'local-model']){
     change(model, name);
+    assert.equal(q('hosted-advanced').children[0].textContent, '모델 · 예산 · 검토 옵션 · ' + name);
+    assert.ok(note.textContent.endsWith('.'));
     assert.equal(visual.disabled, true);
     assert.equal(visual.checked, false);
     assert.equal(note.hidden, false);
@@ -1193,6 +1214,7 @@ test('only direct P2 selection opts in, and only external copy adds the ledger a
   assert.match(p2.prompt, /Crossref 404는 미검색/);
   assert.doesNotMatch(p2.prompt, /candidateLedger|맞음/);
   change(oracle, false);
+  assert.equal(q('hosted-p2-oracle-warn').hidden, false);
   typeInto(q('condition'), 'P2');
   q('tab-external').click();
   q('copy-prompt').click();
@@ -1206,14 +1228,17 @@ test('only direct P2 selection opts in, and only external copy adds the ledger a
   assert.notEqual(off.idempotencyKey, p2.idempotencyKey);
   assert.deepEqual(await submit(), off);
   change(oracle, true);
+  assert.equal(q('hosted-p2-oracle-warn').hidden, true);
   change(preset, 'preset:p0');
   assert.equal(oracle.checked, false);
   assert.equal(note.hidden, true);
   for(let i = 0; i < 2; i++){
     change(preset, 'preset:p2');
     change(preset, 'team-prompt:att8');
+    assert.equal(q('hosted-run').textContent, i ? '내장 BLUE 실행' : '프롬프트 불러오는 중…');
     assert.equal(oracle.checked, false);
     await tick(5);
+    assert.equal(q('hosted-run').textContent, '내장 BLUE 실행');
     const body = await submit();
     assert.equal(body.externalOracle, false);
     assert.equal(body.prompt, 'SYNTHETIC_TEAM_BODY');
@@ -1230,6 +1255,10 @@ test('restored presets use v8 without restoring consent, while custom and saved 
     });
     const { q, submit } = await blueOptionsHarness({ ls });
     assert.equal(q('prompt-select').value, source);
+    const warn = q('hosted-p2-oracle-warn');
+    assert.equal(warn.hidden, source !== 'preset:p2');
+    assert.equal(warn.textContent, 'P2 외부 조회가 꺼져 있습니다. 검토 옵션에서 오라클을 켜세요.');
+    assert.equal(warn.parent.children[warn.parent.children.indexOf(warn) - 1], q('hosted-send-note'));
     assert.equal(q('hosted-external-oracle').checked, false);
     const body = await submit();
     assert.equal(body.externalOracle, false);
@@ -2022,10 +2051,19 @@ test('BLUE results: 맞음 badge and counts, verdict chips, Korean labels, evide
   // Each evidence quote gets its own 원문에서 보기 that locates that quote.
   const locateButtons = k1.findAll(n => n.tagName === 'BUTTON' && n.textContent === '원문에서 보기');
   assert.equal(locateButtons.length, 3, 'two evidence buttons plus the finding button');
+  const action = locateButtons[0].parent;
+  assert.equal(action.parent, k1);
+  assert.equal(k1.children[k1.children.indexOf(action) - 1].tagName, 'BLOCKQUOTE');
+  assert.ok(hasClass(action, 'w8-finding-actions'));
   locateButtons[0].click();
+  assert.deepEqual({ ...located.at(-1) }, { quote: '10/40 (35.0%)', page: 1, pageIndex: 0, label: 'Results' });
+  locateButtons[1].click();
   assert.equal(located.at(-1).quote, 'Table 1 reports mean age 62.4 years');
   assert.ok(Number.isInteger(located.at(-1).pageIndex));
   assert.equal(located.at(-1).label, 'Results');
+  assert.equal(located.at(-1).pageIndex, 0);
+  locateButtons[2].click();
+  assert.deepEqual({ ...located.at(-1) }, { quote: 'Primary endpoint p = 0.04.', page: 1, pageIndex: 0, label: 'Results' });
 
   // Dynamic fields carry deterministic names (no id) and the simplified page label.
   const runId = h.handle.runs()[1].id;
@@ -2050,6 +2088,21 @@ function savedBlueRuns(...runs){
 
 const buttonNamed = (root, text) => root.find(n => n.tagName === 'BUTTON' && n.textContent === text);
 const hasClass = (node, name) => node.className.split(/\s+/).includes(name);
+
+test('without a quote, the main locate button stays after the rationale and outside evidence', async () => {
+  const ls = savedBlueRuns([
+    { id: 'page', pageIndex: 0, rationale: 'Check this page', evidence: [{ quote: 'Evidence' }] },
+    { id: 'label', locationLabel: 'Appendix' }
+  ]);
+  const { handle, host } = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await handle.ready;
+  const [page, label] = host.querySelector('#w8-blue-findings-list').children;
+  const row = buttonNamed(page, '원문에서 보기').parent;
+  const index = page.children.indexOf(row);
+  assert.equal(page.children[index - 1].textContent, 'Check this page');
+  assert.ok(hasClass(page.children[index + 1], 'booth-edit-evidence'));
+  assert.equal(buttonNamed(label, '원문에서 보기').parent.parent, label);
+});
 
 test('hosted trust metadata survives reload, while older runs retain their original metadata', async () => {
   const ls = savedBlueRuns([{ id: 'legacy', pageIndex: 0, quote: 'old quote' }]);
@@ -2100,6 +2153,46 @@ test('hosted trust metadata survives reload, while older runs retain their origi
   assert.ok(!panel.find(n => hasClass(n, 'w8-blue-sensor-box')));
 });
 
+test('hosted completion scrolls to the latest ticket and preserves all ten comparison cards or a single run', async () => {
+  let jobs = 0;
+  const h = createHarness({ ls: savedBlueRuns(FIVE_FINDINGS), routes: rec => {
+    if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
+    if(rec.path === '/v1/ai/uploads') return { status: 200, body: { upload: { id: UPLOAD_UUID, sha256: PDF_V1_SHA, bytes: PDF_V1_BYTES.length } } };
+    if(rec.path === '/v1/ai/jobs') return { status: 200, body: { job: { id: 'job-' + ++jobs, state: 'completed', role: 'blue',
+      result: { status: 'ok', findings: FIVE_FINDINGS } } } };
+    return { status: 404 };
+  } });
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-' + id);
+  const scrolls = [];
+  q('ticket-section').scrollIntoView = opts => scrolls.push({ ...opts });
+  for(const n of [2, 3]){
+    const saved = new Promise(resolve => h.doc.addEventListener('falsify:w8-runs-change', resolve, { once: true }));
+    q('hosted-run').click();
+    await saved;
+    await tick(0);
+    assert.equal(q('ticket-code').textContent, '#' + n);
+    assert.equal(q('findings-list').children.length, n === 2 ? 10 : 5);
+    assert.equal(scrolls.length, n - 1);
+    assert.deepEqual(scrolls.at(-1), { behavior: 'smooth', block: 'start' });
+    q('run-filters').find(node => node.tagName === 'BUTTON' && node.textContent.startsWith('#1 ')).click();
+  }
+});
+
+test('hosted progress omits generic phases, translates review and reread, and retains new phases', async () => {
+  for(const [phase, suffix] of [['queued', ''], ['running', ''], ['reviewing', ' · 1차 원문 검토 중'], ['reread', ' · 심층 재독 중'], ['future', ' · future']]){
+    const schema = W8Blue.PENDING_STORE_KEY;
+    const jobs = [{ id: 'pending', jobId: 'checking', fileHash: PDF_V1_SHA, apiBase: 'https://api.falsify.test' }];
+    const ls = makeStorage({ [schema]: JSON.stringify({ schema, jobs }) });
+    const state = phase === 'queued' ? 'queued' : 'running';
+    const h = createHarness({ ls, routes: rec => rec.path === '/v1/ai/capabilities' ? { status: 200, body: CAPS }
+      : { status: 200, body: { job: { id: 'checking', role: 'blue', state, progress: { phase } } } } });
+    await h.handle.ready;
+    assert.equal(h.host.querySelector('#w8-blue-hosted-status').textContent, '내장 BLUE ' + (state === 'queued' ? '대기 중' : '검수 중') + suffix);
+    h.handle.destroy();
+  }
+});
+
 test('verifying progress appears on the hosted status and the active ticket', async () => {
   const schema = 'falsify.w8-blue.pending.v1';
   const pending = { id: 'pending', jobId: 'checking', fileHash: PDF_V1_SHA, apiBase: 'https://api.falsify.test' };
@@ -2145,9 +2238,63 @@ test('oracle summary keeps only five fields and displays zero signals, timeout a
   assert.equal(card().open, true);
   assert.match(card().textContent, /신호 0건.*외부 조회 7편.*불일치 0건.*철회 0건.*일부 시간 초과/);
   assert.match(meta.textContent, /2차 검증 후 0건 · 이미지 3장 함께 검토/);
+  assert.match(meta.textContent, /^1차 2건 → 2차 검증 후 0건/);
   host.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#1 ')).click();
   assert.match(card().textContent, /D4-2 1건/);
   assert.match(meta.textContent, /1차 결과 1건 · 텍스트 전용 모델/);
+});
+
+test('verification totals show changes including zero and fall back to the finding count', async () => {
+  const schema = W8Blue.RUNS_STORE_KEY;
+  const runs = [[0, 0], [0, 1], [2, undefined], [undefined, 1]].map(([pass1Count, pass2Count], i) => ({
+    id: 'verify-' + i, fileHash: PDF_V1_SHA, findings: i ? [FIVE_FINDINGS[0]] : [],
+    coverage: { verifyPass: { applied: true, pass1Count, pass2Count } }
+  }));
+  const ls = makeStorage({ [schema]: JSON.stringify({ schema, runs }) });
+  const { host, handle } = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await handle.ready;
+  const expected = ['2차 검증 후 0건', '1차 0건 → 2차 검증 후 1건', '1차 2건 → 2차 검증 후 1건', '2차 검증 후 1건'];
+  expected.forEach((label, i) => {
+    host.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#' + (i + 1) + ' ')).click();
+    assert.equal(host.querySelector('#w8-blue-verdict-meta').textContent.split(' · ')[0], label);
+  });
+});
+
+test('type and severity chips use unfiltered counts, intersect with conditions and reset on run changes', async () => {
+  const severity = '결론이 바뀌는 불일치';
+  const one = { id: 'a', quote: 'shared', pageIndex: 0, findingType: 'D1', verdictLabel: '아님' };
+  const ls = savedBlueRuns([one], [
+    { ...one, id: 'b', severity },
+    { ...one, id: 'c', quote: 'different', findingType: 'numerical_mismatch', severity, verdictLabel: '맞음' },
+    { id: 'd', findingType: '수치 불일치', pageIndex: null, verdictLabel: '확인필요' },
+    { id: 'e', findingType: '  ', pageIndex: 1, verdictLabel: '아님' }
+  ], []);
+  const { host, handle } = createHarness({ ls, config: { hostedAi: { enabled: false } } });
+  await handle.ready;
+  const bar = host.querySelector('#w8-blue-run-filters');
+  const list = host.querySelector('#w8-blue-findings-list');
+  const click = text => buttonNamed(bar, text).click();
+  const labels = () => bar.findAll(n => n.tagName === 'BUTTON').map(n => n.textContent);
+  assert.deepEqual(bar.children.map(n => n.getAttribute('aria-label')), ['실행', '유형', '필터']);
+  assert.deepEqual(labels().slice(4), ['D1 (2)', '수치 불일치 (2)', '위치 미지정만 (1)', '합의만 (2)', severity + '만 (2)', '전체', '아님 (3)', '확인필요 (1)', '맞음 (1)']);
+  click('수치 불일치 (2)');
+  assert.equal(list.children.length, 2);
+  click(severity + '만 (2)');
+  assert.equal(list.children[0].getAttribute('data-finding-id'), 'c');
+  assert.deepEqual(labels().slice(-3), ['아님 (0)', '확인필요 (0)', '맞음 (1)']);
+  click('위치 미지정만 (1)');
+  assert.equal(list.textContent, '선택한 필터 조건에 맞는 지적이 없습니다.');
+  click('위치 미지정만 (1)');
+  click('수치 불일치 (2)');
+  click('합의만 (2)');
+  assert.deepEqual(list.children.map(n => n.getAttribute('data-finding-id')), ['b']);
+  click('합의만 (2)');
+  click('수치 불일치 (2)');
+  click(labels().find(t => t.startsWith('#1 ')));
+  assert.equal(list.children[0].getAttribute('data-finding-id'), 'a');
+  assert.deepEqual(bar.children.map(n => n.getAttribute('aria-label')), ['실행', '필터']);
+  click('전체 실행 (3)');
+  assert.equal(list.children.length, 6);
 });
 
 test('consensus requires a folded quote, page and verdict shared by distinct runs', async () => {
