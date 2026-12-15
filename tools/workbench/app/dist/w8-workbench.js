@@ -144,6 +144,113 @@
     };
   }
 
+  function mountLivePreview(paper, status) {
+    const PENDING = '미리보기 반영 중…';
+    let seq = 0, timer = 0, renderTask = null;
+    let cached = {sha: '', task: null, promise: null};
+    const stagePage = () => byId('paper-before-stage')?.querySelector('.paper-page') || null;
+    const clearNote = () => { if (status.textContent === PENDING) status.textContent = ''; };
+    function clearCanvas() {
+      try { renderTask?.cancel(); } catch {}
+      renderTask = null;
+      const pageEl = stagePage();
+      if (!pageEl) return;
+      pageEl.classList.remove('w8-live-ready');
+      for (const old of pageEl.querySelectorAll(':scope > canvas.w8-live-canvas')) { old.width = 0; old.height = 0; old.remove(); }
+    }
+    function dropDoc() {
+      const task = cached.task;
+      cached = {sha: '', task: null, promise: null};
+      if (task) Promise.resolve().then(() => task.destroy()).catch(() => {});
+    }
+    function openDoc(art) {
+      if (cached.sha === art.sha256 && cached.promise) return cached.promise;
+      dropDoc();
+      const preview = window.FalsifyPreview;
+      const entry = {sha: art.sha256, task: null, promise: null};
+      entry.promise = (async () => {
+        try {
+          const [lib, buf] = await Promise.all([preview.defaultImport(), art.file.arrayBuffer()]);
+          if (cached !== entry) return null;
+          const params = preview.pdfParams(new Uint8Array(buf), document.baseURI);
+          const worker = preview.sharedWorker?.(lib, document.baseURI);
+          if (worker) params.worker = worker;
+          entry.task = lib.getDocument(params);
+          const doc = await entry.task.promise;
+          if (cached !== entry) { Promise.resolve().then(() => entry.task.destroy()).catch(() => {}); return null; }
+          return doc;
+        } catch (err) {
+          if (cached === entry) cached = {sha: '', task: null, promise: null};
+          throw err;
+        }
+      })();
+      cached = entry;
+      return entry.promise;
+    }
+    async function renderPage(doc, pageNum, token) {
+      const pageEl = stagePage();
+      const base = pageEl?.querySelector(':scope > canvas.paper-canvas');
+      if (!pageEl || !base || pageNum > doc.numPages) return;
+      const pdfPage = await doc.getPage(pageNum);
+      try {
+        if (token !== seq || !pageEl.isConnected) return;
+        const canvas = document.createElement('canvas');
+        canvas.className = 'w8-live-canvas';
+        canvas.setAttribute('aria-hidden', 'true');
+        canvas.width = base.width;
+        canvas.height = base.height;
+        canvas.style.width = base.style.width;
+        canvas.style.height = base.style.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        const scale = base.width / pdfPage.getViewport({scale: 1}).width;
+        renderTask = pdfPage.render({canvasContext: ctx, canvas, viewport: pdfPage.getViewport({scale})});
+        await renderTask.promise;
+        renderTask = null;
+        if (token !== seq || !pageEl.isConnected) { canvas.width = 0; canvas.height = 0; return; }
+        clearCanvas();
+        base.after(canvas);
+        pageEl.classList.add('w8-live-ready');
+      } finally { pdfPage.cleanup?.(); }
+    }
+    function targetState() {
+      const st = paper.state();
+      if (!st.ready || !st.hasEdits) { dropDoc(); clearCanvas(); clearNote(); return null; }
+      const here = Array.isArray(st.edits) && st.edits.some(e => e.pageIndex === st.page - 1);
+      if (!here || !window.FalsifyPreview?.defaultImport) { clearCanvas(); clearNote(); return null; }
+      return st;
+    }
+    function showPaintError(err) {
+      if (!err?.code || err.code === 'aborted' || err.code === 'source_changed') return;
+      if (err.name !== 'RenderingCancelledException') status.textContent = err.message || '';
+    }
+    async function paint(token) {
+      const st = targetState();
+      if (!st) return;
+      if (st.artifact?.sha256 !== cached.sha && !status.textContent) status.textContent = PENDING;
+      try {
+        const art = await paper.artifact();
+        if (token !== seq) return;
+        const doc = await openDoc(art);
+        if (token === seq && doc) await renderPage(doc, st.page, token);
+        if (token === seq) clearNote();
+      } catch (err) {
+        if (token !== seq) return;
+        clearNote();
+        showPaintError(err);
+      }
+    }
+    return {
+      schedule(delay, invalidate) {
+        const token = ++seq;
+        clearTimeout(timer);
+        if (invalidate) { clearCanvas(); status.textContent = ''; }
+        timer = setTimeout(() => void paint(token), delay || 0);
+      },
+      reset() { ++seq; clearTimeout(timer); dropDoc(); clearCanvas(); clearNote(); },
+    };
+  }
+
   function start() {
     const paper = window.FalsifyW8Paper;
     const archive = mountArchive(paper);
@@ -153,6 +260,7 @@
     const fileInput = byId('w8-file');
     const editor = byId('booth-step-edit');
     const review = byId('w8-review');
+    const livePreview = mountLivePreview(paper, status);
     const blueReader = window.FalsifyBlueReader?.mount(document, review, byId('w8-review-main')) || null;
     const blue = window.FalsifyW8Blue;
     const paperSync = window.FalsifyW8PaperSync?.mount({
@@ -325,11 +433,18 @@
       if (event.target.value) void resume(event.target.value);
     });
     document.addEventListener('falsify:w8-paper-change', event => {
-      if (event.detail.reason === 'edit') {
+      const reason = event.detail.reason;
+      if (reason === 'edit') {
         archive.edited();
         paperSync?.edited();
+        livePreview.schedule(120, true);
+      } else if (reason === 'ready' || reason === 'page') {
+        livePreview.schedule(0, !paper.state().hasEdits);
       }
       byId('w8-download').textContent = paper.state().hasEdits ? '수정본 PDF 다운로드' : 'PDF 다운로드';
+    });
+    document.addEventListener('falsify:paper-workspace-page', () => {
+      if (paper.state().hasEdits) livePreview.schedule(0, false);
     });
     const search = window.FalsifyW8Search.mount(byId('w8-search'), (load, item) => {
       if (opening) return;
@@ -389,6 +504,7 @@
     byId('w8-edit-tab').addEventListener('click', () => showReview(false));
     byId('w8-review-tab').addEventListener('click', () => showReview(true));
     function choosePaper() {
+      livePreview.reset();
       history.replaceState({...history.state, w8Paper: null}, '', location.hash === '#red' ? location.pathname + location.search : location.href);
       renderRecent();
       showStep('pick');

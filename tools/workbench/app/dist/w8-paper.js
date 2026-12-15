@@ -231,6 +231,7 @@
 
   function canonicalSpecKey(sourceSha256, boothEdits, wsEdits) {
     return JSON.stringify({
+      v: 'p15',
       h: sourceSha256,
       b: boothEdits.map(normBoothEdit),
       w: wsEdits.map(normWsEdit),

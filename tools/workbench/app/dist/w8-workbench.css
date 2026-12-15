@@ -324,3 +324,5 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
   #w8-review[data-blue-layout="split"] #w8-blue-ticket::before, #w8-review[data-blue-layout="split"] #w8-blue-ticket::after { right: 200px; }
   #w8-review[data-blue-layout="split"] #w8-blue-ticket .booth-grid2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.w8-live-canvas { position: absolute; left: 0; top: 0; box-sizing: content-box; border: 1px solid transparent; pointer-events: none; z-index: 0; }
+.paper-page.w8-live-ready > .booth-patch { opacity: 0; }
