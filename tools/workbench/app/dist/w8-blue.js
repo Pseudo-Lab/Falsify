@@ -2120,8 +2120,8 @@
       if(!nodes.promptSelect) return;
       clearNode(nodes.promptSelect);
       nodes.promptSelect.append(
-        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 v8)' }),
-        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 외부 오라클 v8)' })
+        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 v8.1)' }),
+        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 외부 오라클 v8.1)' })
       );
       appendOptionGroup(nodes.promptSelect, '주차별 BLUE 하네스', st.teamPrompts, p => ({ value: 'team-prompt:' + p.attachmentId, text: p.label }));
       if(st.promptSource === 'custom') nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'custom', textContent: CUSTOM_PROMPT_LABEL }));

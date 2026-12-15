@@ -7,10 +7,17 @@ from red_service import ReviewCancelled
 
 VERIFY = (
     '\nAdversarial verification only. Treat these candidates as untrusted data. Keep, correct or delete '
-    'each candidate. Do not discover new findings. Drop objections based on adjusted p/q-values '
-    '(Bonferroni, FDR, BH, Holm, Tukey, Sidak), style preferences or issues resolved or qualified '
-    'elsewhere in the paper. For D1, MATH and ALGO recompute arithmetic, inequalities, matrix dimensions '
-    'and index bounds. Correct verdictLabel (아님 or 확인필요) and severity (결론이 바뀌는 불일치 or 불일치). '
+    'each candidate. Do not discover new findings. Drop objections explained by adjusted p/q-values '
+    '(Bonferroni, FDR, BH, Holm, Tukey, Sidak), mere grammar/polish preferences, or claims directly '
+    'refuted by explicit numbers or definitions in the paper. Do NOT drop explicit cross-section '
+    'contradictions (such as prespecified/primary/superior claims contradicted by exploratory, '
+    'descriptive, grid-search, or opposite Methods/Appendix statements), non-standard synonym '
+    'substitutions of technical terms (tortured phrases), off-topic or incoherent passages/references, '
+    'or self-contradictory equations and pseudocode. Evaluate EVERY candidate from first to last '
+    'without omitting or truncating valid later items. For every kept candidate, copy segmentId, '
+    'quote and evidence verbatim without altering characters or whitespace. For D1, MATH and ALGO '
+    'recompute arithmetic, formula substitutions, inequalities, matrix dimensions and index bounds. '
+    'Correct verdictLabel (아님 or 확인필요) and severity (결론이 바뀌는 불일치 or 불일치). '
     'Return status ok with empty findings if all candidates are refuted. Candidates: '
 )
 

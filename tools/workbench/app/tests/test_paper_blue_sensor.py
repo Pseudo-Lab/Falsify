@@ -587,6 +587,30 @@ class ArgumentOutlineSensorTests(unittest.TestCase):
         self.assertEqual(bad.exception.args[0], "invalid_manuscript_date")
         self.assertEqual(calls, [])
 
+    def test_standalone_numbered_refs_wrapped_doi_post_ref_stop_and_doi_priority(self):
+        import paper_evidence_text as pet
+        raw = _line_pdf((
+            "References",
+            "1.",
+            "Alpha A. Web guide https://example.org/policy (2024).",
+            "2.",
+            "Beta B. Wrapped slash https://doi.org/",
+            "10.1000/wrapped-slash (2025).",
+            "3.",
+            "Gamma G. Wrapped hyphen https://doi.org/10.1000/j-example-",
+            "2026-99999-1 (2026).",
+            "Publisher\u2019s note Example Press remains neutral.",
+            "Methods",
+            "4. Not a reference.",
+        ))
+        summary = self.store.prepare(raw, sha(raw))
+        listed = pet.list_references(summary["paperId"], offset=0, limit=20, store=self.store)
+        refs = listed["references"]
+        self.assertEqual([r["index"] for r in refs], [1, 2, 3])
+        self.assertEqual([r["doi"] for r in refs], [None, "10.1000/wrapped-slash", "10.1000/j-example-2026-99999-1"])
+        ordered = sensor._oracle_refs(summary["paperId"], [], self.store, 3)
+        self.assertEqual([r["index"] for r in ordered], [2, 3, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

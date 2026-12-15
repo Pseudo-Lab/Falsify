@@ -166,7 +166,7 @@ def _match_numbered_ref_line(txt, expected):
     if dm:
         cand = int(dm.group(1))
         if 1 <= cand <= 500 and ((expected is None and cand == 1) or cand == expected):
-            return cand, dm.group(2).strip()
+            return cand, (dm.group(2) or "").strip()
     return None, txt
 
 
@@ -177,7 +177,7 @@ def _parse_numbered_with_boxes(ref_lines):
         if num is not None:
             if current is not None:
                 entries.append(current)
-            current = {"index": num, "pageIndex": page_idx, "lines": [(page_idx, bbox, body or txt)]}
+            current = {"index": num, "pageIndex": page_idx, "lines": [(page_idx, bbox, body)] if body else []}
             expected = num + 1
         elif current is not None:
             current["lines"].append((page_idx, bbox, txt))
@@ -977,7 +977,9 @@ def _oracle_refs(paper_id, entries, store, limit):
                  "doi": e["dois"][0] if e["dois"] else None, "year": e["year"]} for e in entries[:200]]
 
     def priority(ref):
-        return not (ref.get("doi") or re.search(r"https?://|www\.|10\.\d{4,9}/", ref["rawText"], re.I))
+        if ref.get("doi") or _VALID_DOI_RE.search(ref["rawText"]):
+            return 0
+        return 1 if re.search(r"https?://|www\.", ref["rawText"], re.I) else 2
 
     return sorted(refs, key=priority)[:limit]
 

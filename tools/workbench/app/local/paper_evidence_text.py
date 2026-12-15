@@ -17,7 +17,12 @@ _REF_HEADING = re.compile(
     re.IGNORECASE,
 )
 _POST_REF_HEADING = re.compile(
-    r'^\s*(?:[A-Z0-9]+(?:\.\d+)*\.?\s+)?(appendix(?:\s+[A-Z0-9]+)?|supplementary\s+(?:material|information|data|tables|figures)|supporting\s+information|부록)\s*:?\s*$',
+    r'^\s*(?:[A-Z0-9]+(?:\.\d+)*\.?\s+)?('
+    r'appendix(?:\s+[A-Z0-9]+)?|supplementary\s+(?:material|information|data|tables|figures)|'
+    r'supporting\s+information|부록|methods?|acknowledgements?|author\s+contributions?|'
+    r'competing\s+interests?|data\s+availability|code\s+availability|funding|'
+    r'ethics\s+declarations?'
+    r')\s*:?\s*$|^\s*publisher[\u2019\']s\s+note\b',
     re.IGNORECASE,
 )
 _SECTION_HINT = re.compile(
@@ -26,7 +31,7 @@ _SECTION_HINT = re.compile(
 )
 _PAGE_NUMBER = re.compile(r'^\s*(?:(?:page|p\.?)\s*)?\d{1,5}(?:\s*(?:/|of)\s*\d{1,5})?\s*$|^\s*[-–—]\s*\d{1,5}\s*[-–—]\s*$', re.IGNORECASE)
 _BRACKET_REF = re.compile(r'^\s*\[(\d{1,4})\]\s*(.*)$')
-_DOT_REF = re.compile(r'^\s*(\d{1,4})[.)]\s+(\S.*)$')
+_DOT_REF = re.compile(r'^\s*(\d{1,4})[.)](?:\s+(\S.*)|\s*)$')
 _AUTHOR_START = re.compile(r'^[A-Z\u00c0-\u024f][A-Za-z\u00c0-\u024f\'\-]+,\s+[A-Z]')
 _DOI = re.compile(r'\b(10\.\d{4,9}/[^\s,;)\]>]+)', re.IGNORECASE)
 _YEAR = re.compile(r'\b(19\d{2}|20\d{2})[a-z]?\b')
@@ -359,7 +364,7 @@ def _parse_numbered_refs(ref_lines):
         if bm:
             num, body = int(bm.group(1)), bm.group(2).strip()
         elif dm:
-            num, body = int(dm.group(1)), dm.group(2).strip()
+            num, body = int(dm.group(1)), (dm.group(2) or '').strip()
             if not (1 <= num <= 500 and (expected is None and num == 1 or num == expected)):
                 num = None
         else:
@@ -405,8 +410,12 @@ def _parse_author_year_refs(ref_lines):
     return entries
 
 
+_WRAPPED_DOI = re.compile(r'((?:https?://(?:dx\.)?doi\.org/|doi:\s*|10\.\d{4,9}/[^\s,;)\]>]*?[/\-]))\s+(\S)', re.IGNORECASE)
+
+
 def _format_ref_entry(entry):
     raw_text = ' '.join(p for p in entry['parts'] if p).strip()
+    raw_text = _WRAPPED_DOI.sub(r'\1\2', raw_text)
     doi, year = _extract_doi_year(raw_text)
     return {
         'index': entry['index'],
