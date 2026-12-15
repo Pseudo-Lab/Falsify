@@ -19,6 +19,15 @@
   const DEFAULT_ISSUE = 'FLS-18';
   const AUTH_HOSTS = new Set(['auth.atlassian.com', 'login.atlassian.com', 'falsify.atlassian.net']);
   const SESSION_HEADER = 'x-falsify-confluence-session';
+  const CONNECTION_GEN_KEY = 'falsify.w8-connection-gen.v1';
+  const JOB_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+  const AI_ROUTES = [
+    ['GET', /^\/v1\/ai\/capabilities$/],
+    ['POST', /^\/v1\/ai\/uploads$/],
+    ['POST', /^\/v1\/ai\/jobs$/],
+    ['GET', new RegExp('^/v1/ai/jobs/' + JOB_ID + '$')],
+    ['POST', new RegExp('^/v1/ai/jobs/' + JOB_ID + '/cancel$')],
+  ];
   const AUTH_MS = 15000;
   const READ_MS = 30000;
   const SUBMIT_MS = 90000;
@@ -114,6 +123,13 @@
 
   function originOf(baseUrl) {
     try { return baseUrl ? new URL(baseUrl).origin : ''; } catch { return ''; }
+  }
+
+  function retryAfterSeconds(raw) {
+    if (!raw) return 0;
+    const value = String(raw).trim();
+    const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
   }
 
   function checkAuthorizeUrl(value) {
@@ -423,7 +439,18 @@
     const base = parseBase(cfg.apiBase);
     const gatewayOrigin = base ? new URL(base).origin : '';
 
-    const state = { session: null, authBase: '', stamp: 0, caps: null, pending: null, busy: false, restored: false };
+    const state = { session: null, authBase: '', stamp: 0, caps: null, pending: null, busy: false, restored: false, connectionGen: readConnectionGen() };
+
+    // A new login or a cleared session starts a new connection; token rotation keeps the same one.
+    // The counter is kept across reloads so a DOE batch resumes only on the connection that submitted it.
+    function readConnectionGen() {
+      try { return Number(storage?.getItem(CONNECTION_GEN_KEY)) || 0; } catch { return 0; }
+    }
+
+    function bumpConnectionGen() {
+      state.connectionGen++;
+      try { storage?.setItem(CONNECTION_GEN_KEY, String(state.connectionGen)); } catch {}
+    }
 
     function readReceipts() {
       try {
@@ -449,12 +476,13 @@
       return readReceipts()[receiptMapKey(participant, issueKey)] || null;
     }
 
-    async function rememberSession(token, expiresAt, stamp, authBaseOverride) {
+    async function rememberSession(token, expiresAt, stamp, authBaseOverride, newConnection = false) {
       if (state.stamp !== stamp || typeof token !== 'string' || !(Date.parse(expiresAt) > Date.now())) return false;
       const savedAuthBase = parseBase(authBaseOverride) || state.authBase || base;
       storage.setItem(SESSION_KEY, JSON.stringify({ session: token, expiresAt, ...(savedAuthBase ? { authBase: savedAuthBase } : {}) }));
       state.session = { token, expiresAt };
       if (savedAuthBase) state.authBase = savedAuthBase;
+      if (newConnection) bumpConnectionGen();
       return true;
     }
 
@@ -479,6 +507,7 @@
       state.session = null;
       state.authBase = '';
       try { storage?.removeItem(SESSION_KEY); storage?.removeItem(CACHE_KEY); } catch {}
+      bumpConnectionGen();
     }
 
     function isConnected() {
@@ -569,6 +598,65 @@
       return parseApiOutcome(res, text, stamp, clearOn401);
     }
 
+    // Hosted AI routes for the batch DOE view. Only the configured AI origin and these five routes
+    // receive the Confluence bearer; rotated sessions apply only to the connection that sent them.
+    function aiRouteAllowed(target, method, path) {
+      const allowedOrigin = originOf(parseBase(deps.allowedAiOrigin || cfg.hostedAi?.apiBase));
+      return !!target && !!allowedOrigin && originOf(target) === allowedOrigin && AI_ROUTES.some(([m, re]) => m === method && re.test(path));
+    }
+
+    function aiBody(path, opts, headers) {
+      if (path === '/v1/ai/uploads') {
+        headers['content-type'] = 'application/pdf';
+        headers['x-falsify-file-name'] = encodeURIComponent(opts.fileName || 'paper.pdf');
+        return opts.body;
+      }
+      if (opts.body === undefined) return undefined;
+      headers['content-type'] = 'application/json';
+      return JSON.stringify(opts.body);
+    }
+
+    async function sendAi(url, init, ms) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), ms);
+      try {
+        const res = await fetcher(url, { ...init, signal: ctl.signal, credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer', mode: 'cors' });
+        return { res, text: await res.text() };
+      } catch {
+        const code = ctl.signal.aborted ? 'timeout' : 'network';
+        throw w8Error(code, koreanFailure({ code }));
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    async function aiRequest(aiBase, path, opts = {}) {
+      const method = opts.method || 'GET';
+      const target = parseBase(aiBase);
+      if (!fetcher || !aiRouteAllowed(target, method, path)) throw w8Error('invalid_ai_route', '허용되지 않은 AI 요청입니다.');
+      const headers = { accept: 'application/json' };
+      const body = aiBody(path, opts, headers);
+      if (opts.auth !== false) {
+        await restoreSession();
+        if (!isConnected()) throw w8Error('auth_required', koreanFailure({ code: 'auth_required' }));
+        headers.authorization = 'Bearer ' + state.session.token;
+      }
+      const sentToken = headers.authorization ? state.session.token : '';
+      const sentGen = state.connectionGen;
+      const { res, text } = await sendAi(target + path, { method, headers, body }, path === '/v1/ai/uploads' ? SUBMIT_MS : READ_MS);
+      const replacement = getHeader(res, SESSION_HEADER);
+      if (replacement && sentToken && state.connectionGen === sentGen && state.session?.token === sentToken) {
+        await rememberSession(replacement, state.session.expiresAt, state.stamp).catch(() => {});
+      }
+      const retryAfterSec = retryAfterSeconds(getHeader(res, 'retry-after'));
+      try {
+        return Object.assign(parseApiOutcome(res, text, state.stamp, false), { retryAfterSec });
+      } catch (err) {
+        err.retryAfterSec = retryAfterSec;
+        throw err;
+      }
+    }
+
     async function capabilities(stamp = state.stamp, baseOverride) {
       const targetBase = parseBase(baseOverride) || base;
       if (!targetBase || !fetcher) {
@@ -627,7 +715,7 @@
           if (!data || data.type !== 'falsify.confluence.session.v1' || data.nonce !== nonce) return;
           if (!validAuthReply(data)) { finish(w8Error('unauthorized', '로그인 응답이 올바르지 않습니다.')); return; }
           try {
-            const saved = await rememberSession(data.session, data.expiresAt, stamp, authBase);
+            const saved = await rememberSession(data.session, data.expiresAt, stamp, authBase, true);
             finish(
               saved ? null : w8Error('storage_error', '연결 정보를 브라우저에 저장하지 못했습니다.'),
               saved ? { connected: true, expiresAt: data.expiresAt, authBase: authBase || base } : null,
@@ -1084,6 +1172,8 @@
       connect,
       disconnect,
       isConnected,
+      aiRequest,
+      connectionGeneration: () => state.connectionGen,
       restoreSession,
       refreshSession,
       listPapers,
@@ -1129,6 +1219,8 @@
     connect: args => instance().connect(args),
     disconnect: () => instance().disconnect(),
     isConnected: () => instance().isConnected(),
+    aiRequest: (aiBase, path, opts) => instance().aiRequest(aiBase, path, opts),
+    connectionGeneration: () => instance().connectionGeneration(),
     restoreSession: () => instance().restoreSession(),
     refreshSession: args => instance().refreshSession(args),
     listPapers: opts => instance().listPapers(opts),

@@ -677,6 +677,17 @@ export function budgetedFetch(fetchImpl, durationMs = 15000) {
 // archive readiness, and it never treats the site cloudId as a user. An unresolved identity is a 401.
 export async function currentUserIdentity(ctx) {
   const session = await bearerSession(ctx);
+  try {
+    return await currentUserOf(ctx, session);
+  } catch (error) {
+    // The refresh above already rotated the refresh token, so the old session is spent. Any later
+    // failure (429, 5xx, network) carries the replacement so the caller can still send it back.
+    if (ctx.refreshed) error.refreshed = ctx.refreshed;
+    throw error;
+  }
+}
+
+async function currentUserOf(ctx, session) {
   const base = cloudBase(session.cloudId);
   const response = await callUpstream(ctx.fetchImpl, `${base}/wiki/rest/api/user/current`, {
     headers: authHeaders(session.accessToken),

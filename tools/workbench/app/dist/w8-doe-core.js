@@ -1,0 +1,636 @@
+/* W8 batch DOE engine: matrix expansion, run metrics, paired main effects, de-identified exports
+   and the batch run queue. No DOM: the page supplies transport, storage and timers. AGPL-3.0-only. */
+(function (root, factory) {
+  'use strict';
+  const api = factory(root);
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root && typeof root === 'object') root.FalsifyW8DoeCore = api;
+})(typeof globalThis === 'object' ? globalThis : this, function (root) {
+  'use strict';
+
+  const STORAGE_KEY = 'falsify.w8.doe.v1';
+  const TERMINAL = ['completed', 'failed', 'cancelled', 'interrupted'];
+  const ACTIVE = ['submitting', 'running', 'cancelling'];
+  const SCORES = { detected: 1, partial: 0.5, missed: 0 };
+  // [run field, label, toggle]. A toggle's baseline is OFF; a model or prompt baseline is its first level.
+  const FACTORS = [
+    ['model', '모델', false], ['promptLabel', '프롬프트', false], ['twoPass', '2단계 검증', true],
+    ['useVisual', '시각 입력', true], ['externalOracle', '외부 오라클', true],
+  ];
+  const METRICS = {
+    weightedRecall: m => m.weightedRecall, strictRecall: m => m.strictRecall,
+    effectivePrecision: m => m.effectivePrecision, unmatched: m => m.U_count,
+  };
+  const POLL_DELAYS = [2000, 3000, 5000, 8000, 12000];
+  const GRADE_SLOTS = 2;
+
+  // The page loads these as globals; Node tests load the sibling files.
+  function sibling(name, file) {
+    return root[name] || (typeof require === 'function' ? require(file) : {});
+  }
+  const onOff = value => (value ? 'ON' : 'OFF');
+  const paperTag = index => 'P' + (index + 1);
+  const toggles = list => (Array.isArray(list) && list.length ? [...new Set(list.map(v => v === true))] : [false]);
+
+  function groupBy(list, keyOf) {
+    const map = new Map();
+    for (const item of list) {
+      const key = keyOf(item);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(item);
+    }
+    return map;
+  }
+
+  /* ---------- matrix ---------- */
+  function runDefaults() {
+    return { state: 'pending', idempotencyKey: '', requestHash: '', jobId: '', uploadId: '', gradeState: 'none',
+      gradeResult: null, gradeError: '', metrics: null, observed: null, error: '', startedAt: 0, completedAt: 0,
+      durationSec: null, usage: null };
+  }
+  function cellKeyOf(cell) {
+    return [cell.model, cell.prompt.id, 'tp' + onOff(cell.twoPass), 'vis' + onOff(cell.useVisual), 'orc' + onOff(cell.externalOracle)].join('|');
+  }
+  function visualLevels(model, levels, caps, notes) {
+    if (sibling('FalsifyW8Blue', './w8-blue.js').supportsVisual(model, caps)) return levels;
+    const kept = levels.filter(v => !v);
+    if (kept.length < levels.length) {
+      notes.push(model + (kept.length ? ': 시각 입력 미지원 — 시각 입력 OFF로만 실행합니다.' : ': 시각 입력 미지원 — 시각 입력 ON만 선택되어 이 모델을 건너뜁니다.'));
+    }
+    return kept;
+  }
+  function matrixCells(spec, caps, notes) {
+    const cells = [];
+    for (const model of new Set(spec.models)) {
+      const visual = visualLevels(model, toggles(spec.useVisualLevels), caps, notes);
+      for (const prompt of spec.prompts) for (const twoPass of toggles(spec.twoPassLevels)) for (const useVisual of visual) {
+        for (const externalOracle of toggles(spec.externalOracleLevels)) cells.push({ model, prompt, twoPass, useVisual, externalOracle });
+      }
+    }
+    return cells;
+  }
+  function planRun(spec, paper, paperIndex, cell, cellKey, repeatIndex, seq) {
+    return {
+      runKey: [spec.batchId, paper.hash, cellKey, repeatIndex].join('|'), batchId: spec.batchId, seq, paperIndex,
+      paperHash: paper.hash, paperLabel: paper.label || paperTag(paperIndex), cellKey, model: cell.model,
+      effort: (spec.effortByModel || {})[cell.model] || '', promptId: cell.prompt.id, promptLabel: cell.prompt.label,
+      promptText: cell.prompt.text, privatePrompt: cell.prompt.privatePrompt === true, twoPass: cell.twoPass,
+      useVisual: cell.useVisual, externalOracle: cell.externalOracle, repeatIndex, maxCalls: spec.maxCalls || 0,
+      ...(paper.hasAnswerKey !== undefined ? { hasAnswerKey: paper.hasAnswerKey } : {}), ...runDefaults(),
+    };
+  }
+  // spec.papers: [{ hash, label }]; spec.prompts: [{ id, label, text, privatePrompt }].
+  function expandMatrix(spec, caps) {
+    if (!Number.isInteger(spec.repeats) || spec.repeats < 1) throw new RangeError('반복 횟수는 1 이상의 정수여야 합니다.');
+    const skippedNotes = [];
+    const cells = matrixCells(spec, caps, skippedNotes);
+    const runs = [], seen = new Set(), cellKeys = new Set(), papers = new Set();
+    spec.papers.forEach((paper, paperIndex) => {
+      for (const cell of cells) {
+        const cellKey = cellKeyOf(cell);
+        // An accidental duplicate (same paper twice, same prompt id twice) is one cell; repeats stay.
+        if (seen.has(paper.hash + '\n' + cellKey)) continue;
+        seen.add(paper.hash + '\n' + cellKey);
+        cellKeys.add(cellKey);
+        papers.add(paper.hash);
+        for (let r = 1; r <= spec.repeats; r++) runs.push(planRun(spec, paper, paperIndex, cell, cellKey, r, runs.length + 1));
+      }
+    });
+    return { runs, skippedNotes, cellCount: cellKeys.size, paperCount: papers.size, totalCount: runs.length };
+  }
+
+  /* ---------- run metrics ---------- */
+  function idSet(list, pick) {
+    return new Set(list.map(pick).filter(id => typeof id === 'string' && id));
+  }
+  function matchedIds(items, F) {
+    const M = new Set();
+    let contradiction = false;
+    for (const item of items) {
+      const ids = (Array.isArray(item.matchedFindingIds) ? item.matchedFindingIds : []).filter(id => F.has(id));
+      ids.forEach(id => M.add(id));
+      if (item.verdict === 'missed' && ids.length) contradiction = true;
+    }
+    return { M, contradiction };
+  }
+  function defectRows(answerKey, items) {
+    const verdicts = new Map(items.map(item => [item.defectId, item.verdict]));
+    return (answerKey?.defects || []).map(defect => {
+      const defectId = defect.defectId || defect.id;
+      const verdict = Object.hasOwn(SCORES, verdicts.get(defectId)) ? verdicts.get(defectId) : 'missed';
+      return {
+        defectId, findingType: defect.findingType || '', difficulty: defect.difficulty ?? null,
+        externalLookupRequired: typeof defect.externalLookupRequired === 'boolean' ? defect.externalLookupRequired : null,
+        verdict, score: SCORES[verdict],
+      };
+    });
+  }
+  function recallOf(byDefect) {
+    const T = byDefect.length;
+    const detected = byDefect.filter(d => d.verdict === 'detected').length;
+    const partial = byDefect.filter(d => d.verdict === 'partial').length;
+    const weightedScore = detected + 0.5 * partial;
+    return { T, detected, partial, missed: T - detected - partial, strictRecall: T ? detected / T : null,
+      weightedScore, weightedRecall: T ? weightedScore / T : null };
+  }
+  // F: unique graded finding ids. M: matched ids in F. E: excluded ids in F that no defect matched.
+  function computeRunMetrics(gradeFindings, answerKey, grading) {
+    const F = idSet(gradeFindings, f => f?.id);
+    const items = Array.isArray(grading?.items) ? grading.items : [];
+    const { M, contradiction } = matchedIds(items, F);
+    const E = idSet(grading?.excludedMatches || [], m => m?.findingId);
+    for (const id of E) if (!F.has(id) || M.has(id)) E.delete(id);
+    const byDefect = defectRows(answerKey, items);
+    const graded = new Set(items.filter(i => Object.hasOwn(SCORES, i.verdict)).map(i => i.defectId));
+    const precDenom = F.size - E.size;
+    return {
+      ...recallOf(byDefect), findingCount: F.size, matchedCount: M.size, excludedCount: E.size, contradiction,
+      effectivePrecision: !contradiction && precDenom > 0 ? M.size / precDenom : null,
+      U_count: contradiction ? null : F.size - M.size - E.size,
+      byDefect, incomplete: !byDefect.length || byDefect.some(d => !graded.has(d.defectId)),
+    };
+  }
+
+  /* ---------- batch summary ---------- */
+  function stat(values) {
+    const xs = values.filter(Number.isFinite);
+    const n = xs.length;
+    if (!n) return { mean: null, sd: null, n: 0 };
+    const mean = xs.reduce((s, x) => s + x, 0) / n;
+    const sumSq = xs.reduce((s, x) => s + (x - mean) ** 2, 0);
+    return { mean, sd: n >= 2 ? Math.sqrt(sumSq / (n - 1)) : null, n };
+  }
+  const scored = run => run.state === 'completed' && run.gradeState === 'graded' && Boolean(run.metrics) && !run.metrics.incomplete;
+  function quality(runs) {
+    const ok = runs.filter(scored);
+    const out = { scoredN: ok.length };
+    for (const [name, pick] of Object.entries(METRICS)) out[name] = stat(ok.map(r => pick(r.metrics)));
+    return out;
+  }
+  function countRuns(runs) {
+    const n = pred => runs.filter(pred).length;
+    const done = r => r.state === 'completed';
+    return {
+      total: runs.length, pending: n(r => r.state === 'pending'), running: n(r => ACTIVE.includes(r.state)),
+      completed: n(done), scored: n(scored), partial: n(r => done(r) && r.gradeState === 'skipped'),
+      failed: n(r => r.state === 'failed'), cancelled: n(r => r.state === 'cancelled'),
+      interrupted: n(r => r.state === 'interrupted'), ungraded: n(r => done(r) && r.gradeState === 'none'),
+      gradeError: n(r => r.gradeState === 'error'), contradictions: n(r => r.metrics?.contradiction === true),
+    };
+  }
+  function cellRows(runs) {
+    return [...groupBy(runs, r => r.cellKey).values()].map(group => {
+      const { cellKey, model, promptLabel, twoPass, useVisual, externalOracle } = group[0];
+      const perPaper = [...groupBy(group, r => r.paperIndex)].map(([paperIndex, list]) =>
+        ({ paperIndex, weightedRecall: stat(list.filter(scored).map(r => r.metrics.weightedRecall)) }));
+      return { cellKey, model, promptLabel, twoPass, useVisual, externalOracle, plannedN: group.length, ...quality(group),
+        durationSec: stat(group.map(r => r.durationSec)), perPaper };
+    });
+  }
+  // Stratum = paper + the other four factors; repeats are averaged inside the stratum first.
+  function strataMeans(runs, field, level) {
+    const others = FACTORS.map(f => f[0]).filter(f => f !== field);
+    const groups = groupBy(runs.filter(r => r[field] === level), r => JSON.stringify([r.paperHash, ...others.map(f => r[f])]));
+    const out = new Map();
+    for (const [key, list] of groups) {
+      const means = {};
+      for (const [name, pick] of Object.entries(METRICS)) means[name] = stat(list.map(r => pick(r.metrics))).mean;
+      out.set(key, { n: list.length, means });
+    }
+    return out;
+  }
+  const diff = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? a - b : null);
+  function compareLevel(runs, field, level, base, toggle) {
+    const a = strataMeans(runs, field, level), b = strataMeans(runs, field, base);
+    const common = [...a.keys()].filter(key => b.has(key));
+    const delta = name => stat(common.map(key => diff(a.get(key).means[name], b.get(key).means[name]))).mean;
+    return {
+      levelLabel: toggle ? onOff(level) : String(level),
+      deltaWeightedRecall: delta('weightedRecall'), deltaStrictRecall: delta('strictRecall'),
+      deltaPrecision: delta('effectivePrecision'), deltaUnmatched: delta('unmatched'),
+      strataCount: common.length, validRunsCount: common.reduce((s, key) => s + a.get(key).n + b.get(key).n, 0),
+    };
+  }
+  function mainEffects(runs) {
+    const ok = runs.filter(scored);
+    return FACTORS.flatMap(([field, factorLabel, toggle]) => {
+      const levels = [...new Set(runs.map(r => r[field]))];
+      if (levels.length < 2) return [];
+      const base = toggle && levels.includes(false) ? false : levels[0];
+      return [{ factor: field, factorLabel, baselineLabel: toggle ? onOff(base) : String(base),
+        comparisons: levels.filter(l => l !== base).map(l => compareLevel(ok, field, l, base, toggle)) }];
+    });
+  }
+  // Denominators are the official answer-key defects; a key without the field adds nothing.
+  function byDefectField(runs, field) {
+    const rows = runs.filter(scored).flatMap(r => r.metrics.byDefect).filter(d => d[field] != null && d[field] !== '');
+    return [...groupBy(rows, d => d[field])].map(([key, list]) => {
+      const detected = list.filter(d => d.verdict === 'detected').length;
+      return { key, n: list.length, detected, partial: list.filter(d => d.verdict === 'partial').length,
+        strictRecall: detected / list.length, weightedRecall: list.reduce((s, d) => s + d.score, 0) / list.length };
+    });
+  }
+  function paperRows(runs) {
+    return [...groupBy(runs, r => r.paperIndex)].map(([paperIndex, list]) => {
+      const q = quality(list);
+      return { paperIndex, paperLabel: list[0].paperLabel, plannedN: list.length, scoredN: q.scoredN,
+        weightedRecall: q.weightedRecall, effectivePrecision: q.effectivePrecision, unmatched: q.unmatched };
+    });
+  }
+  function summarizeBatch(runs) {
+    return {
+      counts: countRuns(runs), cells: cellRows(runs), mainEffects: mainEffects(runs),
+      byType: byDefectField(runs, 'findingType'), byDifficulty: byDefectField(runs, 'difficulty'),
+      byExternal: byDefectField(runs, 'externalLookupRequired'), byPaper: paperRows(runs),
+    };
+  }
+
+  /* ---------- de-identified exports: sequence numbers, factor labels, numbers and flags only ---------- */
+  function csvValue(value) {
+    if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+    return sibling('FalsifyW8Csv', './w8-csv.js').csvCell(typeof value === 'boolean' ? String(value) : value);
+  }
+  function toCsv(columns, rows) {
+    const { BOM, CRLF } = sibling('FalsifyW8Csv', './w8-csv.js');
+    const lines = [columns.join(','), ...rows.map(row => columns.map(c => csvValue(row[c])).join(','))];
+    return BOM + lines.join(CRLF) + CRLF;
+  }
+  function runRow(run) {
+    const m = run.metrics || {};
+    const o = run.observed || {};
+    return {
+      seq: run.seq, paper: paperTag(run.paperIndex), model: run.model, effort: run.effort, prompt: run.promptLabel,
+      twoPass: onOff(run.twoPass), useVisual: onOff(run.useVisual), externalOracle: onOff(run.externalOracle),
+      repeat: run.repeatIndex, state: run.state, gradeState: run.gradeState, defects: m.T, detected: m.detected,
+      partial: m.partial, missed: m.missed, strictRecall: m.strictRecall, weightedRecall: m.weightedRecall,
+      effectivePrecision: m.effectivePrecision, unmatched: m.U_count, findingCount: m.findingCount,
+      contradiction: m.contradiction, verifyPassApplied: o.verifyPassApplied, verifyPassSkippedReason: o.verifyPassSkippedReason,
+      visualAttached: o.visualAttached, visualSkippedReason: o.visualSkippedReason, oracleMismatches: o.oracleMismatches,
+      durationSec: run.durationSec, inputTokens: run.usage?.inputTokens, outputTokens: run.usage?.outputTokens,
+    };
+  }
+  function exportRunsCsv(runs) {
+    return toCsv(Object.keys(runRow({ paperIndex: 0 })), runs.map(runRow));
+  }
+  const SUMMARY_COLUMNS = ['section', 'group', 'level', 'baseline', 'metric', 'value', 'sd', 'n', 'k'];
+  function statRows(section, group, level, stats) {
+    return Object.entries(stats).map(([metric, s]) => ({ section, group, level, metric, value: s.mean, sd: s.sd, n: s.n }));
+  }
+  function cellSummaryRows(c) {
+    const group = [c.model, c.promptLabel, '2단계 ' + onOff(c.twoPass), '시각 ' + onOff(c.useVisual), '오라클 ' + onOff(c.externalOracle)].join(' / ');
+    const { weightedRecall, strictRecall, effectivePrecision, unmatched, durationSec } = c;
+    return [{ section: 'cell', group, metric: 'plannedN', value: c.plannedN }, { section: 'cell', group, metric: 'scoredN', value: c.scoredN },
+      ...statRows('cell', group, '', { weightedRecall, strictRecall, effectivePrecision, unmatched, durationSec }),
+      ...c.perPaper.flatMap(p => statRows('cellPaper', group, paperTag(p.paperIndex), { weightedRecall: p.weightedRecall }))];
+  }
+  function effectSummaryRows(effect) {
+    return effect.comparisons.flatMap(c => ['deltaWeightedRecall', 'deltaStrictRecall', 'deltaPrecision', 'deltaUnmatched'].map(metric =>
+      ({ section: 'mainEffect', group: effect.factorLabel, level: c.levelLabel, baseline: effect.baselineLabel, metric,
+        value: c[metric], n: c.validRunsCount, k: c.strataCount })));
+  }
+  function groupSummaryRows(section, list) {
+    return list.flatMap(g => ['strictRecall', 'weightedRecall'].map(metric => ({ section, group: String(g.key), metric, value: g[metric], n: g.n })));
+  }
+  function paperSummaryRows(p) {
+    const group = paperTag(p.paperIndex);
+    return [{ section: 'paper', group, metric: 'plannedN', value: p.plannedN }, { section: 'paper', group, metric: 'scoredN', value: p.scoredN },
+      ...statRows('paper', group, '', { weightedRecall: p.weightedRecall, effectivePrecision: p.effectivePrecision, unmatched: p.unmatched })];
+  }
+  function exportSummaryCsv(summary) {
+    const rows = [
+      ...Object.entries(summary.counts).map(([metric, value]) => ({ section: 'counts', group: 'all', metric, value })),
+      ...summary.cells.flatMap(cellSummaryRows), ...summary.mainEffects.flatMap(effectSummaryRows),
+      ...groupSummaryRows('byType', summary.byType), ...groupSummaryRows('byDifficulty', summary.byDifficulty),
+      ...groupSummaryRows('byExternal', summary.byExternal), ...summary.byPaper.flatMap(paperSummaryRows),
+    ];
+    return toCsv(SUMMARY_COLUMNS, rows);
+  }
+  function exportBatchJson(runs, summary, meta) {
+    const s = summary;
+    return JSON.stringify({
+      schema: 'falsify.w8.doe-export.v1', createdAt: meta?.createdAt || '', skippedNotes: meta?.skippedNotes || [],
+      runs: runs.map(runRow),
+      summary: {
+        counts: s.counts, mainEffects: s.mainEffects, byType: s.byType, byDifficulty: s.byDifficulty, byExternal: s.byExternal,
+        cells: s.cells.map(({ cellKey, perPaper, ...c }) => ({ ...c, perPaper: perPaper.map(({ paperIndex, ...p }) => ({ paper: paperTag(paperIndex), ...p })) })),
+        byPaper: s.byPaper.map(({ paperIndex, paperLabel, ...p }) => ({ paper: paperTag(paperIndex), ...p })),
+      },
+    }, null, 2);
+  }
+
+  /* ---------- batch runner ---------- */
+  const PERSIST_FIELDS = ['runKey', 'batchId', 'seq', 'paperIndex', 'paperHash', 'cellKey', 'model', 'effort', 'promptId',
+    'promptLabel', 'twoPass', 'useVisual', 'externalOracle', 'repeatIndex', 'state', 'jobId', 'gradeState', 'gradeError',
+    'observed', 'error', 'startedAt', 'completedAt', 'durationSec', 'usage'];
+  function persistable(run) {
+    const out = {};
+    for (const field of PERSIST_FIELDS) out[field] = run[field];
+    // Answer-key defect ids stay on the device that graded them only while the page is open.
+    out.metrics = run.metrics && { ...run.metrics, byDefect: run.metrics.byDefect.map(({ defectId, ...rest }) => rest) };
+    return out;
+  }
+  function observe(result, findings) {
+    const cov = result?.coverage || {};
+    return {
+      partial: result?.partial === true || cov.complete === false, findingCount: findings ? findings.length : null,
+      verifyPassApplied: cov.verifyPass?.applied ?? null, verifyPassSkippedReason: cov.verifyPass?.skippedReason || '',
+      visualAttached: cov.visual?.attached ?? null, visualSkippedReason: cov.visual?.skippedReason || '',
+      oracleMismatches: result?.sensorSummary?.oracle?.mismatches ?? null,
+    };
+  }
+  function jobDuration(job, run) {
+    const ms = Date.parse(job.completedAt) - Date.parse(job.createdAt);
+    if (Number.isFinite(ms) && ms >= 0) return ms / 1000;
+    return run.startedAt ? (run.completedAt - run.startedAt) / 1000 : null;
+  }
+  const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+
+  function createBatchRunner(deps) {
+    const d = { nowFn: Date.now, setTimeoutFn: (fn, ms) => root.setTimeout(fn, ms), clearTimeoutFn: id => root.clearTimeout(id),
+      cryptoApi: root.crypto, ...deps };
+    const maxSlots = Math.max(1, Number(d.caps?.limits?.activeJobsPerOwner) || 1);
+    const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), slots: maxSlots, autoGrade: true,
+      paused: false, authPaused: false, cancelled: false, cooldown: { submit: null, upload: null, poll: null },
+      uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: 0, pollTimers: new Map(),
+      pollAttempts: new Map(), listeners: new Set() };
+
+    function changed() {
+      persist();
+      for (const fn of st.listeners) fn();
+    }
+    function persist() {
+      if (!d.storage) return;
+      const runs = st.runs.filter(r => r.jobId).map(persistable);
+      try {
+        d.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, apiBase: d.apiBase, authMode: d.authMode,
+          connectionGen: st.startGen, batchId: st.batchId, createdAt: st.createdAt, runs }));
+      } catch { /* A full storage only loses reload recovery; the open batch keeps running. */ }
+    }
+    const genChanged = () => d.getConnectionGen() !== st.startGen;
+    const runByKey = key => st.runs.find(r => r.runKey === key);
+
+    /* Cut #4: one shared cooldown per request kind. A 429 without Retry-After waits for resume(). */
+    function cooling(kind) {
+      const c = st.cooldown[kind];
+      return Boolean(c) && (c.blocked || c.until > d.nowFn());
+    }
+    function coolDown(kind, error) {
+      const seconds = Number(error.retryAfter);
+      if (st.cooldown[kind]?.timer) d.clearTimeoutFn(st.cooldown[kind].timer);
+      if (!(seconds > 0)) { st.cooldown[kind] = { blocked: true, until: 0 }; return; }
+      const timer = d.setTimeoutFn(() => { st.cooldown[kind] = null; pump(); }, seconds * 1000);
+      st.cooldown[kind] = { blocked: false, until: d.nowFn() + seconds * 1000, timer };
+    }
+    function clearCooldown(kind) {
+      if (st.cooldown[kind]?.timer) d.clearTimeoutFn(st.cooldown[kind].timer);
+      st.cooldown[kind] = null;
+    }
+
+    function pump() {
+      if (genChanged()) st.authPaused = true;
+      const free = () => !st.paused && !st.authPaused && !st.cancelled && !cooling('submit');
+      while (free() && st.runs.filter(r => ACTIVE.includes(r.state)).length < st.slots) {
+        const run = st.runs.find(r => r.state === 'pending' && (st.uploads.has(uploadKey(r)) || !cooling('upload')));
+        if (!run) break;
+        run.state = 'submitting';
+        void submit(run);
+      }
+      changed();
+    }
+
+    /* N3: one upload per (batch, auth mode, connection, paper); a failed upload is forgotten. */
+    function uploadKey(run) {
+      return [st.batchId, d.authMode, st.startGen, run.paperHash].join('|');
+    }
+    function uploadFor(run) {
+      const key = uploadKey(run);
+      if (!st.uploads.has(key)) {
+        const name = d.authMode === 'public' ? 'paper.pdf' : run.paperLabel || 'paper.pdf';
+        const pending = Promise.resolve(d.getPdfBytes(run.paperHash))
+          .then(bytes => d.aiRequest('/v1/ai/uploads', { method: 'POST', body: bytes,
+            headers: { 'Content-Type': 'application/pdf', 'X-Falsify-File-Name': encodeURIComponent(name) } }))
+          .then(data => {
+            if (data?.upload?.sha256 !== run.paperHash) throw Object.assign(new Error('upload hash mismatch'), { kind: 'protocol' });
+            return data.upload.id;
+          })
+          .catch(error => { st.uploads.delete(key); error.stage = 'upload'; throw error; });
+        st.uploads.set(key, pending);
+      }
+      return st.uploads.get(key);
+    }
+    async function sha256Text(text) {
+      return hex(await d.cryptoApi.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+    }
+    // B2: a billing attempt keeps its key while the request is unchanged, so a resend after a lost
+    // response or a 429 is the same job. Only retryFailed() clears the key.
+    async function jobBody(run, uploadId) {
+      const options = { role: 'blue', uploadId, prompt: String(run.promptText).normalize('NFC').trim(), model: run.model,
+        ...(run.effort ? { effort: run.effort } : {}), useEvidence: true, twoPass: run.twoPass, useVisual: run.useVisual,
+        externalOracle: run.externalOracle };
+      const budget = run.maxCalls ? { budget: { maxCalls: run.maxCalls } } : {};
+      const requestHash = await sha256Text(JSON.stringify({ ...options, ...budget }));
+      if (!run.idempotencyKey || run.requestHash !== requestHash) {
+        run.idempotencyKey = 'w8doe-' + hex(d.cryptoApi.getRandomValues(new Uint8Array(16)));
+        run.requestHash = requestHash;
+      }
+      return { ...options, idempotencyKey: run.idempotencyKey, ...budget };
+    }
+    async function submit(run) {
+      run.error = '';
+      try {
+        run.uploadId = await uploadFor(run);
+        const body = await jobBody(run, run.uploadId);
+        if (genChanged()) throw Object.assign(new Error('connection changed'), { status: 401 });
+        run.startedAt = run.startedAt || d.nowFn();
+        const data = await d.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+        if (typeof data?.job?.id !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
+        run.jobId = data.job.id;
+        if (st.cancelled) void requestCancel(run);
+        else applyJob(run, data.job);
+      } catch (error) {
+        submitFailed(run, error);
+      }
+      pump();
+    }
+    function submitFailed(run, error) {
+      const kind = error.stage === 'upload' ? 'upload' : 'submit';
+      const requeue = reason => { run.state = st.cancelled ? 'cancelled' : 'pending'; run.error = reason; };
+      // B1: never fall back to another identity; new work waits for the page to reconnect.
+      if (error.status === 401 || genChanged()) { st.authPaused = true; return requeue('auth'); }
+      if (error.status === 429) { coolDown(kind, error); return requeue('rate_limited'); }
+      if (!error.status || error.status >= 500) { st.cooldown[kind] = { blocked: true, until: 0 }; return requeue('network'); }
+      run.state = 'failed';
+      run.error = error.code || 'request_failed';
+    }
+
+    function applyJob(run, job) {
+      if (TERMINAL.includes(job?.state)) return settle(run, job);
+      if (run.state !== 'cancelling') run.state = 'running';
+      schedulePoll(run);
+    }
+    function schedulePoll(run) {
+      if (st.pollTimers.has(run.runKey) || st.cooldown.poll?.blocked) return;
+      const attempt = st.pollAttempts.get(run.runKey) || 0;
+      st.pollAttempts.set(run.runKey, attempt + 1);
+      const wait = Math.max(POLL_DELAYS[Math.min(attempt, POLL_DELAYS.length - 1)], (st.cooldown.poll?.until || 0) - d.nowFn());
+      st.pollTimers.set(run.runKey, d.setTimeoutFn(() => { st.pollTimers.delete(run.runKey); void poll(run); }, wait));
+    }
+    async function poll(run) {
+      if (cooling('poll')) return schedulePoll(run);
+      try {
+        const data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId), { method: 'GET' });
+        if (typeof data?.job?.state !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
+        applyJob(run, data.job);
+      } catch (error) {
+        pollFailed(run, error);
+      }
+      pump();
+    }
+    function pollFailed(run, error) {
+      if (error.status === 401) { st.authPaused = true; return; }
+      if (error.status === 429) coolDown('poll', error);
+      if (error.status >= 400 && error.status < 500 && error.status !== 429) {
+        run.state = 'failed';
+        run.error = error.code || 'poll_failed';
+        return;
+      }
+      schedulePoll(run);
+    }
+    function kickPolls() {
+      for (const run of st.runs) if (run.jobId && ACTIVE.includes(run.state)) schedulePoll(run);
+    }
+
+    function settle(run, job) {
+      run.state = job.state;
+      run.completedAt = d.nowFn();
+      run.durationSec = jobDuration(job, run);
+      run.usage = job.usage || null;
+      st.pollAttempts.delete(run.runKey);
+      if (job.state === 'completed') receiveResult(run, job.result);
+      else run.error = job.failure?.code || job.state;
+    }
+    // B3: the same normalisation, canScore gate and grading projection as the single-run BLUE path.
+    function receiveResult(run, result) {
+      const findings = Array.isArray(result?.findings) ? result.findings.map((f, i) => d.normalizeFinding(f, i)) : null;
+      run.observed = observe(result, findings);
+      if (d.authMode === 'public' || !d.gradeWithPublishedKey || !st.autoGrade || run.hasAnswerKey === false) return;
+      const view = { findings, partial: run.observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };
+      if (!findings || !d.canScore(view)) { run.gradeState = 'skipped'; return; }
+      st.gradeInputs.set(run.runKey, d.projectGradeFindings(findings));
+      queueGrade(run);
+    }
+    function queueGrade(run) {
+      run.gradeState = 'queued';
+      st.gradeQueue.push(run);
+      while (st.grading < GRADE_SLOTS && st.gradeQueue.length) void grade(st.gradeQueue.shift());
+    }
+    async function grade(run) {
+      st.grading++;
+      run.gradeState = 'grading';
+      run.gradeError = '';
+      const findings = st.gradeInputs.get(run.runKey);
+      try {
+        const data = await d.gradeWithPublishedKey(run.paperHash, findings);
+        run.metrics = computeRunMetrics(findings, data.answerKey, data.grading);
+        run.gradeResult = { model: data.grading?.model || '' };
+        run.gradeState = 'graded';
+      } catch (error) {
+        if (error?.status === 404 || error?.code === 'not_found') { run.gradeState = 'skipped'; }
+        else { run.gradeState = 'error'; run.gradeError = error?.code || 'grade_failed'; }
+      }
+      st.grading--;
+      if (st.gradeQueue.length) void grade(st.gradeQueue.shift());
+      changed();
+    }
+
+    async function requestCancel(run) {
+      run.state = 'cancelling';
+      try {
+        const data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId) + '/cancel', { method: 'POST' });
+        applyJob(run, data?.job);
+      } catch {
+        schedulePoll(run);
+      }
+      changed();
+    }
+
+    const api = {
+      start(runs, opts = {}) {
+        const req = Number(opts.concurrency);
+        st.slots = Number.isInteger(req) && req >= 1 ? Math.min(req, maxSlots) : maxSlots;
+        st.autoGrade = opts.autoGrade !== false;
+        st.runs = runs;
+        st.batchId = runs[0]?.batchId || '';
+        st.createdAt = new Date(d.nowFn()).toISOString();
+        st.startGen = d.getConnectionGen();
+        pump();
+      },
+      pause() { st.paused = true; changed(); },
+      // Resume also releases a header-less 429 or a lost response; the next send reuses the same key.
+      resume() {
+        st.paused = false;
+        st.authPaused = false;
+        st.startGen = d.getConnectionGen();
+        for (const kind of Object.keys(st.cooldown)) if (st.cooldown[kind]?.blocked) st.cooldown[kind] = null;
+        kickPolls();
+        pump();
+      },
+      cancelAll() {
+        st.cancelled = true;
+        clearCooldown('submit');
+        clearCooldown('upload');
+        for (const run of st.runs) {
+          if (run.state === 'pending') run.state = 'cancelled';
+          else if (run.state === 'running') void requestCancel(run);
+        }
+        changed();
+      },
+      retryFailed() {
+        for (const run of st.runs.filter(r => (r.state === 'failed' || r.state === 'interrupted') && r.promptText)) {
+          st.gradeInputs.delete(run.runKey);
+          Object.assign(run, runDefaults());
+        }
+        st.cancelled = false;
+        pump();
+      },
+      retryGrade(runKey) {
+        const run = runByKey(runKey);
+        if (run?.gradeState !== 'error') return false;
+        if (st.gradeInputs.has(runKey)) queueGrade(run);
+        else void poll(run); // After a reload the findings are read back from the finished job, not re-run.
+        changed();
+        return true;
+      },
+      resumePersisted(storage = d.storage, scope = { apiBase: d.apiBase, authMode: d.authMode, connectionGen: d.getConnectionGen() }) {
+        let saved = null;
+        try { saved = JSON.parse(storage.getItem(STORAGE_KEY) || 'null'); } catch { saved = null; }
+        const same = saved?.version === 1 && saved.apiBase === scope.apiBase && saved.authMode === scope.authMode
+          && saved.connectionGen === scope.connectionGen;
+        if (!same) return null;
+        Object.assign(st, { batchId: saved.batchId, createdAt: saved.createdAt, startGen: scope.connectionGen });
+        st.runs = saved.runs.map(r => ({ ...runDefaults(), ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false }));
+        for (const run of st.runs) if (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)) void poll(run);
+        kickPolls();
+        changed();
+        return st.runs;
+      },
+      getRuns: () => st.runs,
+      getState: () => ({ runs: st.runs, paused: st.paused, authPaused: st.authPaused, cancelled: st.cancelled,
+        cooldown: Object.fromEntries(Object.entries(st.cooldown).map(([k, c]) => [k, c && { blocked: c.blocked, until: c.until }])) }),
+      summary: () => summarizeBatch(st.runs),
+      subscribe(fn) { st.listeners.add(fn); return () => st.listeners.delete(fn); },
+      destroy() {
+        for (const timer of st.pollTimers.values()) d.clearTimeoutFn(timer);
+        st.pollTimers.clear();
+        for (const kind of Object.keys(st.cooldown)) clearCooldown(kind);
+        st.listeners.clear();
+      },
+    };
+    return api;
+  }
+
+  return Object.freeze({
+    STORAGE_KEY, expandMatrix, computeRunMetrics, summarizeBatch, exportRunsCsv, exportSummaryCsv, exportBatchJson,
+    createBatchRunner,
+  });
+});

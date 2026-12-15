@@ -591,6 +591,14 @@
     if(Array.isArray(list) && list.length === 0) return true;
     return obj.status === 'ok' && list === undefined;
   }
+  // The published-key grading input: rejected and '맞음' findings drop out, '확인필요'/unresolved stay.
+  // Shared by the single-run grade button and the batch DOE runner so both grade the same projection.
+  function projectGradeFindings(findings){
+    return findings
+      .filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected')
+      .map(({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }) =>
+        ({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }));
+  }
   function hasValidHostedFindings(job){
     if(!isObj(job) || !isObj(job.result)) return false;
     return Array.isArray(job.result.findings);
@@ -3182,10 +3190,7 @@
     }
     async function gradeActiveRun(){
       const run = activeCompletedRun(currentRunsRaw(st.artifact.sha256));
-      const findings = run.findings
-        .filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected')
-        .map(({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }) =>
-          ({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }));
+      const findings = projectGradeFindings(run.findings);
       const key = gradeKey(run);
       st.gradeBusyKey = key;
       st.gradeError = null;
@@ -3502,6 +3507,9 @@
     projectRun,
     projectRuns,
     extractArtifactInfo,
+    normalizeHostedFinding,
+    projectGradeFindings,
+    supportsVisual,
     RUNS_STORE_KEY,
     PENDING_STORE_KEY
   });

@@ -177,8 +177,9 @@
     }
     function showStep(step) {
       const picking = step === 'pick';
-      session.hidden = picking;
+      session.hidden = step !== 'edit' && step !== 'review';
       byId('w8-intake').hidden = !picking;
+      byId('w8-doe').hidden = step !== 'doe';
       byId('w8-return').hidden = !paper.state().ready;
       editor.hidden = step !== 'edit';
       review.hidden = step !== 'review';
@@ -210,7 +211,7 @@
     }
     function busy(value) {
       opening = value;
-      for (const id of ['w8-open', 'w8-example', 'w8-download', 'w8-review-tab', 'w8-edit-tab', 'w8-recent-paper', 'w8-choose', 'w8-return']) byId(id).disabled = value;
+      for (const id of ['w8-open', 'w8-example', 'w8-download', 'w8-review-tab', 'w8-edit-tab', 'w8-recent-paper', 'w8-choose', 'w8-return', 'w8-doe-open', 'w8-doe-desk']) byId(id).disabled = value;
       library?.setBusy?.(value);
     }
     function renderRecent() {
@@ -392,14 +393,29 @@
       renderRecent();
       showStep('pick');
     }
-    byId('w8-choose').addEventListener('click', () => {
+    function backToPick() {
       choosePaper();
       byId('w8-title').focus();
-    });
-    byId('w8-return').addEventListener('click', () => {
+    }
+    function returnToPaper() {
       showReview(lastReview(paper.state().sourceSha256));
       byId('w8-name').focus();
-    });
+    }
+    byId('w8-choose').addEventListener('click', backToPick);
+    byId('w8-return').addEventListener('click', returnToPaper);
+    // The DOE view is mounted once, after the team session is restored, and kept while the user
+    // moves between it and the single-paper steps so a running batch and the open paper both survive.
+    let doeView = null;
+    function openDoe() {
+      showStep('doe');
+      doeView ||= Promise.resolve(paperSync?.ready).then(() => window.FalsifyW8DoeUi.mount(byId('w8-doe'), {
+        onBack: target => (target === 'paper' && paper.state().ready ? returnToPaper() : backToPick()),
+        hasPaper: () => paper.state().ready,
+      }));
+      void doeView.then(view => view.show());
+    }
+    byId('w8-doe-open').addEventListener('click', openDoe);
+    byId('w8-doe-desk').addEventListener('click', openDoe);
     async function artifact() {
       if (!paper.state().ready) return null;
       const result = await paper.artifact();

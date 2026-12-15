@@ -60,35 +60,32 @@ def _schema(defect_ids):
     })
 
 
-def grade_findings(answer_key, findings, *, backend_factory=None):
+def _is_dict_list(items, *, allow_empty=True):
+    return isinstance(items, list) and (allow_empty or bool(items)) and all(isinstance(x, dict) for x in items)
+
+
+def _validate_inputs(answer_key, findings):
     defects = answer_key.get('defects') if isinstance(answer_key, dict) else None
-    if (not isinstance(defects, list) or not defects or not isinstance(findings, list)
-            or not all(isinstance(item, dict) for item in defects + findings)):
+    if not _is_dict_list(defects, allow_empty=False) or not _is_dict_list(findings):
         raise ServiceError('invalid_request', 400)
     defect_ids = [item.get('defectId') or item.get('id') for item in defects]
     if not all(isinstance(d_id, str) and d_id for d_id in defect_ids):
         raise ServiceError('invalid_request', 400)
-    if not findings:
-        return {'model': GRADE_MODEL, 'excludedMatches': [], 'items': [
-            {'defectId': d_id, 'verdict': 'missed', 'matchedFindingIds': [],
-             'reason': 'BLUE 지적이 없습니다.'} for d_id in defect_ids]}
+    excluded = [item for item in answer_key.get('excludedOriginalIssues') or [] if isinstance(item, dict)]
+    return defects, defect_ids, excluded
 
-    excluded = [item for item in answer_key.get('excludedOriginalIssues') or []
-                if isinstance(item, dict)]
+
+def _build_prompt(defects, defect_ids, excluded, findings):
     data = {
         'defects': [{**_pick(item, DEFECT_FIELDS), 'defectId': d_id}
                     for item, d_id in zip(defects, defect_ids)],
         'excludedOriginalIssues': [_pick(item, EXCLUDED_FIELDS) for item in excluded],
         'findings': [_pick(item, FINDING_FIELDS) for item in findings],
     }
-    prompt = RULES + '\n' + json.dumps(data, ensure_ascii=False, indent=1)
-    result = (backend_factory or _default_backend)().infer(prompt, _schema(defect_ids))
-    if result.get('status') != 'ok':
-        if result.get('error_code') == 'rate_limited':
-            raise ServiceError('rate_limited', 429, retryable=True)
-        raise ServiceError('ai_unavailable', 503, retryable=True)
+    return RULES + '\n' + json.dumps(data, ensure_ascii=False, indent=1)
 
-    output = result['response']
+
+def _format_output(output, defect_ids, findings, excluded):
     by_id = {item['defectId']: item for item in output['items']}
     if len(output['items']) != len(defect_ids) or set(by_id) != set(defect_ids):
         raise ServiceError('ai_unavailable', 503)
@@ -101,8 +98,24 @@ def grade_findings(answer_key, findings, *, backend_factory=None):
         matched.update(ids)
         items.append({'defectId': d_id, 'verdict': item['verdict'], 'matchedFindingIds': ids,
                       'reason': item['reason']})
-    return {'model': GRADE_MODEL, 'items': items, 'excludedMatches': [
-        {'findingId': match['findingId'], 'issueId': match['issueId'], 'reason': match['reason']}
-        for match in output['excludedMatches']
-        if match['findingId'] in finding_ids and match['findingId'] not in matched
-        and match['issueId'] in issue_ids]}
+    excluded_matches = [
+        {'findingId': m['findingId'], 'issueId': m['issueId'], 'reason': m['reason']}
+        for m in output['excludedMatches']
+        if m['findingId'] in finding_ids and m['findingId'] not in matched and m['issueId'] in issue_ids
+    ]
+    return {'model': GRADE_MODEL, 'items': items, 'excludedMatches': excluded_matches}
+
+
+def grade_findings(answer_key, findings, *, backend_factory=None):
+    defects, defect_ids, excluded = _validate_inputs(answer_key, findings)
+    if not findings:
+        return {'model': GRADE_MODEL, 'excludedMatches': [], 'items': [
+            {'defectId': d_id, 'verdict': 'missed', 'matchedFindingIds': [],
+             'reason': 'BLUE 지적이 없습니다.'} for d_id in defect_ids]}
+    prompt = _build_prompt(defects, defect_ids, excluded, findings)
+    result = (backend_factory or _default_backend)().infer(prompt, _schema(defect_ids))
+    if result.get('status') != 'ok':
+        if result.get('error_code') == 'rate_limited':
+            raise ServiceError('rate_limited', 429, retryable=True)
+        raise ServiceError('ai_unavailable', 503, retryable=True)
+    return _format_output(result['response'], defect_ids, findings, excluded)

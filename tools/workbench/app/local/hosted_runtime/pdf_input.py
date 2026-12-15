@@ -8,8 +8,11 @@ PDF's page/block reading order and the source hash is exactly
 from __future__ import annotations
 
 import hashlib
+import threading
 
 import pymupdf
+
+_PYMUPDF_LOCK = threading.Lock()
 
 MAX_PAGES = 5000
 MAX_BLOCKS = 50000
@@ -96,9 +99,10 @@ def _extraction_result(segments, page_count):
 
 def extract_pdf(data, *, max_pages=MAX_PAGES, max_blocks=MAX_BLOCKS,
                max_chars=MAX_SOURCE_CHARS):
-    document, page_count = _open_document(data, max_pages)
-    try:
-        segments = _collect_segments(document, page_count, max_blocks, max_chars)
-        return _extraction_result(segments, page_count)
-    finally:
-        document.close()
+    with _PYMUPDF_LOCK:
+        document, page_count = _open_document(data, max_pages)
+        try:
+            segments = _collect_segments(document, page_count, max_blocks, max_chars)
+            return _extraction_result(segments, page_count)
+        finally:
+            document.close()

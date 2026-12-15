@@ -232,7 +232,7 @@ function setup({ routes, config, autoPopup = true, blockPopup = false } = {}) {
   const fetch = async (url, init) => {
     const u = new URL(url);
     const reqPath = u.pathname + u.search;
-    calls.push({ url, method: init.method, path: reqPath, headers: { ...init.headers }, body: init.body ? JSON.parse(init.body) : undefined });
+    calls.push({ url, method: init.method, path: reqPath, headers: { ...init.headers }, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
     const answer = await (routes ? routes(init.method, reqPath, init, defaultRoutes) : defaultRoutes(init.method, reqPath, init));
     return {
       ok: answer.status >= 200 && answer.status < 300,
@@ -704,4 +704,113 @@ test('team library reads use the current session for lists, details, and PDF byt
   t.api.disconnect();
   await assert.rejects(t.api.getPaperAttachment('att123'), e => e.code === 'auth_required');
   await assert.rejects(t.api.getBluePrompt('att999'), e => e.code === 'auth_required');
+});
+
+const AI_BASE = 'https://ai.test';
+const JOB_ID = '0123abcd-4567-89ab-cdef-0123456789ab';
+function aiSetup(handler, config = { apiBase: BASE, provider: 'confluence', hostedAi: { apiBase: AI_BASE } }) {
+  return setup({
+    config,
+    routes(method, reqPath, init, defaults) {
+      return reqPath.startsWith('/v1/ai/') ? handler(method, reqPath, init) : defaults(method, reqPath, init);
+    },
+  });
+}
+
+test('aiRequest reaches only the configured AI origin and the five DOE routes', async () => {
+  const t = aiSetup(() => ({ status: 200, body: { enabled: true } }));
+  const refused = [
+    ['https://evil.test', '/v1/ai/capabilities', {}],
+    [AI_BASE, '/v1/ai/jobs/not-a-uuid', {}],
+    [AI_BASE, '/v1/ai/jobs/' + JOB_ID + '/cancel?x=1', { method: 'POST' }],
+    [AI_BASE, '/v1/w8/submit', { method: 'POST' }],
+    [AI_BASE, '/v1/ai/uploads', {}],
+    [AI_BASE, '/v1/ai/capabilities', { method: 'POST' }],
+    [AI_BASE, '/v1/ai/jobs/' + JOB_ID, { method: 'DELETE' }],
+  ];
+  for (const [aiBase, path, opts] of refused) {
+    await assert.rejects(t.api.aiRequest(aiBase, path, { ...opts, auth: false }), e => e.code === 'invalid_ai_route', path);
+  }
+  assert.equal(t.calls.filter(c => c.path.startsWith('/v1/ai/')).length, 0, 'refused routes never reach the network');
+
+  assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/capabilities', { auth: false })).enabled, true);
+  assert.equal(new URL(t.calls.at(-1).url).origin, AI_BASE);
+  assert.equal(t.calls.at(-1).headers.authorization, undefined, 'public reads carry no bearer');
+  await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/capabilities'), e => e.code === 'auth_required');
+
+  const unconfigured = aiSetup(() => ({ status: 200, body: {} }), { apiBase: BASE, provider: 'confluence' });
+  await assert.rejects(unconfigured.api.aiRequest(AI_BASE, '/v1/ai/capabilities', { auth: false }), e => e.code === 'invalid_ai_route');
+});
+
+test('aiRequest sends raw PDF bytes and JSON job bodies with the current bearer', async () => {
+  const seen = [];
+  const t = aiSetup((method, path, init) => {
+    seen.push({ method, path, init });
+    if (path === '/v1/ai/uploads') return { status: 201, body: { uploadId: 'u1' } };
+    if (path === '/v1/ai/jobs') return { status: 202, body: { jobId: JOB_ID } };
+    return { status: 200, body: { state: 'running' } };
+  });
+  await t.api.connect();
+  const bytes = new Uint8Array([37, 80, 68, 70, 45, 49]);
+  assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/uploads', { method: 'POST', body: bytes, fileName: '논문 A.pdf' })).uploadId, 'u1');
+  const upload = seen[0].init;
+  assert.equal(upload.body, bytes, 'PDF bytes are sent as-is, not re-encoded');
+  assert.equal(upload.headers['content-type'], 'application/pdf');
+  assert.equal(upload.headers['x-falsify-file-name'], encodeURIComponent('논문 A.pdf'));
+  assert.equal(upload.headers.authorization, 'Bearer ' + SEALED_TOKEN);
+  assert.equal(upload.credentials, 'omit');
+
+  const job = { role: 'blue', uploadId: 'u1', prompt: 'P', model: 'claude-sonnet-5-5', idempotencyKey: 'k1' };
+  assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/jobs', { method: 'POST', body: job })).jobId, JOB_ID);
+  assert.deepEqual(JSON.parse(seen[1].init.body), job);
+  assert.equal(seen[1].init.headers['content-type'], 'application/json');
+  await t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID);
+  await t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID + '/cancel', { method: 'POST' });
+  await t.api.aiRequest(AI_BASE, '/v1/ai/capabilities');
+  assert.deepEqual(seen.map(s => s.method + ' ' + s.path), [
+    'POST /v1/ai/uploads', 'POST /v1/ai/jobs', 'GET /v1/ai/jobs/' + JOB_ID, 'POST /v1/ai/jobs/' + JOB_ID + '/cancel', 'GET /v1/ai/capabilities',
+  ]);
+  assert.ok(seen.every(s => s.init.headers.authorization === 'Bearer ' + SEALED_TOKEN));
+});
+
+test('aiRequest keeps a rotated session from success and error replies only on the connection that sent it', async () => {
+  let reply = () => ({ status: 200, body: {} });
+  const t = aiSetup(() => reply());
+  const session = () => JSON.parse(t.store.get(SESSION_KEY)).session;
+  const gen0 = t.api.connectionGeneration();
+  await t.api.connect();
+  const gen = t.api.connectionGeneration();
+  assert.equal(gen, gen0 + 1, 'a new login starts a new connection');
+
+  reply = () => ({ status: 200, body: { state: 'running' }, headers: { 'x-falsify-confluence-session': 'rotated-1' } });
+  await t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID);
+  assert.equal(session(), 'rotated-1');
+  assert.equal(t.api.connectionGeneration(), gen, 'token rotation keeps the connection');
+
+  reply = () => ({ status: 429, body: { error: { code: 'rate_limited' } }, headers: { 'x-falsify-confluence-session': 'rotated-2', 'retry-after': '7' } });
+  await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/jobs', { method: 'POST', body: {} }), e => e.status === 429 && e.retryAfterSec === 7);
+  assert.equal(session(), 'rotated-2', 'error replies still deliver the rotated session');
+  reply = () => ({ status: 429, body: {}, headers: { 'retry-after': new Date(Date.now() + 30000).toUTCString() } });
+  await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID), e => e.retryAfterSec >= 28 && e.retryAfterSec <= 31);
+  reply = () => ({ status: 200, body: {} });
+  assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID)).retryAfterSec, 0);
+  assert.equal(t.calls.at(-1).headers.authorization, 'Bearer rotated-2');
+
+  reply = () => { t.api.disconnect(); return { status: 200, body: {}, headers: { 'x-falsify-confluence-session': 'stale-1' } }; };
+  await t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID);
+  assert.equal(t.store.has(SESSION_KEY), false, 'a reply after disconnect cannot restore the session');
+  assert.equal(t.api.isConnected(), false);
+  assert.equal(t.api.connectionGeneration(), gen + 1);
+
+  await t.api.connect();
+  const gen2 = t.api.connectionGeneration();
+  reply = async () => {
+    t.api.disconnect();
+    await t.api.connect();
+    return { status: 401, body: {}, headers: { 'x-falsify-confluence-session': 'stale-2' } };
+  };
+  await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID), e => e.status === 401);
+  assert.equal(session(), SEALED_TOKEN, 'a reply from the previous connection is ignored after re-login');
+  assert.equal(t.api.connectionGeneration(), gen2 + 2);
+  assert.equal(t.api.isConnected(), true, 'an AI 401 does not sign the workbench out');
 });

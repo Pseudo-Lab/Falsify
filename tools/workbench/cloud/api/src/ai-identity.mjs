@@ -129,7 +129,9 @@ export async function resolveAiOwner({ request, env, authenticatePassword, getDb
   try {
     identity = await currentUserIdentity({ request, env, fetchImpl, now });
   } catch (error) {
-    throw identityFailure(error);
+    const failure = identityFailure(error);
+    if (error?.refreshed) failure.refreshed = error.refreshed;
+    throw failure;
   }
   return {
     ownerId: await atlassianOwner(identity.cloudId, identity.accountId),

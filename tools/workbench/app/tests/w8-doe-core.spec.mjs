@@ -1,0 +1,467 @@
+// Synthetic Node tests for app/dist/w8-doe-core.js (W8 batch DOE engine).
+// Synthetic PDFs, prompts, findings and answer keys only; the transport and timers are fakes.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import vm from 'node:vm';
+
+const require = createRequire(import.meta.url);
+const Doe = require('../dist/w8-doe-core.js');
+const W8Blue = require('../dist/w8-blue.js');
+const gradingWindow = {};
+gradingWindow.window = gradingWindow;
+vm.runInNewContext(await readFile(new URL('../dist/w8-grading.js', import.meta.url), 'utf8'), gradingWindow);
+const { canScore } = gradingWindow.FalsifyW8Grading;
+
+const sha = text => createHash('sha256').update(text).digest('hex');
+const PAPER_A = { hash: sha('%PDF synthetic doe A'), label: 'SECRET_FILENAME_A.pdf' };
+const PAPER_B = { hash: sha('%PDF synthetic doe B'), label: 'SECRET_FILENAME_B.pdf' };
+const PROMPT_1 = { id: 'page-777001', label: '기본 지시', text: 'SECRET_PROMPT_BODY_ONE', privatePrompt: false };
+const PROMPT_2 = { id: 'page-777002', label: '팀 지시', text: 'SECRET_PROMPT_BODY_TWO', privatePrompt: true };
+const CAPS = {
+  models: ['claude-opus-5-5', 'gemini-4-neon-high'],
+  modelProviders: { 'claude-opus-5-5': 'anthropic', 'gemini-4-neon-high': 'agy-cli' },
+  limits: { activeJobsPerOwner: 3 },
+};
+const baseSpec = over => ({
+  batchId: 'batch-1', papers: [PAPER_A], models: ['claude-opus-5-5'], prompts: [PROMPT_1], twoPassLevels: [false],
+  useVisualLevels: [false], externalOracleLevels: [false], repeats: 1, effortByModel: { 'claude-opus-5-5': 'high' }, maxCalls: 0, ...over,
+});
+
+test('w8-blue exposes the shared grading projection, normaliser and visual check unchanged', () => {
+  const findings = [
+    { id: 'F1', verdictLabel: '아님', status: '', quote: 'q', rationale: 'r', evidence: [], extra: 'drop', page: 2, pageIndex: 1 },
+    { id: 'F2', verdictLabel: '맞음' },
+    { id: 'F3', verdictLabel: '확인필요', status: 'REJECTED' },
+    { id: 'F4', verdictLabel: '확인필요', status: 'unresolved' },
+  ];
+  const projected = W8Blue.projectGradeFindings(findings);
+  assert.deepEqual(projected.map(f => f.id), ['F1', 'F4']);
+  assert.deepEqual(Object.keys(projected[0]).sort(),
+    ['evidence', 'findingType', 'id', 'locationLabel', 'page', 'pageIndex', 'quote', 'rationale', 'verdictLabel']);
+  assert.equal(W8Blue.supportsVisual('gemini-4-neon-high', CAPS), false);
+  assert.equal(W8Blue.supportsVisual('claude-opus-5-5', CAPS), true);
+  assert.equal(W8Blue.normalizeHostedFinding({ id: 'X1', pageIndex: 0, verdict: '아님' }, 0).verdictLabel, '아님');
+});
+
+test('expandMatrix keeps repeats, drops accidental duplicates and limits visual input to models that take it', () => {
+  const both = Doe.expandMatrix(baseSpec({ papers: [PAPER_A, PAPER_A], models: ['claude-opus-5-5', 'gemini-4-neon-high'],
+    prompts: [PROMPT_1, PROMPT_1, PROMPT_2], useVisualLevels: [false, true], repeats: 7 }), CAPS);
+  // Claude: 2 prompts x 2 visual levels; Gemini: 2 prompts x OFF only. One paper (the copy is a duplicate).
+  assert.equal(both.cellCount, 6);
+  assert.equal(both.paperCount, 1);
+  assert.equal(both.totalCount, 42);
+  assert.equal(both.runs.filter(r => r.model === 'gemini-4-neon-high' && r.useVisual).length, 0);
+  assert.equal(both.skippedNotes.length, 1);
+  assert.match(both.skippedNotes[0], /gemini-4-neon-high/);
+  assert.deepEqual([...new Set(both.runs.map(r => r.repeatIndex))], [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(new Set(both.runs.map(r => r.runKey)).size, 42);
+  assert.deepEqual(both.runs.map(r => r.seq), both.runs.map((_, i) => i + 1));
+
+  const onOnly = Doe.expandMatrix(baseSpec({ models: ['claude-opus-5-5', 'gemini-4-neon-high'], useVisualLevels: [true] }), CAPS);
+  assert.deepEqual(onOnly.runs.map(r => r.model), ['claude-opus-5-5']);
+  assert.match(onOnly.skippedNotes[0], /건너뜁니다/);
+
+  const [run] = Doe.expandMatrix(baseSpec({ maxCalls: 8 }), CAPS).runs;
+  assert.deepEqual({ ...run }, {
+    runKey: run.runKey, batchId: 'batch-1', seq: 1, paperIndex: 0, paperHash: PAPER_A.hash, paperLabel: PAPER_A.label,
+    cellKey: run.cellKey, model: 'claude-opus-5-5', effort: 'high', promptId: PROMPT_1.id, promptLabel: '기본 지시',
+    promptText: PROMPT_1.text, privatePrompt: false, twoPass: false, useVisual: false, externalOracle: false, repeatIndex: 1,
+    maxCalls: 8, state: 'pending', idempotencyKey: '', requestHash: '', jobId: '', uploadId: '', gradeState: 'none',
+    gradeResult: null, gradeError: '', metrics: null, observed: null, error: '', startedAt: 0, completedAt: 0,
+    durationSec: null, usage: null,
+  });
+  assert.throws(() => Doe.expandMatrix(baseSpec({ repeats: 0 }), CAPS), RangeError);
+  assert.equal(Doe.expandMatrix(baseSpec({ repeats: 250 }), CAPS).totalCount, 250, 'no arbitrary repeat cap');
+});
+
+const KEY = {
+  defects: [
+    { defectId: 'D1', findingType: '수치', difficulty: 'easy', externalLookupRequired: false },
+    { defectId: 'D2', findingType: '수치', difficulty: 'hard', externalLookupRequired: true },
+    { id: 'D3', findingType: '인용' },
+    { defectId: 'D4', findingType: '인용' },
+  ],
+};
+
+const GRADED = { answerKey: KEY, grading: { model: 'grader', excludedMatches: [], items: [
+  { defectId: 'D1', verdict: 'detected', matchedFindingIds: ['F1'] }, { defectId: 'D2', verdict: 'missed' },
+  { defectId: 'D3', verdict: 'missed' }, { defectId: 'D4', verdict: 'missed' }] } };
+
+test('computeRunMetrics uses unique finding ids, lets a match win over an exclusion and flags contradictions', () => {
+  const findings = ['F1', 'F1', 'F2', 'F3', 'F4', 'F5'].map(id => ({ id }));
+  const grading = {
+    items: [
+      { defectId: 'D1', verdict: 'detected', matchedFindingIds: ['F1', 'GHOST'] },
+      { defectId: 'D2', verdict: 'partial', matchedFindingIds: ['F2'] },
+      { defectId: 'D3', verdict: 'missed', matchedFindingIds: [] },
+      { defectId: 'D4', verdict: 'missed' },
+    ],
+    excludedMatches: [{ findingId: 'F2' }, { findingId: 'F3' }, { findingId: 'NOT_GRADED' }],
+  };
+  const m = Doe.computeRunMetrics(findings, KEY, grading);
+  assert.equal(m.T, 4);
+  assert.equal(m.detected, 1);
+  assert.equal(m.partial, 1);
+  assert.equal(m.missed, 2);
+  assert.equal(m.strictRecall, 0.25);
+  assert.equal(m.weightedScore, 1.5);
+  assert.equal(m.weightedRecall, 0.375);
+  // F = {F1..F5}, M = {F1, F2}, E = {F3} (F2 is matched, NOT_GRADED is outside F).
+  assert.equal(m.effectivePrecision, 2 / 4);
+  assert.equal(m.U_count, 2);
+  assert.equal(m.contradiction, false);
+  assert.equal(m.incomplete, false);
+  assert.deepEqual(m.byDefect[2], { defectId: 'D3', findingType: '인용', difficulty: null, externalLookupRequired: null, verdict: 'missed', score: 0 });
+
+  const bad = Doe.computeRunMetrics(findings, KEY, { ...grading, items: [...grading.items.slice(0, 3), { defectId: 'D4', verdict: 'missed', matchedFindingIds: ['F4'] }] });
+  assert.equal(bad.contradiction, true);
+  assert.equal(bad.effectivePrecision, null);
+  assert.equal(bad.U_count, null);
+  assert.equal(bad.weightedRecall, 0.375, 'recall still comes from the official verdicts');
+  assert.equal(Doe.computeRunMetrics([], KEY, { items: grading.items.slice(0, 2) }).incomplete, true, 'an ungraded defect');
+  assert.equal(Doe.computeRunMetrics([], KEY, grading).effectivePrecision, null, 'no findings: precision is missing, not 0');
+});
+
+function scoredRun(fields, weightedRecall, extra = {}) {
+  const byDefect = [{ defectId: 'D1', findingType: '수치', difficulty: null, externalLookupRequired: null, verdict: weightedRecall >= 1 ? 'detected' : 'missed', score: weightedRecall >= 1 ? 1 : 0 }];
+  return {
+    state: 'completed', gradeState: 'graded', paperIndex: 0, paperHash: PAPER_A.hash, paperLabel: PAPER_A.label,
+    model: 'm-a', promptLabel: 'p', twoPass: false, useVisual: false, externalOracle: false, durationSec: 10, ...fields,
+    cellKey: [fields.model || 'm-a', fields.twoPass ? 'tp' : '', fields.promptLabel || 'p'].join('|'),
+    metrics: { weightedRecall, strictRecall: weightedRecall, effectivePrecision: 0.5, U_count: 1, contradiction: false, incomplete: false, byDefect, ...extra },
+  };
+}
+
+test('summarizeBatch reports sample SD, paired main effects over common strata only and empty optional breakdowns', () => {
+  const B = { paperIndex: 1, paperHash: PAPER_B.hash, paperLabel: PAPER_B.label };
+  const runs = [
+    scoredRun({ twoPass: true }, 0.75), scoredRun({}, 0.25), scoredRun({}, 0.75),
+    scoredRun({ ...B }, 0.5), scoredRun({ ...B, twoPass: true }, 1),
+    // Model m-b only ran on paper B with twoPass ON: its only common stratum with m-a is (B, ON).
+    scoredRun({ ...B, model: 'm-b', twoPass: true }, 0.5),
+    scoredRun({ model: 'm-b' }, 0, { incomplete: true }),
+    { ...scoredRun({}, 1), gradeState: 'error' },
+    { ...scoredRun({}, 1), state: 'failed', gradeState: 'none', metrics: null },
+  ];
+  const s = Doe.summarizeBatch(runs);
+  assert.equal(s.counts.total, 9);
+  assert.equal(s.counts.scored, 6);
+  assert.equal(s.counts.gradeError, 1);
+  assert.equal(s.counts.failed, 1);
+  const offCell = s.cells.find(c => c.model === 'm-a' && !c.twoPass);
+  assert.equal(offCell.plannedN, 5);
+  assert.equal(offCell.weightedRecall.n, 3);
+  assert.equal(offCell.weightedRecall.mean, 0.5);
+  assert.equal(offCell.weightedRecall.sd, Math.sqrt(((0.25 - 0.5) ** 2 + (0.75 - 0.5) ** 2 + 0) / 2));
+  const paperA = offCell.perPaper.find(p => p.paperIndex === 0).weightedRecall;
+  assert.deepEqual(paperA, { mean: 0.5, sd: Math.sqrt(0.125), n: 2 });
+  assert.deepEqual(offCell.perPaper.find(p => p.paperIndex === 1).weightedRecall, { mean: 0.5, sd: null, n: 1 });
+
+  const twoPass = s.mainEffects.find(e => e.factor === 'twoPass');
+  assert.equal(twoPass.baselineLabel, 'OFF', 'the toggle baseline is OFF even when ON came first');
+  assert.equal(twoPass.comparisons[0].levelLabel, 'ON');
+  // Strata (A, m-a): 0.75 - mean(0.25, 0.75); (B, m-a): 1 - 0.5. m-b has no OFF partner.
+  assert.equal(twoPass.comparisons[0].strataCount, 2);
+  assert.equal(twoPass.comparisons[0].deltaWeightedRecall, (0.25 + 0.5) / 2);
+  assert.equal(twoPass.comparisons[0].validRunsCount, 5);
+  const model = s.mainEffects.find(e => e.factor === 'model');
+  assert.equal(model.baselineLabel, 'm-a');
+  assert.deepEqual({ ...model.comparisons[0], deltaPrecision: model.comparisons[0].deltaPrecision }, {
+    levelLabel: 'm-b', deltaWeightedRecall: -0.5, deltaStrictRecall: -0.5, deltaPrecision: 0, deltaUnmatched: 0, strataCount: 1, validRunsCount: 2,
+  });
+  assert.equal(s.mainEffects.some(e => e.factor === 'useVisual'), false, 'a single-level factor has no effect card');
+  assert.deepEqual(s.byType.map(g => [g.key, g.n]), [['수치', 6]]);
+  assert.deepEqual(s.byDifficulty, []);
+  assert.deepEqual(s.byExternal, []);
+  assert.deepEqual(s.byPaper.map(p => [p.paperIndex, p.plannedN, p.scoredN]), [[0, 6, 3], [1, 3, 3]]);
+
+  const lonely = Doe.summarizeBatch([scoredRun({}, 1), scoredRun({ model: 'm-b', paperHash: PAPER_B.hash }, 0)]);
+  assert.deepEqual(lonely.mainEffects[0].comparisons[0].strataCount, 0);
+  assert.equal(lonely.mainEffects[0].comparisons[0].deltaWeightedRecall, null);
+});
+
+test('exports carry sequence numbers, factor labels and numbers only, with formula-safe text and numeric cells', () => {
+  const [run] = Doe.expandMatrix(baseSpec({ models: ['=HYPERLINK("x")'] }), CAPS).runs;
+  Object.assign(run, {
+    state: 'completed', gradeState: 'graded', jobId: 'job-SECRET', uploadId: 'upload-SECRET', idempotencyKey: 'w8doe-SECRETKEY',
+    requestHash: 'f'.repeat(64), durationSec: 12.5, usage: { inputTokens: 100, outputTokens: 20 },
+    observed: { partial: false, findingCount: 2, verifyPassApplied: true, verifyPassSkippedReason: '', visualAttached: false, visualSkippedReason: 'unsupported', oracleMismatches: 0 },
+    metrics: Doe.computeRunMetrics([{ id: 'F1', quote: 'SECRET_QUOTE' }], KEY, { ...GRADED.grading,
+      items: [{ defectId: 'D1', verdict: 'detected', matchedFindingIds: ['F1'], reason: 'SECRET_REASON' }, ...GRADED.grading.items.slice(1)] }),
+  });
+  const loser = { ...run, runKey: 'k2', seq: 2, model: 'm-low', cellKey: 'c2', metrics: { ...run.metrics, weightedRecall: 0.25 - 12.5, strictRecall: 0 } };
+  const runs = [run, loser];
+  const summary = Doe.summarizeBatch(runs);
+  const runsCsv = Doe.exportRunsCsv(runs);
+  const summaryCsv = Doe.exportSummaryCsv(summary);
+  const json = Doe.exportBatchJson(runs, summary, { createdAt: '2026-12-15T00:00:00.000Z', skippedNotes: [] });
+  for (const text of [runsCsv, summaryCsv, json]) {
+    for (const secret of ['SECRET', 'job-', 'upload-', 'w8doe-', 'f'.repeat(64), PAPER_A.hash, PROMPT_1.id, 'D1', 'quote', 'reason', 'answerKey']) {
+      assert.equal(text.includes(secret), false, secret + ' leaked');
+    }
+  }
+  for (const csv of [runsCsv, summaryCsv]) {
+    assert.ok(csv.startsWith('﻿'));
+    assert.ok(csv.endsWith('\r\n'));
+    assert.equal(csv.replace(/\r\n/g, '').includes('\n'), false);
+  }
+  assert.match(runsCsv, /^﻿seq,paper,model,/);
+  assert.match(runsCsv, /\r\n1,P1,"'=HYPERLINK\(""x""\)",,기본 지시,OFF,OFF,OFF,1,completed,graded,4,1,0,3,0\.25,0\.25,1,0,1,false,true,,false,unsupported,0,12\.5,100,20\r\n/);
+  // A negative delta is a plain number cell: no quote marks, no apostrophe prefix.
+  assert.match(summaryCsv, /\r\nmainEffect,모델,m-low,"'=HYPERLINK\(""x""\)",deltaWeightedRecall,-12\.5,,2,1\r\n/);
+  assert.equal(summaryCsv.includes("'-12.5"), false);
+  const parsed = JSON.parse(json);
+  assert.equal(parsed.runs[0].paper, 'P1');
+  assert.equal(parsed.summary.byPaper[0].paper, 'P1');
+  assert.equal('cellKey' in parsed.summary.cells[0], false);
+});
+
+/* ---------- runner fakes ---------- */
+const flush = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
+function fakeClock() {
+  let now = 1_700_000_000_000, seq = 0;
+  const timers = new Map();
+  return {
+    now: () => now,
+    set: (fn, ms) => { timers.set(++seq, { fn, at: now + ms }); return seq; },
+    clear: id => timers.delete(id),
+    async advance(ms) {
+      now += ms;
+      for (const [id, t] of [...timers].sort((a, b) => a[1].at - b[1].at)) if (t.at <= now) { timers.delete(id); t.fn(); }
+      await flush();
+    },
+  };
+}
+const FINDINGS = [
+  { id: 'F1', pageIndex: 0, verdictLabel: '아님', quote: 'SECRET_QUOTE_1', rationale: 'r' },
+  { id: 'F2', pageIndex: 1, verdictLabel: '맞음', quote: 'q2' },
+  { id: 'F3', pageIndex: 2, verdictLabel: '확인필요', status: 'rejected' },
+];
+function completedJob(id) {
+  return { id, state: 'completed', createdAt: '2026-12-15T00:00:00.000Z', completedAt: '2026-12-15T00:01:30.000Z',
+    usage: { inputTokens: 10, outputTokens: 5 }, result: { status: 'ok', findings: FINDINGS,
+      coverage: { complete: true, verifyPass: { applied: true }, visual: { attached: false, skippedReason: 'off' } },
+      sensorSummary: { oracle: { mismatches: 2 } } } };
+}
+function harness({ runs, authMode = 'atl', handlers = {}, grade, gen = { value: 1 }, storage } = {}) {
+  const clock = fakeClock();
+  const calls = [];
+  const jobs = new Map();
+  const route = path => (path === '/v1/ai/uploads' ? 'upload' : path === '/v1/ai/jobs' ? 'submit' : path.endsWith('/cancel') ? 'cancel' : 'poll');
+  const defaults = {
+    upload: () => ({ upload: { id: 'upload-1', sha256: PAPER_A.hash } }),
+    submit: call => {
+      const id = 'job-' + call.body.idempotencyKey.slice(-8);
+      const replayed = jobs.has(id);
+      jobs.set(id, (jobs.get(id) || 0) + 1);
+      return { job: { id, state: 'queued' }, replayed };
+    },
+    poll: call => ({ job: completedJob(call.path.split('/')[4]) }),
+    cancel: call => ({ job: { id: call.path.split('/')[4], state: 'cancelling' } }),
+  };
+  const aiRequest = async (path, opts = {}) => {
+    const call = { path, opts, route: route(path), body: typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body };
+    calls.push(call);
+    return (handlers[call.route] || defaults[call.route])(call, calls, defaults);
+  };
+  const grades = [];
+  const gradeWithPublishedKey = grade === null ? null : async (fileHash, findings) => {
+    grades.push({ fileHash, findings });
+    return (grade || (() => GRADED))(grades.length);
+  };
+  const store = storage || new Map();
+  const runner = Doe.createBatchRunner({
+    aiRequest, getPdfBytes: async () => new Uint8Array([37, 80, 68, 70]), gradeWithPublishedKey, caps: CAPS,
+    apiBase: 'https://api.example.test', authMode, getConnectionGen: () => gen.value,
+    storage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
+    normalizeFinding: W8Blue.normalizeHostedFinding, projectGradeFindings: W8Blue.projectGradeFindings, canScore,
+    nowFn: clock.now, setTimeoutFn: clock.set, clearTimeoutFn: clock.clear, cryptoApi: globalThis.crypto,
+  });
+  const of = name => calls.filter(c => c.route === name);
+  return { runner, clock, calls, of, grades, gen, store, start: async list => { runner.start(list || runs); await flush(); } };
+}
+const plan = over => Doe.expandMatrix(baseSpec(over), CAPS).runs;
+
+test('runner shares one upload per paper, sends only the BLUE allowlist and grades the shared projection', async () => {
+  const h = harness({ runs: plan({ repeats: 2, maxCalls: 6 }), authMode: 'public', grade: undefined });
+  await h.start();
+  assert.equal(h.of('upload').length, 1, 'both repeats reuse the first upload');
+  assert.equal(h.of('upload')[0].opts.headers['X-Falsify-File-Name'], 'paper.pdf');
+  assert.deepEqual(Object.keys(h.of('submit')[0].body), ['role', 'uploadId', 'prompt', 'model', 'effort', 'useEvidence', 'twoPass', 'useVisual', 'externalOracle', 'idempotencyKey', 'budget']);
+  assert.deepEqual(h.of('submit')[0].body.budget, { maxCalls: 6 });
+  assert.equal(h.of('submit')[0].body.prompt, PROMPT_1.text);
+  assert.match(h.of('submit')[0].body.idempotencyKey, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.notEqual(h.of('submit')[0].body.idempotencyKey, h.of('submit')[1].body.idempotencyKey);
+  await h.clock.advance(2000);
+  const [run] = h.runner.getRuns();
+  assert.equal(run.state, 'completed');
+  assert.equal(run.durationSec, 90);
+  assert.deepEqual(run.observed, { partial: false, findingCount: 3, verifyPassApplied: true, verifyPassSkippedReason: '', visualAttached: false, visualSkippedReason: 'off', oracleMismatches: 2 });
+  assert.equal(run.gradeState, 'none', 'a public batch stays ungraded');
+  assert.equal(h.grades.length, 0);
+
+  const team = harness({ runs: plan({ papers: [PAPER_A] }), authMode: 'atl' });
+  await team.start();
+  assert.equal(team.of('upload')[0].opts.headers['X-Falsify-File-Name'], encodeURIComponent(PAPER_A.label));
+  await team.clock.advance(2000);
+  assert.deepEqual(team.grades[0].findings.map(f => f.id), ['F1'], 'rejected and 맞음 findings never reach the grader');
+  const graded = team.runner.getRuns()[0];
+  assert.equal(graded.gradeState, 'graded');
+  assert.equal(graded.metrics.detected, 1);
+  assert.equal(team.runner.summary().counts.scored, 1);
+});
+
+test('a lost response or a 429 resends the same key and body; only retryFailed issues a new key', async () => {
+  let fail = 'network';
+  const handlers = {
+    submit: (call, calls, defaults) => {
+      if (fail === 'network') { fail = '429'; throw Object.assign(new Error('offline'), { kind: 'network' }); }
+      if (fail === '429') { fail = 'bare429'; throw Object.assign(new Error('slow'), { status: 429, code: 'rate_limited', retryAfter: 5 }); }
+      if (fail === 'bare429') { fail = ''; throw Object.assign(new Error('slow'), { status: 429, code: 'rate_limited' }); }
+      return defaults.submit(call);
+    },
+    poll: call => ({ job: { id: call.path.split('/')[4], state: 'failed', failure: { code: 'provider_error' } } }),
+  };
+  const h = harness({ runs: plan(), handlers });
+  await h.start();
+  const [run] = h.runner.getRuns();
+  assert.equal(run.state, 'pending');
+  assert.equal(run.error, 'network');
+  assert.equal(h.runner.getState().cooldown.submit.blocked, true);
+  await h.clock.advance(60000);
+  assert.equal(h.of('submit').length, 1, 'a lost response is not resent on its own');
+  h.runner.resume();
+  await flush();
+  assert.equal(h.of('submit').length, 2);
+  assert.equal(h.runner.getState().cooldown.submit.until, h.clock.now() + 5000);
+  await h.clock.advance(5000);
+  assert.equal(h.of('submit').length, 3, 'Retry-After resumes automatically');
+  await h.clock.advance(600000);
+  assert.equal(h.of('submit').length, 3, 'a 429 without Retry-After waits for the person');
+  h.runner.resume();
+  await flush();
+  const bodies = h.of('submit').map(c => JSON.stringify(c.body));
+  assert.equal(new Set(bodies).size, 1, 'every resend is the same key and body');
+  assert.equal(run.state, 'running');
+  const firstKey = run.idempotencyKey;
+  await h.clock.advance(2000);
+  assert.equal(run.state, 'failed');
+  assert.equal(run.error, 'provider_error');
+  h.runner.retryFailed();
+  await flush();
+  assert.equal(h.runner.getRuns().length, 1, 'the retry replaces the repeat slot');
+  assert.notEqual(h.of('submit').at(-1).body.idempotencyKey, firstKey);
+  assert.equal(run.idempotencyKey, h.of('submit').at(-1).body.idempotencyKey);
+});
+
+test('a 401 or a changed connection stops new work without switching identity', async () => {
+  const h = harness({ runs: plan({ repeats: 5 }), handlers: { submit: () => { throw Object.assign(new Error('auth'), { status: 401 }); } } });
+  await h.start();
+  assert.equal(h.runner.getState().authPaused, true);
+  const sent = h.of('submit').length;
+  assert.ok(sent <= 3);
+  await h.clock.advance(60000);
+  assert.equal(h.of('submit').length, sent);
+  assert.ok(h.runner.getRuns().every(r => r.state === 'pending'));
+
+  const gen = { value: 1 };
+  const g = harness({ runs: plan({ repeats: 5 }), gen });
+  g.runner.pause();
+  g.runner.start(plan({ repeats: 5 }));
+  gen.value = 2;
+  g.runner.resume();
+  await flush();
+  assert.equal(g.of('submit').length, 3, 'resume binds the batch to the connection the person resumed with');
+  gen.value = 3;
+  await g.clock.advance(2000);
+  assert.equal(g.runner.getState().authPaused, true);
+  assert.equal(g.of('submit').length, 3);
+});
+
+test('grading runs two at a time, a grading failure keeps the BLUE result and retryGrade only regrades', async () => {
+  const waiters = [];
+  let failFirst = true;
+  const grade = () => new Promise((resolve, reject) => waiters.push(() => {
+    if (failFirst) { failFirst = false; reject(Object.assign(new Error('x'), { code: 'ai_unavailable' })); }
+    else resolve(GRADED);
+  }));
+  const h = harness({ runs: plan({ repeats: 3 }), grade });
+  await h.start();
+  await h.clock.advance(2000);
+  assert.equal(h.grades.length, 2, 'at most two grading calls at once');
+  waiters.shift()();
+  await flush();
+  const failed = h.runner.getRuns().find(r => r.gradeState === 'error');
+  assert.equal(failed.state, 'completed');
+  assert.equal(failed.gradeError, 'ai_unavailable');
+  assert.equal(h.grades.length, 3);
+  while (waiters.length) { waiters.shift()(); await flush(); }
+  const jobsBefore = h.of('submit').length, pollsBefore = h.of('poll').length;
+  assert.equal(h.runner.retryGrade(failed.runKey), true);
+  await flush();
+  waiters.shift()();
+  await flush();
+  assert.equal(failed.gradeState, 'graded');
+  assert.equal(h.of('submit').length, jobsBefore);
+  assert.equal(h.of('poll').length, pollsBefore);
+  assert.equal(h.runner.summary().counts.scored, 3);
+});
+
+test('cancelAll cancels queued runs, running jobs and a job id that arrives after the click', async () => {
+  let release;
+  const handlers = {
+    submit: (call, calls, defaults) => calls.filter(c => c.route === 'submit').length === 2
+      ? new Promise(resolve => { release = () => resolve(defaults.submit(call)); })
+      : defaults.submit(call),
+    poll: call => ({ job: { id: call.path.split('/')[4], state: call.path.endsWith(h.runner.getRuns()[0].jobId) ? 'completed' : 'cancelled', result: { status: 'ok', findings: [] } } }),
+  };
+  const h = harness({ runs: plan({ repeats: 5 }), handlers, grade: null });
+  await h.start();
+  h.runner.cancelAll();
+  await flush();
+  const runs = h.runner.getRuns();
+  assert.deepEqual(runs.slice(3).map(r => r.state), ['cancelled', 'cancelled']);
+  assert.equal(runs[1].state, 'submitting');
+  release();
+  await flush();
+  assert.equal(h.of('cancel').length, 3, 'two running jobs and the late one');
+  assert.equal(runs[1].state, 'cancelling');
+  await h.clock.advance(2000);
+  assert.equal(runs[0].state, 'completed', 'a job that finished first stays completed');
+  assert.deepEqual(runs.slice(1, 3).map(r => r.state), ['cancelled', 'cancelled']);
+  assert.equal(h.of('submit').length, 3);
+});
+
+test('the saved batch keeps accepted job ids and labels only and resumes for the same scope alone', async () => {
+  const h = harness({ runs: plan({ repeats: 2, prompts: [PROMPT_2] }) });
+  await h.start();
+  await h.clock.advance(2000);
+  const saved = h.store.get(Doe.STORAGE_KEY);
+  const parsed = JSON.parse(saved);
+  assert.deepEqual([parsed.version, parsed.apiBase, parsed.authMode, parsed.connectionGen], [1, 'https://api.example.test', 'atl', 1]);
+  assert.equal(parsed.runs.length, 2);
+  for (const secret of ['SECRET', 'upload-1', 'w8doe-', '"D1"', 'idempotencyKey', 'requestHash', 'uploadId', 'promptText']) {
+    assert.equal(saved.includes(secret), false, secret + ' was saved');
+  }
+  assert.equal(parsed.runs[0].metrics.detected, 1);
+
+  const other = harness({ storage: h.store });
+  assert.equal(other.runner.resumePersisted(undefined, { apiBase: 'https://api.example.test', authMode: 'atl', connectionGen: 2 }), null);
+  assert.equal(other.runner.resumePersisted(undefined, { apiBase: 'https://other.example.test', authMode: 'atl', connectionGen: 1 }), null);
+
+  // A batch saved mid-run polls its accepted jobs again after a reload.
+  const midway = harness({ runs: plan({ repeats: 2 }), handlers: { poll: call => ({ job: { id: call.path.split('/')[4], state: 'running' } }) } });
+  await midway.start();
+  const reload = harness({ storage: midway.store });
+  const restored = reload.runner.resumePersisted();
+  assert.equal(restored.length, 2);
+  assert.equal(restored[0].paperLabel, 'P1');
+  assert.equal(restored[0].promptText, '');
+  await reload.clock.advance(2000);
+  assert.equal(reload.of('poll').length, 2);
+  assert.equal(reload.of('submit').length, 0);
+  assert.ok(reload.runner.getRuns().every(r => r.state === 'completed' && r.gradeState === 'graded'));
+});

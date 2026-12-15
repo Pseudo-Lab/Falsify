@@ -78,8 +78,12 @@ async function stubFetch(url, init, env) {
     await db.prepare('INSERT INTO ai_stub_calls (host, path, method) VALUES (?1, ?2, ?3)')
       .bind(requestUrl.hostname, requestUrl.pathname, method).run();
   }
+  if (requestUrl.hostname === 'auth.atlassian.com') {
+    return reply(200, { access_token: 'access:acct-alpha', refresh_token: 'refresh:rotated', expires_in: 3600 });
+  }
   if (requestUrl.hostname === 'api.atlassian.com') {
     if (!requestUrl.pathname.endsWith('/wiki/rest/api/user/current')) return new Response('not found', { status: 404 });
+    if (mode === 'identity-rate-limited') return new Response('slow', { status: 429, headers: { 'Retry-After': '7' } });
     if (mode === 'identity-no-account') return reply(200, { email: 'leak@example.test', displayName: 'Leak Name' });
     if (mode === 'identity-forbidden') return new Response('denied', { status: 403 });
     if (mode === 'identity-down') return new Response('down', { status: 500 });
@@ -493,7 +497,7 @@ test('hosting off leaves legacy gateways unchanged and exposes enabled:false', a
       execution: 'server',
       models: DEFAULT_MODELS,
       efforts: DEFAULT_EFFORTS,
-      limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
+      limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 3, jobsPerOwnerHour: 20 },
       openAccess: { enabled: false, accessKeyRequired: false },
       modelProviders: {
         'claude-opus-5-5': 'anthropic',
@@ -615,6 +619,37 @@ test('an unresolved Confluence identity is a fixed 401/503 with a requestId', as
     const missing = await upload(call, null, pdfBytes('missing'));
     assert.equal(missing.status, 401);
   });
+});
+
+test('a session refreshed before a failed identity lookup still comes back on the error', async () => {
+  const cases = [
+    { mode: 'identity-rate-limited', status: 429, code: 'rate_limited', retryAfter: '7' },
+    { mode: 'identity-down', status: 503, code: 'ai_unavailable', retryAfter: null },
+  ];
+  const oauth = { ATLASSIAN_CLIENT_ID: 'falsify-test-client', ATLASSIAN_CLIENT_SECRET: 'falsify-test-secret' };
+  for (const item of cases) {
+    await withApp({ ...CONFLUENCE_ENV, ...oauth, AI_STUB_MODE: item.mode }, async (mf, call) => {
+      // The access token is inside the refresh window, so the gateway rotates it before the lookup.
+      const expiring = sealSession({
+        accessToken: 'access:acct-alpha',
+        refreshToken: 'refresh:test',
+        accessExp: Date.now() + 1000,
+        envelopeExp: Date.now() + 12 * 3600e3,
+        rotations: 0,
+        cloudId: CLOUD,
+        siteUrl: 'https://falsify.atlassian.net',
+      });
+      const res = await upload(call, expiring, pdfBytes(item.mode));
+      assert.equal(res.status, item.status, item.mode);
+      assert.equal(res.body.error.code, item.code, item.mode);
+      assert.equal(res.headers.get('Retry-After'), item.retryAfter, item.mode);
+      assert.equal(await stubCalls(mf, '/oauth/token', 'POST'), 1, 'the refresh token was spent');
+      const rotated = res.headers.get('X-Falsify-Confluence-Session');
+      assert.ok(rotated && rotated !== expiring, 'the rotated session is not lost with the error');
+      assert.equal(res.headers.get('Access-Control-Expose-Headers'), 'X-Falsify-Confluence-Session, Retry-After');
+      assert.equal(res.text.includes('refresh:rotated'), false, 'only the sealed session leaves the gateway');
+    });
+  }
 });
 
 test('uploads enforce size, mime, name, ownership and metadata-only storage', async () => {
@@ -2083,7 +2118,7 @@ test('guest uploads are capped globally and by a byte limit the guest learns fro
     assert.equal(asPassword.body.limits.maxUploadBytes, 100);
     assert.equal(unknown.status, 200);
     assert.equal(unknown.body.limits.maxUploadBytes, 100);
-    assert.deepEqual(Object.keys(asGuest.body.limits).sort(), ['maxCallsPerJob', 'maxPromptChars', 'maxUploadBytes']);
+    assert.deepEqual(Object.keys(asGuest.body.limits).sort(), ['activeJobsPerOwner', 'jobsPerOwnerHour', 'maxCallsPerJob', 'maxPromptChars', 'maxUploadBytes']);
 
     const tooBig = await upload(call, token, Buffer.alloc(41, 0x25));
     assert.equal(tooBig.status, 413);
@@ -2282,7 +2317,7 @@ test('guest status, cancel, replay and artifact calls are capped before the runt
   });
 });
 
-test('capabilities report the call cap each caller is held to', async () => {
+test('capabilities report the call and job caps each caller is held to', async () => {
   const operator = 'fso_' + 'o'.repeat(43);
   const guestCap = aiSettings({}).guestMaxCallsPerJob;
   await withApp({
@@ -2297,18 +2332,29 @@ test('capabilities report the call cap each caller is held to', async () => {
     assert.equal(unsigned.status, 200);
     assert.equal(unsigned.body.limits.maxCallsPerJob, guestCap, 'unsigned open access runs as pub:open');
     assert.equal(unsigned.body.limits.maxUploadBytes, 4096, 'unsigned callers keep the deployment upload cap');
-    assert.deepEqual(Object.keys(unsigned.body.limits), ['maxUploadBytes', 'maxPromptChars', 'maxCallsPerJob']);
+    assert.deepEqual(Object.keys(unsigned.body.limits), ['maxUploadBytes', 'maxPromptChars', 'maxCallsPerJob', 'activeJobsPerOwner', 'jobsPerOwnerHour']);
+    // pub:open shares the deployment active cap and is held to the guest hourly cap per client IP.
+    assert.equal(unsigned.body.limits.activeJobsPerOwner, 3);
+    assert.equal(unsigned.body.limits.jobsPerOwnerHour, 6);
     const asGuest = await call('GET', '/v1/ai/capabilities', { token: guest });
     assert.equal(asGuest.body.limits.maxCallsPerJob, guestCap);
+    assert.equal(asGuest.body.limits.activeJobsPerOwner, 1);
+    assert.equal(asGuest.body.limits.jobsPerOwnerHour, 6);
     const asPassword = await call('GET', '/v1/ai/capabilities', { token: ada.body.token });
     assert.equal(asPassword.body.limits.maxCallsPerJob, 24);
+    assert.equal(asPassword.body.limits.activeJobsPerOwner, 3, 'the default active cap is 3');
+    assert.equal(asPassword.body.limits.jobsPerOwnerHour, 20, 'the default hourly cap is 20');
     const asOperator = await call('GET', '/v1/ai/capabilities', { token: operator });
     assert.equal(asOperator.body.limits.maxCallsPerJob, 40);
+    assert.equal(asOperator.body.limits.activeJobsPerOwner, 4);
+    assert.equal(asOperator.body.limits.jobsPerOwnerHour, 600);
     assert.equal(asOperator.body.blueJobs, true);
   });
-  await withApp({ AI_OPEN_ACCESS: 'false', AI_MAX_CALLS_PER_JOB: '24' }, async (_mf, call) => {
+  await withApp({ AI_OPEN_ACCESS: 'false', AI_MAX_CALLS_PER_JOB: '24', AI_JOBS_PER_OWNER_HOUR: '120', AI_ACTIVE_JOBS_PER_OWNER: '15' }, async (_mf, call) => {
     const unsigned = await call('GET', '/v1/ai/capabilities');
     assert.equal(unsigned.body.limits.maxCallsPerJob, 24, 'without open access the deployment cap is reported');
+    assert.equal(unsigned.body.limits.jobsPerOwnerHour, 120, 'the env override is reported');
+    assert.equal(unsigned.body.limits.activeJobsPerOwner, 15);
   });
 });
 
@@ -2330,7 +2376,7 @@ const DEFAULT_CAPABILITIES = {
   execution: 'server',
   models: DEFAULT_MODELS,
   efforts: DEFAULT_EFFORTS,
-  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
+  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 3, jobsPerOwnerHour: 20 },
   openAccess: { enabled: false, accessKeyRequired: false },
   blueJobs: true,
   modelJobs: true,
@@ -2482,7 +2528,7 @@ const ENABLED_CAPABILITIES = {
   execution: 'server',
   models: DEFAULT_MODELS,
   efforts: DEFAULT_EFFORTS,
-  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24 },
+  limits: { maxUploadBytes: 4096, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 3, jobsPerOwnerHour: 20 },
   openAccess: { enabled: false, accessKeyRequired: false },
   modelProviders: {
     'claude-opus-5-5': 'anthropic',
@@ -2581,7 +2627,7 @@ test('paper forwards guest and member bodies verbatim and does not spend the tok
     // Unsigned open-access callers run as pub:open and see the guest call cap.
     assert.equal(JSON.stringify({
       ...ENABLED_CAPABILITIES,
-      limits: { ...ENABLED_CAPABILITIES.limits, maxCallsPerJob: aiSettings({}).guestMaxCallsPerJob },
+      limits: { ...ENABLED_CAPABILITIES.limits, maxCallsPerJob: aiSettings({}).guestMaxCallsPerJob, jobsPerOwnerHour: aiSettings({}).guestJobsPerOwnerHour },
       paperTools: { enabled: true },
     }), JSON.stringify({
       ...capabilities.body,

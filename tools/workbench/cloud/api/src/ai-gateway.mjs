@@ -621,7 +621,14 @@ function capabilitiesResponse(settings, operatorView = false) {
     execution: 'server',
     models: settings.models,
     efforts: settings.efforts,
-    limits: { maxUploadBytes: settings.maxUploadBytes, maxPromptChars: settings.maxPromptChars, maxCallsPerJob: settings.maxCallsPerJob },
+    // The two job caps are public policy numbers so a batch page can size itself to the caller.
+    limits: {
+      maxUploadBytes: settings.maxUploadBytes,
+      maxPromptChars: settings.maxPromptChars,
+      maxCallsPerJob: settings.maxCallsPerJob,
+      activeJobsPerOwner: settings.activeJobsPerOwner,
+      jobsPerOwnerHour: settings.jobsPerOwnerHour,
+    },
     openAccess: {
       enabled: settings.openAccess,
       accessKeyRequired: settings.openAccess === true && settings.openAccessKey.length > 0,
@@ -1816,6 +1823,7 @@ export async function handleAiRequest(ctx) {
       // Only the name is logged: messages can carry SQL, tokens or payload fragments.
       console.error(JSON.stringify({ event: 'unhandled_ai_error', route: ctx.match?.template || 'unknown', name: error?.name || 'unknown' }));
     }
-    return withRefreshed(errorResponse(known, requestId), refreshed);
+    // An identity lookup that fails after the OAuth refresh still hands back the rotated session.
+    return withRefreshed(errorResponse(known, requestId), refreshed || error?.refreshed);
   }
 }

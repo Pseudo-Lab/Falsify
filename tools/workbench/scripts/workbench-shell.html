@@ -15,6 +15,7 @@
       <li data-step="edit"><em>2</em>논문 편집</li>
       <li data-step="review"><em>3</em>AI 검수</li>
     </ol>
+    <button type="button" id="w8-doe-desk" class="booth-desk-rec">배치 DOE 실험</button>
     <a class="booth-desk-rec" href="index.html">고급 Workbench</a>
   </header>
   <header class="booth-top">
@@ -116,6 +117,10 @@
           <span class="main"><span class="booth-lab">예제로 체험</span><span class="title">빛과 묘목의 성장</span><span class="hint">표의 수치 하나를 바꾸고 결과 문장과 비교해 보세요.</span></span>
           <span class="stub"><span class="n">1</span><span class="u">쪽</span><span class="go">체험 →</span></span>
         </button>
+        <button type="button" id="w8-doe-open" class="booth-tk booth-tk-h">
+          <span class="main"><span class="booth-lab">여러 조건 비교</span><span class="title">배치 DOE 실험</span><span class="hint">여러 논문 × 모델 × 프롬프트 × 옵션을 한 번에 실행하고 공개 정답지로 비교해요.</span></span>
+          <span class="stub" aria-hidden="true"><span class="go">열기 →</span></span>
+        </button>
       </div>
       <div id="w8-search" data-api-base="{{PAPER_SEARCH_API}}" data-sync-base="{{TEAM_API}}"></div>
       <button id="w8-return" class="booth-btn line wide" type="button" hidden>현재 논문으로 돌아가기</button>
@@ -157,4 +162,5 @@
       </div>
     </section>
   </section>
+  <section id="w8-doe" class="w8-doe" aria-label="배치 DOE 실험" hidden></section>
 </main>

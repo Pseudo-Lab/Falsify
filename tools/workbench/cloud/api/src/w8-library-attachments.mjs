@@ -408,6 +408,23 @@ async function requireAttachmentsContext(ctx, session, withQuery = true) {
   return { cfg, key, query: withQuery ? parseQueryParams(ctx.url) : null };
 }
 
+function isAnswerKeyAttachment(entry, parentPageId, wanted) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.status !== undefined && entry.status !== 'current') return false;
+  if (!isDirectRootContainer(entry, parentPageId, false)) return false;
+  if (baseMediaType(entry.mediaType) !== 'application/json') return false;
+  return typeof entry.title === 'string' && ANSWER_KEY_TITLE.test(entry.title) &&
+    typeof entry.comment === 'string' && entry.comment.trim().toLowerCase() === wanted;
+}
+
+function isValidAnswerKey(parsed, fileHash) {
+  return Boolean(parsed && typeof parsed === 'object' &&
+    parsed.schema === 'falsify.red-gold-ledger.v1' &&
+    String(parsed.paper?.fileHash || '').toLowerCase() === fileHash &&
+    typeof parsed.week === 'string' &&
+    Array.isArray(parsed.defects) && parsed.defects.length > 0);
+}
+
 // A published answer key is a JSON attachment on the library root whose comment is
 // "sha256:<paper file hash>". Returns the parsed ledger, or null when none is published.
 async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
@@ -426,12 +443,7 @@ async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
     if (response.status === 404) fail(403, 'parent_not_allowed');
     const payload = await confluenceInternal.readUpstreamJson(response);
     if (!Array.isArray(payload?.results)) fail(502, 'upstream_invalid');
-    item = payload.results.find(entry => entry && typeof entry === 'object' &&
-      (entry.status === undefined || entry.status === 'current') &&
-      isDirectRootContainer(entry, cfg.parentPageId, false) &&
-      baseMediaType(entry.mediaType) === 'application/json' &&
-      typeof entry.title === 'string' && ANSWER_KEY_TITLE.test(entry.title) &&
-      typeof entry.comment === 'string' && entry.comment.trim().toLowerCase() === wanted);
+    item = payload.results.find(entry => isAnswerKeyAttachment(entry, cfg.parentPageId, wanted));
     cursor = cursorFromNext(payload?._links?.next, session.cloudId, cfg.parentPageId);
     if (item || !cursor) break;
   }
@@ -440,12 +452,7 @@ async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
   const bytes = await downloadAttachmentBytes(ctx, base, session, cfg.parentPageId, String(item.id), MAX_ANSWER_KEY_BYTES);
   let parsed;
   try { parsed = JSON.parse(decoder.decode(bytes)); } catch { return null; }
-  const valid = parsed && typeof parsed === 'object' &&
-    parsed.schema === 'falsify.red-gold-ledger.v1' &&
-    String(parsed.paper?.fileHash || '').toLowerCase() === fileHash &&
-    typeof parsed.week === 'string' &&
-    Array.isArray(parsed.defects) && parsed.defects.length > 0;
-  return valid ? parsed : null;
+  return isValidAnswerKey(parsed, fileHash) ? parsed : null;
 }
 
 export async function handleW8AnswerKeys(ctx, session) {

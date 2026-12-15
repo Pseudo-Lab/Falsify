@@ -32,7 +32,7 @@
     "AI_MAX_CALLS_PER_JOB": "24",
     "AI_DEFAULT_CALLS": "12",
     "AI_UPLOADS_PER_OWNER_HOUR": "60",
-    "AI_JOBS_PER_OWNER_HOUR": "20",
+    "AI_JOBS_PER_OWNER_HOUR": "120",
     "AI_ACTIVE_JOBS_PER_OWNER": "15",
     // Owner-paid policy. The token budget gates NEW model-call jobs on usage recorded from terminal
     // snapshots in the current window; 0 disables it. It is a policy limit, not an exact provider

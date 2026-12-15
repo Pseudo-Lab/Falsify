@@ -1,0 +1,560 @@
+/* Batch DOE view of the W8 workbench: paper pool, factor matrix, live run queue and DOE dashboard.
+   FalsifyW8DoeCore plans, runs and summarises the batch; hosted calls go only through
+   FalsifyW8Team.aiRequest. DOE runs never enter the single-paper review, its run events or paper sync. */
+(function (root, factory) {
+  const api = factory(root);
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.FalsifyW8DoeUi = api;
+})(typeof globalThis === 'object' ? globalThis : this, function (root) {
+  'use strict';
+
+  const DEFAULT_MODELS = ['claude-sonnet-5-5', 'gemini-4-neon-high'];
+  const OPTION_FACTORS = [['twoPass', '2단계 자체 검증'], ['useVisual', '그림·수식 시각 첨부'], ['externalOracle', '외부 오라클']];
+  const LEVELS = { off: [false], on: [true], both: [false, true] };
+  const LEVEL_LABELS = [['off', 'OFF'], ['on', 'ON'], ['both', '둘 다(A/B)']];
+  const ORACLE_SCOPE = '서지 메타데이터(제목·저자·연도·인용문 일부, DOI, NCT)를 외부 API(Crossref/Europe PMC/OpenAlex/DataCite/ClinicalTrials.gov)로 조회합니다.';
+  const RUN_STATES = { pending: '대기', uploading: '업로드 중', submitting: '접수 중', queued: '대기열', running: '실행 중', cancelling: '취소 중', completed: '완료', failed: '실패', cancelled: '취소', interrupted: '중단' };
+  const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+  const KEY_LABELS = { findingType: '결함 유형', difficulty: '난이도', externalLookupRequired: '외부 조회 필요', total: '결함 수', detected: '탐지', partial: '부분', missed: '놓침', weightedRecall: 'Weighted Recall', strictRecall: 'Strict Recall', n: 'n' };
+
+  function el(doc, tag, props, ...kids) {
+    const node = doc.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (key === 'text') node.textContent = value;
+      else if (/^(?:aria-|data-)|^(?:for|role|accept)$/.test(key)) node.setAttribute(key, value);
+      else node[key] = value;
+    }
+    for (const kid of kids) if (kid !== null && kid !== undefined && kid !== false) node.append(kid);
+    return node;
+  }
+  function on(node, type, fn) { node.addEventListener(type, fn); return node; }
+  function pct(value) { return Number.isFinite(value) ? (value * 100).toFixed(1) + '%' : '—'; }
+  function delta(value) { return Number.isFinite(value) ? (value > 0 ? '+' : '') + (value * 100).toFixed(1) + '%p' : '—'; }
+  function num(value) { return Number.isFinite(value) ? (Number.isInteger(value) ? String(value) : value.toFixed(2)) : '—'; }
+  function secs(value) { return Number.isFinite(value) ? Math.round(value) + '초' : '—'; }
+  function stat(s, fmt = pct) { return s && Number.isFinite(s.mean) ? fmt(s.mean) + (Number.isFinite(s.sd) ? ' ± ' + fmt(s.sd) : '') : '—'; }
+  function cellValue(key, value) {
+    if (typeof value === 'number') return /recall|precision|rate/i.test(key) ? pct(value) : num(value);
+    return value === null || value === undefined ? '—' : String(value);
+  }
+  function positiveInt(value, fallback) { const n = Number(value); return Number.isInteger(n) && n >= 1 ? n : fallback; }
+  function optionFlags(x) { return [x.twoPass && '2P', x.useVisual && 'V', x.externalOracle && 'O'].filter(Boolean).join('·') || '—'; }
+  async function sha256Hex(cryptoApi, bytes) {
+    const digest = await cryptoApi.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function blobBytes(blob) { return new Uint8Array(await blob.arrayBuffer()); }
+  function teamPromptText(raw) {
+    const text = String(raw || '').replace(/^\uFEFF/, '').trim();
+    if (!text.startsWith('{')) return text;
+    try { const parsed = JSON.parse(text); return String(parsed.prompt || parsed.instructions || parsed.text || '').trim(); } catch { return text; }
+  }
+  function effortFor(model, caps) {
+    const efforts = caps.efforts || [];
+    if (/^(?:gemini-|agy(?:-|$))/i.test(model)) return 'high';
+    if (efforts.includes(caps.blueDefaultEffort)) return caps.blueDefaultEffort;
+    return efforts.includes('high') ? 'high' : efforts[0] || '';
+  }
+  function answerKeyBadge(paper) {
+    if (paper.error) return paper.error;
+    if (!paper.hash || paper.answerKey === undefined) return '확인 중…';
+    if (!paper.answerKey) return '미채점 (Confluence 미연결)';
+    return paper.answerKey.available ? '공개 정답지 ✓ (' + paper.answerKey.week + ' · ' + paper.answerKey.defectCount + '결함)' : '정답지 없음';
+  }
+  function elapsedLabel(runs, now) {
+    const starts = runs.map(r => r.startedAt).filter(Boolean);
+    if (!starts.length) return '';
+    const end = runs.some(r => !TERMINAL.has(r.state)) ? now : Math.max(...runs.map(r => r.completedAt || 0));
+    const total = Math.max(0, Math.round((end - Math.min(...starts)) / 1000));
+    return ' · 경과 ' + Math.floor(total / 60) + '분 ' + (total % 60) + '초';
+  }
+  function activeCooldown(cool, now) {
+    if (!cool) return null;
+    if (typeof cool.retryAfterSec === 'number') return cool;
+    const entries = Object.values(cool).filter(Boolean);
+    if (!entries.length) return null;
+    if (entries.some(c => c.blocked)) return { blocked: true, retryAfterSec: 0 };
+    const maxUntil = Math.max(...entries.map(c => Number(c.until) || 0));
+    return maxUntil > now ? { blocked: false, retryAfterSec: Math.ceil((maxUntil - now) / 1000) } : null;
+  }
+  function queueAlert(state) {
+    if (state?.authPaused) return 'Confluence 연결이 끊기거나 계정이 바뀌어 새 실행을 멈췄어요. 다시 연결하면 같은 인증으로 이어서 실행해요.';
+    const cool = activeCooldown(state?.cooldown, Date.now());
+    if (!cool) return '';
+    return cool.retryAfterSec > 0 ? '서버 요청 한도에 도달했어요. ' + cool.retryAfterSec + '초 뒤 자동으로 이어서 실행해요.' : '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.';
+  }
+  async function callAi(team, aiBase, authMode, path, opts = {}) {
+    const isUpload = path === '/v1/ai/uploads';
+    const body = !isUpload && typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body;
+    const rawName = opts.headers?.['X-Falsify-File-Name'] || opts.headers?.['x-falsify-file-name'] || '';
+    const fileName = opts.fileName || (rawName ? decodeURIComponent(rawName) : 'paper.pdf');
+    try {
+      return await team.aiRequest(aiBase, path, { method: opts.method, body, ...(isUpload ? { fileName } : {}), auth: authMode === 'atl' });
+    } catch (err) {
+      if (err && typeof err === 'object' && err.retryAfter === undefined) err.retryAfter = err.retryAfterSec;
+      throw err;
+    }
+  }
+  function downloadJson(doc, text, filename) {
+    const view = doc.defaultView || root;
+    const url = view.URL.createObjectURL(new view.Blob([text], { type: 'application/json' }));
+    el(doc, 'a', { href: url, download: filename }).click();
+    view.setTimeout(() => view.URL.revokeObjectURL(url), 1000);
+  }
+
+  // Every collaborator can be injected for tests; the page uses the globals the other scripts define.
+  function resolveDeps(host, options) {
+    const pick = (key, name) => options[key] || root[name];
+    return {
+      doc: options.doc || host.ownerDocument || root.document,
+      team: pick('team', 'FalsifyW8Team'), core: pick('core', 'FalsifyW8DoeCore'), blue: pick('blue', 'FalsifyW8Blue'),
+      csv: pick('csv', 'FalsifyW8Csv'), grading: pick('grading', 'FalsifyW8Grading'),
+      presets: pick('prompts', 'FalsifyPromptInstructions')?.PRESETS?.blue || [],
+      config: pick('config', 'FalsifyCloudConfig') || {},
+      storage: pick('storage', 'localStorage'), cryptoApi: pick('crypto', 'crypto'),
+    };
+  }
+
+  function mount(host, options = {}) {
+    const { doc, team, core, blue, csv, grading, presets, config, storage, cryptoApi } = resolveDeps(host, options);
+    const reconnect = options.reconnect || (() => team.connect({ paperLibrary: true }).then(refreshTeam));
+    const aiBase = config.hostedAi?.apiBase || '';
+    const presetText = tier => presets.find(p => p.tier === tier)?.prompt || '';
+    const st = {
+      caps: null, papers: [], localSeq: 0, attachments: [], attCursor: '', teamPrompts: [], promptCursor: '', customSeq: 0,
+      prompts: [
+        { id: 'p0', label: '기본 BLUE (P0 v8.1)', text: presetText('P0'), selected: true, privatePrompt: false },
+        { id: 'p2', label: '교차 검증 BLUE (P2 v8.1)', text: presetText('P2'), selected: false, privatePrompt: false },
+      ],
+      models: new Set(), levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
+      consent: false, authMode: '', runner: null, clock: 0, shown: false, destroyed: false,
+    };
+    const n = {};
+    const td = value => el(doc, 'td', { text: String(value ?? '') });
+    const thead = labels => el(doc, 'thead', {}, el(doc, 'tr', {}, ...labels.map(text => el(doc, 'th', { scope: 'col', text }))));
+    const table = (labels, body) => el(doc, 'div', { className: 'w8-doe-scroll' }, el(doc, 'table', { className: 'w8-doe-table' }, thead(labels), body));
+    const button = (text, fn, props) => on(el(doc, 'button', { type: 'button', className: 'booth-btn line slim', text, ...props }), 'click', fn);
+    const section = (title, ...kids) => el(doc, 'section', { className: 'w8-doe-card' }, el(doc, 'h3', { className: 'w8-doe-title', text: title }), ...kids);
+    const fieldset = (legend, ...kids) => el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: legend }), ...kids);
+    const field = (label, input) => el(doc, 'label', { className: 'w8-doe-field' }, el(doc, 'span', { text: label }), input);
+    function checkbox(label, checked, fn) {
+      const input = on(el(doc, 'input', { type: 'checkbox', checked }), 'change', () => fn(input.checked));
+      return el(doc, 'label', { className: 'w8-doe-check' }, input, el(doc, 'span', { text: label }));
+    }
+    const currentRuns = () => st.runner?.getState()?.runs || [];
+    const readyPapers = () => st.papers.filter(p => p.hash && p.bytes);
+    const needsTeam = () => st.papers.some(p => p.source === 'team') || st.prompts.some(p => p.selected && p.id.startsWith('team:'));
+
+    /* ---------- papers ---------- */
+    async function fillPaper(paper, bytes) {
+      paper.bytes = bytes;
+      paper.hash = await sha256Hex(cryptoApi, bytes);
+      paper.answerKey = team.isConnected() ? await team.getAnswerKeyMeta(paper.hash).catch(() => ({ available: false })) : null;
+    }
+    async function addTeamPaper(item) {
+      const paper = { key: 'att:' + item.attachmentId, source: 'team', label: item.title, hash: '', bytes: null };
+      st.papers.push(paper);
+      paintPapers();
+      try { await fillPaper(paper, await blobBytes(await team.getPaperAttachment(item.attachmentId))); }
+      catch (err) { paper.error = err.message || 'PDF를 받지 못했어요.'; }
+      paintPapers();
+    }
+    async function addLocalFiles(files) {
+      const added = files.map(file => ({ key: 'local:' + ++st.localSeq, source: 'local', label: file.name, file, hash: '', bytes: null }));
+      st.papers.push(...added);
+      paintPapers();
+      await Promise.all(added.map(async paper => fillPaper(paper, await blobBytes(paper.file))));
+      paintPapers();
+    }
+    function removePaper(key) { st.papers = st.papers.filter(p => p.key !== key); paintPapers(); }
+    async function refreshAnswerKeys() {
+      const unknown = st.papers.filter(p => p.hash && !p.answerKey);
+      await Promise.all(unknown.map(async p => { p.answerKey = team.isConnected() ? await team.getAnswerKeyMeta(p.hash).catch(() => ({ available: false })) : null; }));
+    }
+    async function fetchPage(list, cursor, map) {
+      const res = await list(cursor ? { cursor } : {});
+      const items = (Array.isArray(res?.items) ? res.items : []).filter(item => item?.attachmentId).map(map);
+      return { items, cursor: typeof res?.nextCursor === 'string' ? res.nextCursor : '' };
+    }
+    async function loadAttachments(more) {
+      if (!team.isConnected()) { st.attachments = []; st.attCursor = ''; n.attStatus.textContent = '팀 PDF는 Confluence에 연결하면 고를 수 있어요.'; return paintPapers(); }
+      n.attStatus.textContent = '팀 PDF 목록을 불러오는 중…';
+      try {
+        const page = await fetchPage(team.listPaperAttachments, more && st.attCursor, i => ({ attachmentId: String(i.attachmentId), title: String(i.title || '첨부 PDF') }));
+        st.attachments = more ? st.attachments.concat(page.items) : page.items;
+        st.attCursor = page.cursor;
+        n.attStatus.textContent = st.attachments.length ? '' : '팀 공간에 PDF 첨부가 없어요.';
+      } catch (err) { n.attStatus.textContent = err.message || '팀 PDF 목록을 불러오지 못했어요.'; }
+      paintPapers();
+    }
+    function attachmentRow(item) {
+      const key = 'att:' + item.attachmentId;
+      const paper = st.papers.find(p => p.key === key);
+      const box = checkbox(item.title, !!paper, checked => (checked ? void addTeamPaper(item) : removePaper(key)));
+      return el(doc, 'li', { className: 'w8-doe-item' }, box, paper ? el(doc, 'span', { className: 'w8-doe-badge', text: answerKeyBadge(paper) }) : null);
+    }
+    function localRow(paper) {
+      return el(doc, 'li', { className: 'w8-doe-item' }, el(doc, 'span', { className: 'w8-doe-name', text: paper.label }),
+        el(doc, 'span', { className: 'w8-doe-badge', text: answerKeyBadge(paper) }), button('빼기', () => removePaper(paper.key)));
+    }
+    function paintPapers() {
+      n.mode.textContent = needsTeam() ? '팀 PDF나 팀 프롬프트가 있어 Confluence 인증으로만 실행해요. 연결이 끊기면 새 실행을 멈추고 다시 연결을 기다려요.'
+        : team.isConnected() ? 'Confluence 인증으로 실행하고, 공개 정답지가 있는 논문은 자동 채점해요.'
+          : '로컬 PDF만 고르면 Confluence 연결 없이 공개 실행할 수 있어요. 공개 실행 결과는 채점하지 않아요.';
+      n.attConnect.hidden = team.isConnected();
+      n.attMore.hidden = !st.attCursor;
+      n.attList.replaceChildren(...st.attachments.map(attachmentRow));
+      n.localList.replaceChildren(...st.papers.filter(p => p.source === 'local').map(localRow));
+      paintPreview();
+    }
+
+    /* ---------- factors ---------- */
+    async function loadCaps() {
+      try {
+        st.caps = await team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: team.isConnected() });
+        n.capsStatus.textContent = st.caps.enabled === false ? '이 서버에서는 내장 BLUE 실행이 꺼져 있어요.' : '';
+      } catch (err) {
+        st.caps = null;
+        n.capsStatus.textContent = 'AI 서버 정보를 불러오지 못했어요. ' + (err.message || '');
+        return;
+      }
+      const models = Array.isArray(st.caps.models) ? st.caps.models : [];
+      st.models = new Set([...st.models].filter(m => models.includes(m)));
+      if (!st.models.size) st.models = new Set(DEFAULT_MODELS.filter(m => models.includes(m)));
+      if (!st.models.size && models.length) st.models.add(models[0]);
+      const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
+      n.concurrency.max = cap;
+      n.concurrency.value = String(Math.min(positiveInt(n.concurrency.value, 4), cap));
+    }
+    async function loadTeamPrompts(more) {
+      if (!team.isConnected()) { st.teamPrompts = []; st.promptCursor = ''; return paintPrompts(); }
+      try {
+        const page = await fetchPage(team.listBluePrompts, more && st.promptCursor, i => ({ attachmentId: String(i.attachmentId), label: String(i.label || i.title || '팀 프롬프트') }));
+        st.teamPrompts = more ? st.teamPrompts.concat(page.items) : page.items;
+        st.promptCursor = page.cursor;
+      } catch (err) { n.promptStatus.textContent = err.message || '팀 프롬프트를 불러오지 못했어요.'; }
+      paintPrompts();
+    }
+    function removePrompt(id) { st.prompts = st.prompts.filter(p => p.id !== id); paintPrompts(); }
+    async function addTeamPrompt(item) {
+      const prompt = { id: 'team:' + item.attachmentId, label: 'W8 팀 · ' + item.label, text: '', selected: true, privatePrompt: true, loading: true };
+      st.prompts.push(prompt);
+      paintPrompts();
+      try { prompt.text = teamPromptText((await team.getBluePrompt(item.attachmentId))?.text); }
+      catch (err) { st.prompts = st.prompts.filter(p => p !== prompt); n.promptStatus.textContent = err.message || '팀 프롬프트를 불러오지 못했어요.'; }
+      prompt.loading = false;
+      paintPrompts();
+    }
+    function addCustomPrompt() {
+      const seq = ++st.customSeq;
+      st.prompts.push({ id: 'user:' + seq, label: '사용자 프롬프트 ' + seq, text: '', selected: true, privatePrompt: true, custom: true });
+      paintPrompts();
+    }
+    function customRow(prompt) {
+      const area = on(el(doc, 'textarea', { rows: 4, value: prompt.text, 'aria-label': prompt.label }), 'input', () => { prompt.text = area.value; paintPreview(); });
+      const limit = positiveInt(st.caps?.limits?.maxPromptChars, 0);
+      if (limit) area.maxLength = limit;
+      return el(doc, 'div', { className: 'w8-doe-custom' }, el(doc, 'span', { className: 'booth-klab', text: prompt.label }), area, button('삭제', () => removePrompt(prompt.id)));
+    }
+    function teamPromptRow(item) {
+      const id = 'team:' + item.attachmentId;
+      const chosen = st.prompts.find(p => p.id === id);
+      return checkbox(item.label + (chosen?.loading ? ' (불러오는 중…)' : ''), !!chosen, checked => (checked ? void addTeamPrompt(item) : removePrompt(id)));
+    }
+    function paintPrompts() {
+      const builtin = st.prompts.filter(p => p.id === 'p0' || p.id === 'p2');
+      n.builtinPrompts.replaceChildren(...builtin.map(p => checkbox(p.label, p.selected, checked => { p.selected = checked; paintPapers(); })));
+      n.teamPrompts.replaceChildren(...st.teamPrompts.map(teamPromptRow));
+      n.promptMore.hidden = !st.promptCursor;
+      n.customPrompts.replaceChildren(...st.prompts.filter(p => p.custom).map(customRow));
+      const limit = positiveInt(st.caps?.limits?.maxPromptChars, 0);
+      n.promptLimit.textContent = limit ? '프롬프트 하나당 서버 한도 ' + limit.toLocaleString('ko-KR') + '자까지 보낼 수 있어요.' : '';
+      paintPapers();
+    }
+    function paintModels() {
+      const models = Array.isArray(st.caps?.models) ? st.caps.models : [];
+      n.models.replaceChildren(...models.map(model => checkbox(model, st.models.has(model), checked => {
+        if (checked) st.models.add(model); else st.models.delete(model);
+        paintPreview();
+      })));
+    }
+    function factorSelect(key, label) {
+      const select = el(doc, 'select', { 'aria-label': label }, ...LEVEL_LABELS.map(([value, text]) => el(doc, 'option', { value, text })));
+      select.value = st.levels[key];
+      on(select, 'change', () => { st.levels[key] = select.value; n.oracle.hidden = st.levels.externalOracle === 'off'; paintPreview(); });
+      return field(label, select);
+    }
+    function buildSpec(batchId) {
+      const caps = st.caps || {};
+      return {
+        batchId,
+        papers: readyPapers().map(p => ({ hash: p.hash, label: p.label, hasAnswerKey: !!p.answerKey?.available })),
+        models: [...st.models],
+        prompts: st.prompts.filter(p => p.selected && p.text.trim()).map(p => ({ id: p.id, label: p.label, text: p.text.trim(), privatePrompt: p.privatePrompt })),
+        twoPassLevels: LEVELS[st.levels.twoPass],
+        useVisualLevels: LEVELS[st.levels.useVisual],
+        externalOracleLevels: LEVELS[st.levels.externalOracle],
+        repeats: positiveInt(n.repeats.value, 1),
+        effortByModel: Object.fromEntries([...st.models].map(model => [model, effortFor(model, caps)])),
+      };
+    }
+    function paintPreview() {
+      const spec = buildSpec('preview');
+      const plan = core.expandMatrix(spec, st.caps || {});
+      const uploads = new Set(spec.papers.map(p => p.hash)).size;
+      const limits = st.caps?.limits || {};
+      n.preview.textContent = '총 ' + plan.totalCount + '건 (= 논문 ' + plan.paperCount + ' × 조건 ' + plan.cellCount + ' × 반복 ' + spec.repeats + ') · 업로드 ' + uploads + '회(중복 제거)';
+      n.notes.replaceChildren(...plan.skippedNotes.map(note => el(doc, 'li', { text: String(note) })));
+      n.limits.textContent = limits.jobsPerOwnerHour ? '서버 한도: 시간당 ' + limits.jobsPerOwnerHour + '건 · 동시 ' + positiveInt(limits.activeJobsPerOwner, 1) + '건' : '';
+      return plan;
+    }
+
+    /* ---------- live queue ---------- */
+    function createRunner(authMode, bytesByHash = new Map()) {
+      const runner = core.createBatchRunner({
+        // The batch keeps the auth mode it started with: a lost connection pauses it instead of downgrading to public.
+        aiRequest: (path, opts) => callAi(team, aiBase, authMode, path, opts),
+        getPdfBytes: hash => bytesByHash.get(hash),
+        gradeWithPublishedKey: (fileHash, findings) => team.gradeWithPublishedKey(fileHash, findings),
+        caps: st.caps, apiBase: aiBase, authMode,
+        getConnectionGen: () => team.connectionGeneration(),
+        storage,
+        normalizeFinding: blue?.normalizeHostedFinding,
+        projectGradeFindings: blue?.projectGradeFindings,
+        canScore: grading?.canScore,
+        nowFn: () => Date.now(),
+        setTimeoutFn: (fn, ms) => root.setTimeout(fn, ms),
+        clearTimeoutFn: id => root.clearTimeout(id),
+        cryptoApi,
+      });
+      runner.subscribe(() => paintQueue());
+      return runner;
+    }
+    function startProblem(plan) {
+      if (!st.caps) return 'AI 서버 정보를 불러오지 못했어요. 잠시 후 다시 열어 주세요.';
+      if (st.papers.some(p => !p.hash && !p.error)) return 'PDF를 준비하는 중이에요. 잠시 후 다시 눌러 주세요.';
+      if (!plan.totalCount) return '논문, 모델, 프롬프트를 하나 이상 골라 주세요.';
+      if (needsTeam() && !team.isConnected()) return '팀 PDF·팀 프롬프트는 Confluence에 연결해야 실행할 수 있어요.';
+      if (st.levels.externalOracle !== 'off' && !st.consent) return '외부 오라클 전송 범위에 동의해야 실행할 수 있어요.';
+      return '';
+    }
+    function startBatch() {
+      const problem = startProblem(paintPreview());
+      n.queueStatus.textContent = problem;
+      if (problem) return;
+      st.runner?.destroy();
+      st.authMode = team.isConnected() ? 'atl' : 'public';
+      st.runner = createRunner(st.authMode, new Map(readyPapers().map(p => [p.hash, p.bytes])));
+      const plan = core.expandMatrix(buildSpec(cryptoApi.randomUUID()), st.caps);
+      const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
+      void st.runner.start(plan.runs, { concurrency: Math.min(positiveInt(n.concurrency.value, 1), cap), autoGrade: n.autoGrade.checked });
+      paintQueue();
+    }
+    function togglePause() {
+      if (st.runner?.getState()?.paused) st.runner.resume();
+      else st.runner?.pause();
+    }
+    async function reconnectAndResume() {
+      try { await reconnect(); } catch (err) { n.alert.textContent = err.message || 'Confluence에 연결하지 못했어요.'; return; }
+      if (team.isConnected() && st.runner?.getState()?.authPaused) st.runner.resume();
+      paintQueue();
+    }
+    function stateLabel(run) {
+      const label = RUN_STATES[run.state] || run.state;
+      if (run.gradeState === 'error') return label + ' · 채점 실패';
+      return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
+    }
+    function runRow(run) {
+      const m = run.metrics || {};
+      const regrade = run.gradeState === 'error' ? button('재채점', () => st.runner.retryGrade(run.runKey)) : null;
+      const values = [run.seq, run.paperLabel, run.model, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m.weightedRecall), pct(m.effectivePrecision), num(m.U_count), secs(run.durationSec)];
+      return el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade));
+    }
+    function paintProgress(runs, counts) {
+      n.progress.max = counts.total || 1;
+      n.progress.value = counts.completed + counts.failed + counts.cancelled + counts.interrupted;
+      n.progressText.textContent = runs.length
+        ? '완료 ' + counts.completed + ' · 실행 중 ' + counts.running + ' · 대기 ' + counts.pending + ' · 실패 ' + (counts.failed + counts.interrupted) + ' · 취소 ' + counts.cancelled + elapsedLabel(runs, Date.now())
+        : '아직 실행한 실험이 없어요.';
+    }
+    function paintQueue() {
+      if (st.destroyed) return;
+      const state = st.runner?.getState() || null;
+      const runs = state?.runs || [];
+      const summary = core.summarizeBatch(runs);
+      const active = runs.some(r => !TERMINAL.has(r.state));
+      paintProgress(runs, summary.counts);
+      n.start.disabled = active;
+      n.pause.disabled = !active;
+      n.pause.textContent = state?.paused ? '재개' : '일시정지';
+      const cool = activeCooldown(state?.cooldown, Date.now());
+      n.retry.disabled = !runs.some(r => r.state === 'failed' || r.state === 'interrupted') && !(cool && !(cool.retryAfterSec > 0));
+      n.cancel.disabled = !active;
+      n.reconnect.hidden = !(state?.authPaused || (active && st.authMode === 'atl' && !team.isConnected()));
+      n.alert.textContent = queueAlert(state);
+      n.rows.replaceChildren(...runs.map(runRow));
+      paintDashboard(summary, runs);
+      if (active && !st.clock) st.clock = root.setInterval(() => paintProgress(currentRuns(), core.summarizeBatch(currentRuns()).counts), 1000);
+      if (!active && st.clock) { root.clearInterval(st.clock); st.clock = 0; }
+    }
+
+    /* ---------- dashboard & export ---------- */
+    function effectCard(effect) {
+      const rows = effect.comparisons.map(c => el(doc, 'tr', {}, td(c.levelLabel), td(delta(c.deltaWeightedRecall)), td(delta(c.deltaPrecision)), td(c.strataCount), td(c.validRunsCount)));
+      return el(doc, 'article', { className: 'w8-doe-effect' }, el(doc, 'h5', { text: effect.factorLabel }),
+        el(doc, 'p', { className: 'booth-small', text: '옵션 요청 효과 · 기준 수준 ' + effect.baselineLabel }),
+        table(['비교 수준', 'Δ 가중재현율', 'Δ 정밀도', '공통 층 k', '유효 반복 n'], el(doc, 'tbody', {}, ...rows)));
+    }
+    const cellLabel = cell => [cell.model, cell.promptLabel, optionFlags(cell)].join(' · ');
+    function cellRow(cell) {
+      return el(doc, 'tr', {}, td(cellLabel(cell)), td(cell.scoredN + '/' + cell.plannedN), td(stat(cell.weightedRecall)), td(stat(cell.strictRecall)),
+        td(stat(cell.effectivePrecision)), td(stat(cell.unmatched, num)), td(stat(cell.durationSec, secs)));
+    }
+    function paperRows(cell) {
+      return (cell.perPaper || []).map(p => el(doc, 'tr', {}, td(cellLabel(cell)), td(p.paperLabel || 'P' + (p.paperIndex + 1)), td(stat(p.weightedRecall)), td(p.weightedRecall?.n ?? '')));
+    }
+    function statTable(title, rows) {
+      if (!Array.isArray(rows) || !rows.length) return null;
+      const keys = Object.keys(rows[0]).filter(key => rows[0][key] === null || typeof rows[0][key] !== 'object');
+      return el(doc, 'section', { className: 'w8-doe-stat' }, el(doc, 'h5', { text: title }),
+        table(keys.map(key => KEY_LABELS[key] || key), el(doc, 'tbody', {}, ...rows.map(row => el(doc, 'tr', {}, ...keys.map(key => td(cellValue(key, row[key]))))))));
+    }
+    function paintDashboard(summary, runs) {
+      n.dashboard.hidden = !runs.length;
+      n.effects.replaceChildren(...summary.mainEffects.map(effectCard));
+      n.cells.replaceChildren(...summary.cells.map(cellRow));
+      n.perPaper.replaceChildren(...summary.cells.flatMap(paperRows));
+      n.types.replaceChildren(...[statTable('공식 결함 유형별', summary.byType), statTable('난이도별', summary.byDifficulty), statTable('외부 조회 여부별', summary.byExternal)].filter(Boolean));
+    }
+    const exportRuns = () => csv.triggerDownload(doc, core.exportRunsCsv(currentRuns()), 'falsify-doe-runs.csv');
+    const exportSummary = () => csv.triggerDownload(doc, core.exportSummaryCsv(core.summarizeBatch(currentRuns())), 'falsify-doe-summary.csv');
+    function exportJson() {
+      const runs = currentRuns();
+      downloadJson(doc, core.exportBatchJson(runs, core.summarizeBatch(runs), { exportedAt: new Date().toISOString(), authMode: st.authMode }), 'falsify-doe-batch.json');
+    }
+
+    /* ---------- layout ---------- */
+    function buildPapers() {
+      n.mode = el(doc, 'p', { className: 'w8-doe-note' });
+      n.attStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status' });
+      n.attConnect = button('Confluence 연결', () => void reconnect().catch(err => { n.attStatus.textContent = err.message; }));
+      n.attList = el(doc, 'ul', { className: 'w8-doe-list', id: 'w8-doe-att-list' });
+      n.attMore = button('더 보기', () => void loadAttachments(true), { hidden: true });
+      n.file = el(doc, 'input', { type: 'file', accept: 'application/pdf,.pdf', multiple: true, id: 'w8-doe-files' });
+      on(n.file, 'change', () => { const files = [...n.file.files]; n.file.value = ''; void addLocalFiles(files); });
+      n.localList = el(doc, 'ul', { className: 'w8-doe-list', id: 'w8-doe-local-list' });
+      return section('1 · 논문 풀', n.mode,
+        el(doc, 'div', { className: 'w8-doe-sub' }, el(doc, 'span', { className: 'booth-klab', text: 'Confluence 팀 PDF' }), n.attStatus, n.attConnect, n.attList, n.attMore),
+        el(doc, 'div', { className: 'w8-doe-sub' }, el(doc, 'label', { className: 'booth-klab', for: 'w8-doe-files', text: '로컬 PDF (여러 개 선택 가능)' }), n.file, n.localList));
+    }
+    function buildFactors() {
+      n.capsStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status' });
+      n.models = el(doc, 'div', { className: 'w8-doe-checks', id: 'w8-doe-models' });
+      n.builtinPrompts = el(doc, 'div', { className: 'w8-doe-checks' });
+      n.teamPrompts = el(doc, 'div', { className: 'w8-doe-checks', id: 'w8-doe-team-prompts' });
+      n.promptMore = button('팀 프롬프트 더 보기', () => void loadTeamPrompts(true), { hidden: true });
+      n.promptStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status' });
+      n.customPrompts = el(doc, 'div', { className: 'w8-doe-customs' });
+      n.promptLimit = el(doc, 'p', { className: 'booth-small' });
+      n.oracle = el(doc, 'div', { className: 'w8-doe-oracle', id: 'w8-doe-oracle', hidden: true }, el(doc, 'p', { className: 'booth-small', text: ORACLE_SCOPE }),
+        checkbox('이 실험에서 외부 조회 전송에 동의합니다.', false, checked => { st.consent = checked; }));
+      n.repeats = on(el(doc, 'input', { type: 'number', min: 1, step: 1, value: '2', id: 'w8-doe-repeats' }), 'input', () => paintPreview());
+      n.concurrency = el(doc, 'input', { type: 'number', min: 1, step: 1, value: '4', id: 'w8-doe-concurrency' });
+      n.autoGrade = el(doc, 'input', { type: 'checkbox', checked: true, id: 'w8-doe-autograde' });
+      n.preview = el(doc, 'p', { className: 'w8-doe-preview', id: 'w8-doe-preview', 'aria-live': 'polite' });
+      n.notes = el(doc, 'ul', { className: 'w8-doe-notes' });
+      n.limits = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-limits' });
+      return section('2 · DOE 요인 매트릭스', n.capsStatus,
+        el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: '모델' }), n.models),
+        fieldset('프롬프트', n.builtinPrompts, n.teamPrompts, n.promptMore, n.promptStatus, n.customPrompts,
+          button('+ 사용자 프롬프트 추가', addCustomPrompt, { id: 'w8-doe-add-prompt' }), n.promptLimit),
+        fieldset('실행 옵션', ...OPTION_FACTORS.map(([key, label]) => factorSelect(key, label)), n.oracle),
+        el(doc, 'div', { className: 'w8-doe-grid' }, field('반복 횟수', n.repeats), field('동시 실행 수', n.concurrency),
+          el(doc, 'label', { className: 'w8-doe-check' }, n.autoGrade, el(doc, 'span', { text: '자동 채점 (공개 정답지가 있는 논문만)' }))),
+        n.preview, n.notes, n.limits);
+    }
+    function buildQueue() {
+      n.start = button('실험 시작', startBatch, { className: 'booth-btn ink slim', id: 'w8-doe-start' });
+      n.pause = button('일시정지', togglePause, { id: 'w8-doe-pause', disabled: true });
+      n.retry = button('실패만 재시도', () => {
+        if (activeCooldown(st.runner?.getState()?.cooldown, Date.now())?.blocked) st.runner.resume();
+        st.runner.retryFailed();
+      }, { id: 'w8-doe-retry', disabled: true });
+      n.cancel = button('전체 취소', () => st.runner.cancelAll(), { id: 'w8-doe-cancel', disabled: true });
+      n.reconnect = button('Confluence 다시 연결', () => void reconnectAndResume(), { id: 'w8-doe-reconnect', hidden: true });
+      n.queueStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status', id: 'w8-doe-queue-status' });
+      n.alert = el(doc, 'p', { className: 'w8-doe-alert', role: 'status', id: 'w8-doe-alert' });
+      n.progress = el(doc, 'progress', { className: 'w8-doe-progress', max: 1, value: 0 });
+      n.progressText = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-progress-text' });
+      n.rows = el(doc, 'tbody', { id: 'w8-doe-rows' });
+      return section('3 · 실시간 실행 큐', el(doc, 'div', { className: 'w8-doe-actions' }, n.start, n.pause, n.retry, n.cancel, n.reconnect),
+        n.queueStatus, n.alert, n.progress, n.progressText,
+        table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', ''], n.rows));
+    }
+    function buildDashboard() {
+      n.effects = el(doc, 'div', { className: 'w8-doe-effects', id: 'w8-doe-effects' });
+      n.cells = el(doc, 'tbody', { id: 'w8-doe-cells' });
+      n.perPaper = el(doc, 'tbody');
+      n.types = el(doc, 'div', { className: 'w8-doe-types', id: 'w8-doe-types' });
+      n.dashboard = section('4 · DOE 통계 대시보드', el(doc, 'h4', { text: '대응 주효과 (Main Effects Δ)' }), n.effects,
+        el(doc, 'h4', { text: '조건별 요약' }), table(['조건', '채점 n', 'Weighted Recall (mean±sd)', 'Strict Recall', 'Precision', 'U', '소요시간'], n.cells),
+        el(doc, 'details', {}, el(doc, 'summary', { text: '논문별 반복 SD' }), table(['조건', '논문', 'Weighted Recall (mean±sd)', 'n'], n.perPaper)),
+        n.types,
+        el(doc, 'div', { className: 'w8-doe-actions' }, button('런별 CSV', exportRuns, { id: 'w8-doe-export-runs' }),
+          button('요약 CSV', exportSummary, { id: 'w8-doe-export-summary' }), button('JSON 내보내기', exportJson, { id: 'w8-doe-export-json' })));
+      n.dashboard.hidden = true;
+      return n.dashboard;
+    }
+    function buildHead() {
+      n.title = el(doc, 'h2', { className: 'booth-headline small', id: 'w8-doe-title', tabIndex: -1, text: '배치 DOE 실험' });
+      n.backPaper = button('현재 논문으로 돌아가기', () => options.onBack?.('paper'), { id: 'w8-doe-back-paper', hidden: true });
+      return el(doc, 'div', { className: 'w8-doe-head' },
+        on(el(doc, 'button', { type: 'button', className: 'booth-back', id: 'w8-doe-back', text: '← 논문 고르기' }), 'click', () => options.onBack?.('pick')),
+        n.title, n.backPaper,
+        el(doc, 'p', { className: 'booth-small', text: '여러 논문 × 모델 × 프롬프트 × 옵션 조합을 한 번에 실행하고, 공개 정답지로 채점해 조건 간 차이를 비교해요.' }));
+    }
+
+    /* ---------- lifecycle ---------- */
+    async function refreshTeam() {
+      await loadCaps();
+      await refreshAnswerKeys();
+      paintModels();
+      paintPrompts();
+      if (st.shown) await Promise.all([loadAttachments(false), loadTeamPrompts(false)]);
+      paintQueue();
+    }
+    function onSync(event) {
+      if (['connected', 'disconnected', 'expired'].includes(event?.detail?.status)) void refreshTeam();
+    }
+    function show() {
+      n.backPaper.hidden = !options.hasPaper?.();
+      n.title.focus?.();
+      if (st.shown) return;
+      st.shown = true;
+      void loadAttachments(false);
+      void loadTeamPrompts(false);
+    }
+    function destroy() {
+      st.destroyed = true;
+      doc.removeEventListener('falsify:w8-paper-sync', onSync);
+      if (st.clock) root.clearInterval(st.clock);
+      st.runner?.destroy();
+      host.replaceChildren();
+    }
+
+    host.replaceChildren(buildHead(), buildPapers(), buildFactors(), buildQueue(), buildDashboard());
+    doc.addEventListener('falsify:w8-paper-sync', onSync);
+    paintPrompts();
+    const ready = loadCaps().then(() => {
+      paintModels();
+      paintPrompts();
+      if (st.destroyed) return null;
+      st.authMode = team.isConnected() ? 'atl' : 'public';
+      st.runner = createRunner(st.authMode);
+      return st.runner.resumePersisted(storage, { apiBase: aiBase, authMode: st.authMode, connectionGen: team.connectionGeneration() });
+    }).then(() => paintQueue());
+    return { ready, show, destroy, state: () => ({ papers: st.papers.length, authMode: st.authMode, consent: st.consent, runs: currentRuns().length }) };
+  }
+
+  return Object.freeze({ mount });
+});

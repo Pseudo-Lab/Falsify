@@ -1,0 +1,430 @@
+// Batch DOE view (app/dist/w8-doe-ui.js) on a synthetic DOM.
+// FalsifyW8DoeCore is mocked here: the real engine lands with Track A on its own branch.
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const { mount } = require('../dist/w8-doe-ui.js');
+const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
+const SRC = read('../dist/w8-doe-ui.js');
+const CSS = read('../dist/w8-doe.css');
+const SHELL = read('../../scripts/workbench-shell.html');
+const BUILD = read('../../scripts/build-workbench-page.mjs');
+const WORKBENCH = read('../dist/w8-workbench.js');
+
+const AI = 'https://ai.test';
+const enc = s => new TextEncoder().encode(s);
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const PDF_TEAM = enc('%PDF-1.7\n% team attachment\n%%EOF\n');
+const PDF_A = enc('%PDF-1.7\n% local A\n%%EOF\n');
+const PDF_B = enc('%PDF-1.7\n% local B\n%%EOF\n');
+const CAPS = {
+  enabled: true,
+  models: ['claude-sonnet-5-5', 'gemini-4-neon-high', 'gpt-5.5'],
+  efforts: ['low', 'medium', 'high'],
+  blueDefaultEffort: 'medium',
+  limits: { activeJobsPerOwner: 3, jobsPerOwnerHour: 120, maxPromptChars: 32000 },
+};
+const PROMPTS = { PRESETS: {
+  blue: [{ tier: 'P0', prompt: 'BLUE P0 BODY' }, { tier: 'P2', prompt: 'BLUE P2 BODY' }],
+  red: [{ tier: 'P0', prompt: 'RED_SECRET_PROMPT' }],
+} };
+
+class El extends EventTarget {
+  constructor(tag) {
+    super();
+    Object.assign(this, { tagName: tag.toUpperCase(), children: [], attrs: {}, _text: '', id: '', className: '', hidden: false, disabled: false, value: '', checked: false });
+  }
+  get textContent() { return this._text + this.children.map(c => (typeof c === 'string' ? c : c.textContent)).join(''); }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  append(...kids) { this.children.push(...kids); }
+  replaceChildren(...kids) { this.children = []; this._text = ''; this.append(...kids); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k] ?? null; }
+  click() { if (!this.disabled) this.dispatchEvent(new Event('click')); }
+  focus() {}
+  all() { return [this, ...this.children.filter(c => typeof c !== 'string').flatMap(c => c.all())]; }
+}
+
+function makeDoc() {
+  const doc = new EventTarget();
+  Object.assign(doc, { created: [], blobs: [], dispatched: [] });
+  doc.createElement = tag => { const node = new El(tag); doc.created.push(node); return node; };
+  doc.dispatchEvent = event => { doc.dispatched.push(event.type); return EventTarget.prototype.dispatchEvent.call(doc, event); };
+  doc.defaultView = { URL: { createObjectURL: blob => { doc.blobs.push(blob); return 'blob:doe'; }, revokeObjectURL() {} }, Blob, setTimeout: () => 0 };
+  return doc;
+}
+
+function makeTeam({ connected = true, attachments = [], keys = {} } = {}) {
+  const calls = { aiRequest: [], getPaperAttachment: [], getAnswerKeyMeta: [] };
+  const team = {
+    connected, gen: 3,
+    isConnected: () => team.connected,
+    connectionGeneration: () => team.gen,
+    async aiRequest(base, path, opts = {}) { calls.aiRequest.push({ base, path, opts }); return path === '/v1/ai/capabilities' ? CAPS : {}; },
+    listPaperAttachments: async () => ({ items: attachments, nextCursor: '' }),
+    async getPaperAttachment(id) { calls.getPaperAttachment.push(id); return new Blob([PDF_TEAM]); },
+    async getAnswerKeyMeta(hash) { calls.getAnswerKeyMeta.push(hash); return keys[hash] || { available: false }; },
+    listBluePrompts: async () => ({ items: [], nextCursor: '' }),
+    getBluePrompt: async id => ({ text: 'TEAM ' + id }),
+    gradeWithPublishedKey: async () => ({}),
+  };
+  return { team, calls };
+}
+
+function makeCore() {
+  const rec = { specs: [], runners: [] };
+  const core = {
+    STORAGE_KEY: 'falsify.w8.doe.v1',
+    expandMatrix(spec) {
+      rec.specs.push(spec);
+      const cellCount = spec.models.length * spec.prompts.length * spec.twoPassLevels.length * spec.useVisualLevels.length * spec.externalOracleLevels.length;
+      const runs = [];
+      spec.papers.forEach((paper, paperIndex) => {
+        for (let cell = 0; cell < cellCount; cell++) for (let repeatIndex = 1; repeatIndex <= spec.repeats; repeatIndex++) {
+          runs.push({ runKey: paperIndex + ':' + cell + ':' + repeatIndex, seq: runs.length + 1, paperHash: paper.paperHash, paperLabel: paper.paperLabel, model: spec.models[cell % spec.models.length],
+            promptLabel: spec.prompts[0].promptLabel, twoPass: false, useVisual: false, externalOracle: false, repeatIndex, state: 'pending', gradeState: 'none', metrics: null, durationSec: null, startedAt: 0, completedAt: 0 });
+        }
+      });
+      return { runs, skippedNotes: ['gemini-4-neon-high: 시각 첨부 미지원'], cellCount, paperCount: spec.papers.length, totalCount: runs.length };
+    },
+    summarizeBatch(runs) {
+      const counts = { total: runs.length, pending: 0, running: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 };
+      for (const run of runs) counts[run.state] = (counts[run.state] || 0) + 1;
+      return { counts, cells: [], mainEffects: [], byType: [], byDifficulty: [], byExternal: [], byPaper: [] };
+    },
+    exportRunsCsv: runs => 'RUNS_CSV:' + runs.length,
+    exportSummaryCsv: () => 'SUMMARY_CSV',
+    exportBatchJson: (runs, summary, meta) => JSON.stringify({ runs: runs.length, authMode: meta.authMode }),
+    createBatchRunner(deps) {
+      const listeners = new Set();
+      const runner = {
+        deps, calls: [], state: { runs: [], paused: false, authPaused: false, cooldown: null },
+        getState: () => runner.state,
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        emit(patch) { Object.assign(runner.state, patch); for (const fn of listeners) fn(runner.state); },
+        start(runs, opts) { runner.calls.push(['start', opts]); runner.emit({ runs: runs.map(r => ({ ...r, state: 'running', startedAt: Date.now() })) }); return Promise.resolve(); },
+        pause() { runner.calls.push(['pause']); },
+        resume() { runner.calls.push(['resume']); runner.emit({ paused: false, authPaused: false }); },
+        cancelAll() { runner.calls.push(['cancelAll']); },
+        retryFailed() { runner.calls.push(['retryFailed']); },
+        retryGrade(key) { runner.calls.push(['retryGrade', key]); },
+        resumePersisted(storage, scope) { runner.calls.push(['resumePersisted', scope]); return Promise.resolve(); },
+        destroy() { runner.calls.push(['destroy']); listeners.clear(); },
+      };
+      rec.runners.push(runner);
+      return runner;
+    },
+  };
+  return { core, rec };
+}
+
+function makeStorage(map = new Map()) {
+  return { map, getItem: k => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)), removeItem: k => map.delete(k) };
+}
+
+const mounted = [];
+after(() => { for (const view of mounted) view.destroy(); });
+
+async function mountView({ team: teamOpts, storage = makeStorage(), reconnect } = {}) {
+  const doc = makeDoc();
+  const host = doc.createElement('section');
+  const { team, calls } = makeTeam(teamOpts);
+  const { core, rec } = makeCore();
+  const downloads = [];
+  const view = mount(host, {
+    doc, team, core, storage, reconnect, prompts: PROMPTS, crypto: globalThis.crypto,
+    csv: { triggerDownload: (d, text, name) => downloads.push({ text, name }) },
+    blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
+    grading: { canScore: () => true },
+    config: { hostedAi: { apiBase: AI } },
+  });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  const inputIn = id => byId(id).all().filter(node => node.tagName === 'INPUT');
+  const button = text => host.all().find(node => node.tagName === 'BUTTON' && node.textContent === text);
+  return { doc, host, view, team, calls, core, rec, storage, downloads, byId, inputIn, button };
+}
+
+const until = async (fn, label) => {
+  for (let i = 0; i < 300 && !fn(); i++) await new Promise(r => setTimeout(r, 5));
+  assert.ok(fn(), label);
+};
+const toggle = (input, checked = true) => { input.checked = checked; input.dispatchEvent(new Event('change')); };
+async function addLocal(t, files) {
+  const picker = t.byId('w8-doe-files');
+  picker.files = files;
+  picker.dispatchEvent(new Event('change'));
+  await until(() => t.byId('w8-doe-local-list').children.length === files.length && !t.byId('w8-doe-local-list').textContent.includes('확인 중'), 'local PDFs hashed');
+}
+
+test('static hygiene: safe DOM only, no inline style, dialogs, run events, bearer or stored consent', () => {
+  assert.doesNotMatch(SRC, /\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|document\.write/);
+  assert.doesNotMatch(SRC, /\b(?:alert|confirm|prompt)\s*\(/);
+  assert.doesNotMatch(SRC, /<style\b|\.style\b|style=/);
+  assert.doesNotMatch(SRC, /dispatchEvent|falsify:w8-runs-change/, 'DOE runs never enter the single-paper run events');
+  assert.doesNotMatch(SRC, /hostedBearer|authorization|Bearer/i);
+  assert.doesNotMatch(SRC, /setItem\(/, 'the view itself persists nothing, so oracle consent cannot survive a reload');
+  assert.doesNotMatch(SRC, /120회/);
+  assert.doesNotMatch(CSS, /@import|url\(/);
+  assert.match(SHELL, /<section id="w8-doe" class="w8-doe" aria-label="배치 DOE 실험" hidden><\/section>\s*<\/main>/);
+  assert.match(SHELL, /id="w8-doe-desk"[^>]*>배치 DOE 실험</);
+  assert.match(SHELL, /id="w8-doe-open"[\s\S]*?배치 DOE 실험/);
+  assert.doesNotMatch(SHELL, /\sstyle=/);
+  assert.match(BUILD, /'w8-workbench\.css', 'w8-doe\.css'\]/);
+  assert.match(BUILD, /'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'/);
+  assert.match(WORKBENCH, /session\.hidden = step !== 'edit' && step !== 'review';/);
+  assert.match(WORKBENCH, /byId\('w8-doe'\)\.hidden = step !== 'doe';/);
+  assert.match(WORKBENCH, /doeView \|\|= Promise\.resolve\(paperSync\?\.ready\)/);
+});
+
+test('team PDFs are downloaded and hashed only when selected, then show the answer-key badge', async () => {
+  const hash = sha(PDF_TEAM);
+  const t = await mountView({ team: {
+    attachments: [{ attachmentId: 'a1', title: '[W3] one.pdf' }, { attachmentId: 'a2', title: '[W5] two.pdf' }],
+    keys: { [hash]: { available: true, week: 'W3', defectCount: 5 } },
+  } });
+  assert.deepEqual(t.rec.runners[0].calls[0], ['resumePersisted', { apiBase: AI, authMode: 'atl', connectionGen: 3 }]);
+  t.view.show();
+  await until(() => t.byId('w8-doe-att-list').children.length === 2, 'attachments listed');
+  assert.deepEqual(t.calls.getPaperAttachment, [], 'listing never downloads PDFs');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('공개 정답지 ✓ (W3 · 5결함)'), 'badge shown');
+  assert.deepEqual(t.calls.getPaperAttachment, ['a1']);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, [hash]);
+  assert.match(t.host.textContent, /Confluence 인증으로만 실행해요/);
+  assert.equal(t.byId('w8-doe-preview').textContent, '총 4건 (= 논문 1 × 조건 2 × 반복 2) · 업로드 1회(중복 제거)');
+  assert.equal(t.rec.specs.at(-1).papers[0].hasAnswerKey, true);
+  t.view.destroy();
+});
+
+test('local PDFs run publicly with server limits, BLUE presets only and no RED text', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf'), new File([PDF_A], 'a copy.pdf'), new File([PDF_B], 'b.pdf')]);
+  assert.equal(t.byId('w8-doe-local-list').textContent.split('미채점 (Confluence 미연결)').length - 1, 3);
+  assert.match(t.byId('w8-doe-preview').textContent, /업로드 2회\(중복 제거\)/);
+  assert.equal(t.byId('w8-doe-limits').textContent, '서버 한도: 시간당 120건 · 동시 3건');
+  assert.equal(t.byId('w8-doe-concurrency').max, 3);
+  assert.equal(t.byId('w8-doe-concurrency').value, '3');
+  t.byId('w8-doe-start').click();
+  const runner = t.rec.runners.at(-1);
+  const spec = t.rec.specs.at(-1);
+  assert.equal(t.rec.runners[0].calls.at(-1)[0], 'destroy', 'the idle mount runner is replaced');
+  assert.equal(runner.deps.authMode, 'public');
+  assert.deepEqual(runner.calls[0], ['start', { concurrency: 3, autoGrade: true }]);
+  assert.deepEqual(spec.models, ['claude-sonnet-5-5', 'gemini-4-neon-high']);
+  assert.deepEqual(spec.effortByModel, { 'claude-sonnet-5-5': 'medium', 'gemini-4-neon-high': 'high' });
+  assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.1)', text: 'BLUE P0 BODY', privatePrompt: false }]);
+  assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.repeats], [[false], [false], [false], 2]);
+  assert.doesNotMatch(JSON.stringify(t.rec.specs), /RED_SECRET_PROMPT/);
+  await runner.deps.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify({ role: 'blue' }) });
+  assert.equal(t.calls.aiRequest.at(-1).opts.auth, false, 'a public batch never sends the Confluence bearer');
+  assert.deepEqual(t.calls.aiRequest.at(-1).opts.body, { role: 'blue' }, 'JSON body is not double-stringified');
+  assert.deepEqual(runner.deps.getPdfBytes(sha(PDF_B)), PDF_B);
+  assert.match(t.byId('w8-doe-progress-text').textContent, /실행 중 12 · 대기 0/, 'duplicate PDFs are left to expandMatrix to collapse');
+  assert.equal(t.byId('w8-doe-start').disabled, true);
+  assert.deepEqual(t.doc.dispatched, [], 'the view emits no document events');
+  t.view.destroy();
+});
+
+test('custom prompts have no count cap and show the server prompt limit', async () => {
+  const t = await mountView({ team: { connected: false } });
+  for (let i = 0; i < 3; i++) t.byId('w8-doe-add-prompt').click();
+  const areas = t.host.all().filter(node => node.tagName === 'TEXTAREA');
+  assert.equal(areas.length, 3);
+  assert.ok(areas.every(area => area.maxLength === 32000));
+  areas[2].value = '  MY PROMPT  ';
+  areas[2].dispatchEvent(new Event('input'));
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => [p.id, p.text, p.privatePrompt]), [['p0', 'BLUE P0 BODY', false], ['user:3', 'MY PROMPT', true]]);
+  assert.match(t.host.textContent, /서버 한도 32,000자/);
+  t.view.destroy();
+});
+
+test('external oracle needs consent in this session and consent is not restored after reload', async () => {
+  const storage = makeStorage();
+  const t = await mountView({ team: { connected: false }, storage });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  const oracle = t.host.all().find(node => node.getAttribute('aria-label') === '외부 오라클');
+  oracle.value = 'both';
+  oracle.dispatchEvent(new Event('change'));
+  assert.equal(t.byId('w8-doe-oracle').hidden, false);
+  assert.match(t.byId('w8-doe-oracle').textContent, /Crossref\/Europe PMC\/OpenAlex\/DataCite\/ClinicalTrials\.gov/);
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, '외부 오라클 전송 범위에 동의해야 실행할 수 있어요.');
+  assert.equal(t.rec.runners.length, 1, 'nothing starts without consent');
+  toggle(t.inputIn('w8-doe-oracle')[0]);
+  t.byId('w8-doe-start').click();
+  assert.deepEqual(t.rec.specs.at(-1).externalOracleLevels, [false, true]);
+  assert.equal(t.rec.runners.at(-1).calls[0][0], 'start');
+  assert.equal(t.view.state().consent, true);
+  t.view.destroy();
+
+  const again = await mountView({ team: { connected: false }, storage });
+  assert.equal(again.view.state().consent, false);
+  assert.equal(again.byId('w8-doe-oracle').hidden, true);
+  assert.equal(again.inputIn('w8-doe-oracle')[0].checked, false);
+  assert.equal(storage.map.size, 0);
+  again.view.destroy();
+});
+
+test('a lost Confluence connection pauses the batch and reconnecting resumes it on the same auth', async () => {
+  let reconnects = 0;
+  const holder = {};
+  const t = await mountView({ reconnect: async () => { reconnects++; holder.team.connected = true; holder.team.gen++; } });
+  holder.team = t.team;
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  t.byId('w8-doe-start').click();
+  const runner = t.rec.runners.at(-1);
+  assert.equal(runner.deps.authMode, 'atl');
+  t.team.connected = false;
+  t.team.gen++;
+  await runner.deps.aiRequest('/v1/ai/jobs/x', {});
+  assert.equal(t.calls.aiRequest.at(-1).opts.auth, true, 'never downgraded to a public request');
+  assert.equal(runner.deps.getConnectionGen(), 4);
+  runner.emit({ authPaused: true });
+  assert.equal(t.byId('w8-doe-reconnect').hidden, false);
+  assert.match(t.byId('w8-doe-alert').textContent, /새 실행을 멈췄어요/);
+  t.byId('w8-doe-reconnect').click();
+  await until(() => runner.calls.some(c => c[0] === 'resume'), 'resumed after reconnect');
+  assert.equal(reconnects, 1);
+  assert.equal(t.byId('w8-doe-reconnect').hidden, true);
+  assert.equal(t.byId('w8-doe-alert').textContent, '');
+  t.view.destroy();
+});
+
+test('queue shows cooldowns and regrade, dashboard renders effects, and CSV/JSON exports download', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  t.byId('w8-doe-start').click();
+  const runner = t.rec.runners.at(-1);
+  const done = { ...runner.state.runs[0], state: 'completed', gradeState: 'error', metrics: { weightedRecall: 0.5, effectivePrecision: 0.25, U_count: 2 }, durationSec: 42 };
+  t.core.summarizeBatch = runs => ({
+    counts: { total: 1, pending: 0, running: 0, completed: 1, failed: 0, cancelled: 0, interrupted: 0 },
+    cells: [{ model: 'claude-sonnet-5-5', promptLabel: 'P0', twoPass: true, useVisual: false, externalOracle: false, plannedN: 2, scoredN: 1,
+      weightedRecall: { mean: 0.5, sd: null, n: 1 }, strictRecall: { mean: 0.4, sd: null, n: 1 }, effectivePrecision: { mean: 0.25, sd: null, n: 1 },
+      unmatched: { mean: 2, sd: null, n: 1 }, durationSec: { mean: 42, sd: null, n: 1 }, perPaper: [{ paperIndex: 0, weightedRecall: { mean: 0.5, sd: null, n: 1 } }] }],
+    mainEffects: [{ factor: 'twoPass', factorLabel: '2단계 자체 검증', baselineLabel: 'OFF', comparisons: [{ levelLabel: 'ON', deltaWeightedRecall: null, deltaPrecision: null, strataCount: 0, validRunsCount: 0 }] }],
+    byType: [{ findingType: 'numerical', total: 3, weightedRecall: 0.5 }], byDifficulty: [], byExternal: [], byPaper: [],
+  });
+  runner.emit({ runs: [done], cooldown: { retryAfterSec: 30 } });
+  assert.match(t.byId('w8-doe-alert').textContent, /30초 뒤 자동으로/);
+  runner.emit({ cooldown: { retryAfterSec: 0 } });
+  assert.match(t.byId('w8-doe-alert').textContent, /\[실패만 재시도\]/);
+  assert.equal(t.byId('w8-doe-retry').disabled, false);
+  const row = t.byId('w8-doe-rows').textContent;
+  for (const part of ['완료 · 채점 실패', '50.0%', '25.0%', '42초', '—']) assert.ok(row.includes(part), part);
+  t.button('재채점').click();
+  assert.deepEqual(runner.calls.at(-1), ['retryGrade', done.runKey]);
+
+  const effects = t.byId('w8-doe-effects').textContent;
+  assert.match(effects, /옵션 요청 효과 · 기준 수준 OFF/);
+  assert.match(effects, /ON——00/, 'k=0 shows dashes instead of numbers');
+  assert.match(t.byId('w8-doe-cells').textContent, /claude-sonnet-5-5 · P0 · 2P1\/250\.0%/);
+  assert.match(t.byId('w8-doe-types').textContent, /결함 유형/);
+  assert.doesNotMatch(t.byId('w8-doe-types').textContent, /난이도별|외부 조회 여부별/, 'empty breakdowns stay hidden');
+
+  t.byId('w8-doe-export-runs').click();
+  t.byId('w8-doe-export-summary').click();
+  assert.deepEqual(t.downloads, [{ text: 'RUNS_CSV:1', name: 'falsify-doe-runs.csv' }, { text: 'SUMMARY_CSV', name: 'falsify-doe-summary.csv' }]);
+  t.byId('w8-doe-export-json').click();
+  assert.equal(t.doc.blobs[0].type, 'application/json');
+  assert.deepEqual(JSON.parse(await t.doc.blobs[0].text()), { runs: 1, authMode: 'public' });
+  assert.equal(t.doc.created.filter(node => node.tagName === 'A').at(-1).download, 'falsify-doe-batch.json');
+  t.view.destroy();
+});
+
+test('real core + ui integration: single dedup upload, unstringified job body, auto-grade, paired delta, clean cooldown', async () => {
+  const vm = require('node:vm');
+  const nodeFs = require('node:fs');
+  const realCore = require('../dist/w8-doe-core.js');
+  const realCsv = require('../dist/w8-csv.js');
+  const realBlue = require('../dist/w8-blue.js');
+  const gCtx = { window: {}, localStorage: makeStorage(), document: { dispatchEvent() {}, createElement() {} }, CustomEvent: class {} };
+  gCtx.globalThis = gCtx;
+  vm.runInNewContext(nodeFs.readFileSync(require.resolve('../dist/w8-grading.js'), 'utf8'), gCtx);
+  const realGrading = gCtx.window.FalsifyW8Grading;
+  const hash = sha(PDF_A);
+  let uploads = 0;
+  let jobSeq = 0;
+  const submitted = [];
+  const doc = makeDoc();
+  const host = doc.createElement('section');
+  const storage = makeStorage();
+  const downloads = [];
+  const realUi = require('../dist/w8-doe-ui.js');
+  const view = realUi.mount(host, {
+    doc, storage, crypto: crypto.webcrypto,
+    core: realCore, csv: { ...realCsv, triggerDownload: (d, text, name) => downloads.push({ text, name }) },
+    grading: realGrading, blue: realBlue,
+    prompts: { PRESETS: { blue: [{ tier: 'P0', prompt: 'REAL P0 BODY' }] } },
+    config: { hostedAi: { apiBase: AI } },
+    team: {
+      isConnected: () => true,
+      connectionGeneration: () => 1,
+      listPaperAttachments: async () => ({ items: [] }),
+      listBluePrompts: async () => ({ items: [] }),
+      getAnswerKeyMeta: async () => ({ available: true, week: 'W9', defectCount: 2 }),
+      aiRequest: async (base, path, opts) => {
+        if (path === '/v1/ai/capabilities') {
+          return { enabled: true, models: ['claude-sonnet-5-5'], efforts: ['high'], modelProviders: { 'claude-sonnet-5-5': 'anthropic' }, limits: { maxUploadBytes: 33554432, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 15, jobsPerOwnerHour: 120 } };
+        }
+        if (path === '/v1/ai/uploads') {
+          uploads++;
+          return { upload: { id: 'up-real-1', sha256: hash, name: opts.fileName } };
+        }
+        if (path === '/v1/ai/jobs' && opts.method === 'POST') {
+          assert.equal(typeof opts.body, 'object');
+          submitted.push(opts.body);
+          const id = '00000000-0000-4000-8000-00000000000' + (++jobSeq);
+          const findings = opts.body.twoPass
+            ? [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }]
+            : [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }, { id: 'F2', segmentId: 'p1-b2', verdictLabel: '아님', findingType: 'D2', quote: 'q2', rationale: 'r2' }];
+          return { job: { id, state: 'completed', createdAt: '2026-12-15T00:00:00Z', completedAt: '2026-12-15T00:00:10Z', result: { status: 'ok', findings, coverage: { complete: true } } } };
+        }
+        throw new Error('unexpected path ' + path);
+      },
+      gradeWithPublishedKey: async (fh, findings) => ({
+        answerKey: { week: 'W9', defects: [{ defectId: 'D-1', findingType: 'D1' }, { defectId: 'D-2', findingType: 'D2' }] },
+        grading: {
+          model: 'claude-haiku-5-5',
+          items: [
+            { defectId: 'D-1', verdict: 'detected', matchedFindingIds: ['F1'], reason: 'ok' },
+            { defectId: 'D-2', verdict: findings.some(f => f.id === 'F2') ? 'detected' : 'missed', matchedFindingIds: findings.some(f => f.id === 'F2') ? ['F2'] : [], reason: 'ok' },
+          ],
+          excludedMatches: [],
+        },
+      }),
+    },
+  });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  assert.equal(byId('w8-doe-alert').textContent, '', 'idle cooldown object must not show 429 banner');
+  const picker = byId('w8-doe-files');
+  picker.files = [new File([PDF_A], 'SECRET_LOCAL_NAME.pdf')];
+  picker.dispatchEvent(new Event('change'));
+  await until(() => byId('w8-doe-local-list').textContent.includes('공개 정답지 ✓'), 'local pdf hashed and keyed');
+  byId('w8-doe-repeats').value = '1';
+  byId('w8-doe-repeats').dispatchEvent(new Event('input'));
+  const tpSel = host.all().find(node => node.getAttribute('aria-label') === '2단계 자체 검증');
+  tpSel.value = 'both';
+  tpSel.dispatchEvent(new Event('change'));
+  byId('w8-doe-start').click();
+  await until(() => byId('w8-doe-rows').textContent.split('완료 · 채점됨').length - 1 === 2, 'both runs completed and graded');
+  assert.equal(uploads, 1, 'single deduplicated upload across both cells');
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(submitted.map(b => b.twoPass).sort(), [false, true]);
+  assert.match(byId('w8-doe-effects').textContent, /-50\.0%p/, 'paired twoPass delta rendered');
+  byId('w8-doe-export-runs').click();
+  byId('w8-doe-export-json').click();
+  assert.doesNotMatch(downloads[0].text, /up-real-1|00000000-0000-4000|SECRET_LOCAL_NAME|REAL P0 BODY|q1|r1/);
+  const jsonText = await doc.blobs[0].text();
+  assert.doesNotMatch(jsonText, /up-real-1|00000000-0000-4000|SECRET_LOCAL_NAME|REAL P0 BODY|q1|r1/);
+  assert.equal(byId('w8-doe-alert').textContent, '');
+  view.destroy();
+});
