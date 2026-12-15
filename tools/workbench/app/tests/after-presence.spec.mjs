@@ -45,3 +45,12 @@ test('saved-file report still fails when the requested After is actually absent'
   assert.ok(report.failures.some(f=>f.code==='after_missing' && f.id==='p1'));
   assert.equal(report.pages[0].after_checks[0].present,false);
 });
+
+test('saved-file report normalizes only source-proven discretionary hyphens on a single page',async()=>{
+  const ok=await inspectSavedPdf(factory,bytes('old detec\u0002tion end'),bytes('new detection end'),[{id:'p1',pageIndex:0,before:'old',after:'new'}]);
+  assert.equal(ok.ok,true);
+  assert.equal(ok.pages[0].discretionary_hyphen_normalized,true);
+  const bad=await inspectSavedPdf(factory,bytes('old detec\u0002tion end'),bytes('new detec\u0002tion e\u0002nd'),[{id:'p1',pageIndex:0,before:'old',after:'new'}]);
+  assert.equal(bad.ok,false);
+  assert.deepEqual(bad.failures.map(f=>f.code),['edited_page_text_or_order_mismatch']);
+});

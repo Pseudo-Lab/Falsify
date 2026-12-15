@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pdf_typography import MAX_TRACKING_EM, find_show, plan_fit, rewrite_parts, serialize_tj
+from pdf_typography import MAX_TRACKING_EM, find_show, plan_fit, rewrite_line, rewrite_parts, serialize_tj
 from preserve import export_pdf
 from test_pdf_glyph_mapping import BEFORE, FONT, UNTOUCHED, symbolic_pdf
 
@@ -79,6 +79,29 @@ class ContentStreamTests(unittest.TestCase):
         self.assertEqual(parts[0][5], 8)
         self.assertEqual(streams[1][1][parts[0][0]:parts[0][1]], b'(AB) Tj')
         with self.assertRaisesRegex(LookupError, 'spacing state'): find_show([(1, b'0.2 Tw'), (2, b'BT /F1 1 Tf (AB) Tj ET')], 'F1', self.MAP, 'AB')
+
+    def test_duplicate_resolved_by_target_coordinates(self):
+        data = b'BT /F1 10 Tf 1 0 0 1 50 700 Tm [(AB)-300(C)] TJ 0 -12 Td [(C)-300(AB)] TJ ET'
+        with self.assertRaisesRegex(LookupError, 'duplicate'): find_show(data, 'F1', self.MAP, 'AB')
+        widths = {ord(c): 500 for c in 'ABC'}
+        second = find_show(data, 'F1', self.MAP, 'AB', widths=widths, target=(58, 688))
+        self.assertEqual((second[0][3], data[second[0][0]:second[0][1]]), (1, b'[(C)-300(AB)] TJ'))
+        self.assertEqual(find_show(data, 'F1', self.MAP, 'AB', widths=widths, target=(50, 700))[0][3], 0)
+        with self.assertRaisesRegex(LookupError, 'duplicate'): find_show(data, 'F1', self.MAP, 'AB', widths=widths, target=(90, 650))
+        # After another font's show the x position is unknown until the next line move.
+        lost = b'BT /F2 10 Tf 1 0 0 1 50 700 Tm (Z) Tj /F1 10 Tf (AB) Tj 0 -12 Td (AB) Tj ET'
+        self.assertEqual(find_show(lost, 'F1', self.MAP, 'AB', widths=widths, target=(50, 688))[0][0], lost.rfind(b'(AB) Tj'))
+
+    def test_microtype_scale_uses_geometric_size_and_sx(self):
+        data = b'BT 1.017 0 0 1 50 700 Tm /F1 9.9626 Tf (AB) Tj ET'
+        parts = find_show(data, 'F1', self.MAP, 'AB', size=(10.1320 * 9.9626) ** 0.5)
+        self.assertAlmostEqual(parts[0][6], 1.017 * 9.9626, places=4)
+        with self.assertRaisesRegex(LookupError, 'font size'): find_show(data, 'F1', self.MAP, 'AB', size=9.9626)
+
+    def test_rewrite_line_spreads_width_over_word_gaps(self):
+        items = [('g', 65), ('k', -300), ('g', 66), ('g', 67), ('k', 20), ('g', 68), ('k', -300), ('g', 69)]
+        new = rewrite_line(items, 1, 2, [88, 89, 90], [0, -5, 0], {1: 50.0, 6: 50.0})
+        self.assertEqual(new, [('g', 65), ('k', -250.0), ('g', 88), ('g', 89), ('k', 5), ('g', 90), ('k', 20), ('g', 68), ('k', -250.0), ('g', 69)])
 
     def test_two_byte_codes(self):
         cid = {0x0102: 'A', 0x0103: 'B', 0x0203: 'C'}

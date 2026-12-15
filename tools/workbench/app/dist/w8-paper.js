@@ -42,6 +42,7 @@
     missing_source: '저장된 원본 PDF를 찾지 못했습니다. 파일을 다시 선택하세요.',
     hash_mismatch: '선택한 파일이 저장된 작업의 원본 PDF와 다릅니다.',
     aborted: '작업을 취소했습니다.',
+    edit_reflow_failed: '문단 재정렬에 실패했습니다. 문구를 줄이거나 더 긴 고유 구절을 선택하세요.',
   });
 
   const INTEGRATOR_NODES = Object.freeze({
@@ -178,6 +179,13 @@
       && edit.originalText !== edit.newText;
   }
 
+  function editContext(edit) {
+    const out = {};
+    if (typeof edit.contextBefore === 'string') out.contextBefore = edit.contextBefore;
+    if (typeof edit.contextAfter === 'string') out.contextAfter = edit.contextAfter;
+    return out;
+  }
+
   function cleanBoothEdit(edit) {
     if (!edit || typeof edit !== 'object' || !validEditPage(edit.pageIndex)) return null;
     if (!Array.isArray(edit.rects) || !edit.rects.length || !edit.rects.every(validRect)) return null;
@@ -190,6 +198,7 @@
       source: typeof edit.source === 'string' && edit.source ? edit.source.slice(0, 32) : 'tap',
     };
     if (typeof edit.id === 'string' && edit.id) out.id = edit.id.slice(0, 80);
+    Object.assign(out, editContext(edit));
     if (out.source === 'myai' && typeof edit.assist?.reason === 'string' && edit.assist.reason) {
       out.assist = {kind: 'my-ai', reason: edit.assist.reason};
     }
@@ -203,6 +212,8 @@
       o: e.originalText,
       n: e.newText,
       s: e.source || 'tap',
+      cb: e.contextBefore,
+      ca: e.contextAfter,
     };
   }
 
@@ -224,6 +235,71 @@
       b: boothEdits.map(normBoothEdit),
       w: wsEdits.map(normWsEdit),
     });
+  }
+
+  const LIGATURES = Object.freeze({'\ufb00': 'ff', '\ufb01': 'fi', '\ufb02': 'fl', '\ufb03': 'ffi', '\ufb04': 'ffl'});
+  function normalizeLigatures(text) {
+    return String(text).replace(/[\ufb00-\ufb04]/g, c => LIGATURES[c]);
+  }
+
+  /* A booth paragraph edit as FalsifyParagraphPdf matches it: unique context around the change. */
+  function paragraphFromBooth(e) {
+    return {
+      id: e.id, pageIndex: e.pageIndex,
+      contextBefore: normalizeLigatures(e.contextBefore || ''), contextAfter: normalizeLigatures(e.contextAfter || ''),
+      originalText: normalizeLigatures(e.originalText), newText: normalizeLigatures(e.newText),
+    };
+  }
+
+  /* A tap/find/recipe/myai edit that did not fit its line, moved to paragraph reflow. */
+  function paragraphFromOverflow(e, o) {
+    return {
+      id: e.id,
+      pageIndex: Number.isInteger(o.pageIndex) ? o.pageIndex : e.pageIndex,
+      before: o.uniqueBefore || normalizeLigatures(e.originalText),
+      after: o.uniqueAfter != null ? o.uniqueAfter : normalizeLigatures(e.newText),
+    };
+  }
+
+  function toParaEdit(p) {
+    if (p.before != null) return {id: p.id, pageIndex: p.pageIndex, before: p.before, after: p.after};
+    return {
+      id: p.id, pageIndex: p.pageIndex,
+      before: p.contextBefore + p.originalText + p.contextAfter,
+      after: p.contextBefore + p.newText + p.contextAfter,
+    };
+  }
+
+  /* An inline edit already written into the bytes changes any paragraph context on its page that quotes it. */
+  function followInlineEdits(p, applied) {
+    if (p.before != null) return p;
+    let {contextBefore, contextAfter} = p;
+    for (const e of applied) {
+      if (e.pageIndex !== p.pageIndex || !e.originalText) continue;
+      const from = normalizeLigatures(e.originalText);
+      const to = normalizeLigatures(e.newText);
+      contextBefore = contextBefore.replace(from, () => to);
+      contextAfter = contextAfter.replace(from, () => to);
+    }
+    return {...p, contextBefore, contextAfter};
+  }
+
+  function isLinkUnverified(item) {
+    return String(item && item.code || '').toLowerCase().replace(/_/g, '-') === 'paragraph-link-unverified';
+  }
+
+  /* Same pass rule as paper-workspace.js: unverified citation links alone do not block the PDF. */
+  function reflowFailed(v) {
+    if (!v) return false;
+    if (Array.isArray(v.edits) && v.edits.some(e => e.status !== 'applied' && e.status !== 'noop')) return true;
+    const selfCheck = v.report && v.report.selfCheck;
+    if (selfCheck && selfCheck.status === 'error') return true;
+    if (v.status !== 'failed') return false;
+    const failures = [
+      ...(selfCheck && Array.isArray(selfCheck.failures) ? selfCheck.failures : []),
+      ...(Array.isArray(v.checks) ? v.checks.filter(c => c && c.status === 'failed') : []),
+    ];
+    return !failures.length || failures.some(f => !isLinkUnverified(f));
   }
 
   function cloneSafe(value) {
@@ -1104,12 +1180,63 @@
       if (sourceEpoch !== startEpoch) throw makeError('source_changed');
     }
 
+    /* Inline edits go through rewrite(strictFit); the ones that overflow their line join the paragraph
+       edits, which FalsifyParagraphPdf reflows on top of the inline result. */
+    async function rewriteInlineEdits(pdfApi, bytes, inline, paragraphs, startEpoch, signal) {
+      let pending = inline;
+      while (pending.length) {
+        try {
+          const out = await pdfApi.rewrite(bytes, cloneSafe(pending) || [], {strictFit: true});
+          ensureBuildLive(startEpoch, signal);
+          return {bytes: out instanceof Uint8Array ? out : new Uint8Array(out || 0), applied: pending};
+        } catch (err) {
+          const overflows = err && err.code === 'edit_overflow' && err.details && err.details.overflows;
+          if (!Array.isArray(overflows)) throw err;
+          ensureBuildLive(startEpoch, signal);
+          const moved = pending.filter(e => overflows.some(o => o.editId === e.id));
+          if (!moved.length) throw err;
+          for (const e of moved) paragraphs.push(paragraphFromOverflow(e, overflows.find(o => o.editId === e.id)));
+          pending = pending.filter(e => !moved.includes(e));
+        }
+      }
+      return {bytes, applied: []};
+    }
+
+    async function reflowParagraphs(paraApi, bytes, name, edits, signal) {
+      let res;
+      try {
+        res = await paraApi.prepare({file: makePdfFile(bytes, name), fileHash: await sha256Hex(bytes), edits, signal});
+      } catch (err) {
+        if (err && (err.code === 'aborted' || err.code === 'source_changed')) throw err;
+        throw makeError('edit_reflow_failed');
+      }
+      if (reflowFailed(res && res.verification)) throw makeError('edit_reflow_failed');
+      return res && res.file ? readBytes(res.file) : null;
+    }
+
+    async function rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal) {
+      const paragraphs = boothEdits.filter(e => e.source === 'paragraph').map(paragraphFromBooth);
+      const inline = boothEdits.filter(e => e.source !== 'paragraph');
+      const done = await rewriteInlineEdits(pdfApi, clean.bytes, inline, paragraphs, startEpoch, signal);
+      if (!paragraphs.length) return done.bytes;
+      const edits = paragraphs.map(p => toParaEdit(followInlineEdits(p, done.applied)));
+      const out = await reflowParagraphs(paraApi, done.bytes, clean.file.name || 'document.pdf', edits, signal);
+      ensureBuildLive(startEpoch, signal);
+      return out;
+    }
+
     async function rewriteBoothEdits(clean, boothEdits, startEpoch, signal) {
       const pdfApi = browserPdfApi();
       if (!pdfApi || typeof pdfApi.rewrite !== 'function') throw makeError('engine_unavailable');
-      const rewritten = await pdfApi.rewrite(clean.bytes, cloneSafe(boothEdits) || []);
-      ensureBuildLive(startEpoch, signal);
-      const bytes = rewritten instanceof Uint8Array ? rewritten : new Uint8Array(rewritten || 0);
+      const paraApi = paragraphPdfApi();
+      let bytes;
+      if (paraApi && typeof paraApi.prepare === 'function') {
+        bytes = await rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal);
+      } else {
+        const rewritten = await pdfApi.rewrite(clean.bytes, cloneSafe(boothEdits) || []);
+        ensureBuildLive(startEpoch, signal);
+        bytes = rewritten instanceof Uint8Array ? rewritten : new Uint8Array(rewritten || 0);
+      }
       if (!hasPdfMagic(bytes)) throw makeError('engine_unavailable');
       const hash = await sha256Hex(bytes);
       if (hash === clean.sha256) throw makeError('pdf_unchanged');

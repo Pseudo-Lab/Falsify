@@ -4,10 +4,13 @@ import hashlib
 import io
 import math
 import re
+import statistics
 
 import numpy as np
 import pikepdf
 import pymupdf
+
+from pdf_typography import IDENTITY, _mul, tokens
 
 SCHEMA = 'falsify.red-stealth-audit.v1'
 BLINDNESS_SCHEMA = 'falsify.red-blindness-audit.v1'
@@ -25,6 +28,8 @@ BLINDNESS_META_PATTERNS = BLINDNESS_TEXT_PATTERNS + (
     re.compile(r'(?:falsify-red|red-plan|tampered|변조|정답)', re.I),
 )
 SEAM_WARNING_THRESHOLD = 40
+# Inline image data (BI ... ID ... EI) is binary and is skipped before the content lexer runs.
+INLINE_IMAGE = re.compile(rb'(?<!\S)BI\s.*?\sID\s.*?\sEI(?!\S)', re.S)
 
 
 def _sha256(raw):
@@ -311,6 +316,116 @@ def _check_font_inventory(src_doc, out_doc, touched):
     return not issues, issues
 
 
+def _text_move(st, tx, ty):
+    st['tm'] = st['tlm'] = _mul((1.0, 0.0, 0.0, 1.0, tx, ty), st['tlm'])
+
+
+def _graphics_state(op, nums, st, stack):
+    if op == 'q': stack.append(dict(st))
+    elif op == 'Q' and stack: st = stack.pop()
+    elif op == 'cm' and len(nums) >= 6: st['ctm'] = _mul(tuple(nums[-6:]), st['ctm'])
+    elif op in ('Tf', 'Tz', 'TL') and nums: st[{'Tf': 'fs'}.get(op, op)] = nums[-1]
+    return st
+
+
+def _text_matrix(op, nums, st):
+    if op == 'BT': st['tm'] = st['tlm'] = IDENTITY
+    elif op == 'Tm' and len(nums) >= 6: st['tm'] = st['tlm'] = tuple(nums[-6:])
+    elif op in ('Td', 'TD') and len(nums) >= 2:
+        if op == 'TD': st['TL'] = -nums[-1]
+        _text_move(st, *nums[-2:])
+    elif op in ('T*', "'", '"'): _text_move(st, 0.0, -st['TL'])
+
+
+def _text_ops(page):
+    """[(Tz, effective Tf_y, baseline y)] of every text-show operator of the page content."""
+    st = {'Tz': 100.0, 'fs': 0.0, 'TL': 0.0, 'ctm': IDENTITY, 'tm': IDENTITY, 'tlm': IDENTITY}
+    stack, nums, ops = [], [], []
+    try:
+        for kind, value, _start, _end in tokens(INLINE_IMAGE.sub(b' ', page.read_contents())):
+            if kind == 'num': nums.append(value)
+            if kind != 'op': continue
+            st = _graphics_state(value, nums, st, stack)
+            _text_matrix(value, nums, st)
+            if value in ('Tj', 'TJ', "'", '"'):
+                m = _mul(st['tm'], st['ctm'])
+                ops.append((round(st['Tz'], 2), round(math.hypot(m[2], m[3]) * abs(st['fs']), 2), m[5]))
+            nums = []
+    except ValueError:
+        return []
+    return ops
+
+
+def _new_text_ops(src_page, out_page, idx):
+    """Horizontal scale and font size of text operators the source does not already have."""
+    src = _text_ops(src_page)
+    left, issues = Counter((tz, fy) for tz, fy, _ in src), []
+    for tz, fy, y in _text_ops(out_page):
+        if left[(tz, fy)] > 0:
+            left[(tz, fy)] -= 1
+            continue
+        if not 92 <= tz <= 108:
+            issues.append({'code': 'horizontal_scale_distorted', 'severity': 'warning' if 85 <= tz <= 115 else 'detectable_artifact',
+                'pageIndex': idx, 'horizontalScale': tz})
+        line = [f for _, f, sy in src if abs(sy - y) <= 3.0]
+        median = statistics.median(line) if line else 0.0
+        if fy < 0.94 * median:
+            issues.append({'code': 'font_size_shrunk', 'severity': 'warning' if fy >= 0.88 * median else 'detectable_artifact',
+                'pageIndex': idx, 'fontSize': fy, 'lineMedianSize': median})
+    return issues
+
+
+def _baseline_rows(page):
+    """Words on one visual baseline (|cy| <= 3pt) and page half, by x; super/subscripts (< 0.75 x row size) dropped."""
+    rows, mid = [], page.rect.width / 2.0
+    for w in sorted(page.get_text('words'), key=lambda w: (w[1] + w[3]) / 2.0):
+        cy, side = (w[1] + w[3]) / 2.0, (w[0] + w[2]) / 2.0 >= mid
+        row = next((r for r in rows if r['side'] == side and abs(r['cy'] - cy) <= 3.0), None)
+        if row is None: rows.append({'side': side, 'cy': cy, 'words': [w]})
+        else: row['words'].append(w)
+    for row in rows:
+        size = statistics.median(w[3] - w[1] for w in row['words'])
+        row['words'] = sorted((w for w in row['words'] if 0.75 * size <= w[3] - w[1] <= 1.6 * size), key=lambda w: w[0])
+    return rows
+
+
+def _row_gaps(row):
+    return [(a[4], b[4], b[0] - a[2]) for a, b in zip(row['words'], row['words'][1:])]
+
+
+def _word_spacing(src_page, out_page, idx):
+    """Overlapping words and word gaps far beyond the source line's own median, on changed word pairs only."""
+    src_rows, issues = _baseline_rows(src_page), []
+    seen = Counter((a, b, round(g, 1)) for row in src_rows for a, b, g in _row_gaps(row))
+    overlapped = {(a, b) for row in src_rows for a, b, g in _row_gaps(row) if g < -0.5}
+    for row in _baseline_rows(out_page):
+        src = next((r for r in src_rows if r['side'] == row['side'] and abs(r['cy'] - row['cy']) <= 3.0), None)
+        gaps = [g for _, _, g in _row_gaps(src) if g > 0] if src else []
+        median = statistics.median(gaps) if len(gaps) >= 2 else None
+        changed = [(a, b, g) for a, b, g in _row_gaps(row) if not seen[(a, b, round(g, 1))]]
+        issues += _gap_issues(changed, median, overlapped, idx)
+    return issues
+
+
+def _gap_issues(pairs, median, overlapped, idx):
+    issues = []
+    for a, b, g in pairs:
+        if g < -0.5 and (a, b) not in overlapped:
+            issues.append({'code': 'word_overlap', 'severity': 'detectable_artifact', 'pageIndex': idx, 'words': [a, b], 'gap': round(g, 2)})
+        elif median and g > max(2.2 * median, median + 6.0):
+            issues.append({'code': 'word_gap_anomaly', 'pageIndex': idx, 'words': [a, b], 'gap': round(g, 2), 'sourceMedianGap': round(median, 2),
+                'severity': 'detectable_artifact' if g > max(3.0 * median, median + 10.0) else 'warning'})
+    return issues
+
+
+def _check_typography(src_doc, out_doc, touched):
+    """Typesetting traces of an edit: Tz distortion, shrunk font size, overlapping words, stretched word gaps."""
+    issues = []
+    for idx in sorted(i for i in touched if i < len(src_doc) and i < len(out_doc)):
+        issues += _new_text_ops(src_doc[idx], out_doc[idx], idx) + _word_spacing(src_doc[idx], out_doc[idx], idx)
+    return issues
+
+
 def _pixel_box(bbox, crop, width, height, pad=0.0):
     sx = width / crop.width
     sy = height / crop.height
@@ -410,6 +525,8 @@ def audit_pdf_stealth(source_pdf_bytes: bytes, edited_pdf_bytes: bytes, modified
         issues.extend(order_issues)
         font_ok, font_issues = _check_font_inventory(src_doc, out_doc, touched)
         issues.extend(font_issues)
+        typo_issues = _check_typography(src_doc, out_doc, touched)
+        issues.extend(typo_issues)
         ext_ok, seam_issues, seam_metrics = _check_boundary_seams(src_doc, out_doc, regions)
         issues.extend(seam_issues)
         blind_issues = _scan_blindness_leaks(src_bytes, src_doc, out_bytes, out_doc)
@@ -422,6 +539,7 @@ def audit_pdf_stealth(source_pdf_bytes: bytes, edited_pdf_bytes: bytes, modified
         'fontInventoryPreserved': font_ok,
         'exteriorPixelsPreserved': ext_ok,
         'blindnessClean': not blind_issues,
+        'typographyClean': not typo_issues,
     }
     return {
         'schema': SCHEMA,

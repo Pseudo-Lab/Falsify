@@ -143,4 +143,92 @@ class ToUnicodeParserTests(unittest.TestCase):
         for buffer in [b'', b'\0' * 20, b'\0\1\0\0\0\1' + b'\0' * 6 + b'cmap' + b'\0' * 4 + b'\xff' * 8]:
             self.assertIsNone(truetype_symbolic_gid(buffer, 65))
 
+NAMES = {',': 'comma', '-': 'hyphen', '.': 'period', '%': 'percent', **{str(d): n for d, n in enumerate(
+    ('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'))}}
+LIGATURE_CODES = {'\ufb01': 1, '\ufb02': 2}
+LINES = [['The', 'model', 'is', 'signi\ufb01cantly', 'better', 'than', 'the'],
+    ['baseline', 'and', 'reached', '82.0%', 'in', 'early', '2017'], ['and', 'again', 'in', '2017.']]
+
+def differences_pdf(lines=LINES, scale=1.0, size=10.0):
+    """TeX-like Type1 (CFF) subset: /Encoding has only /Differences (code 3 an unknown glyph name), no /ToUnicode,
+    no space glyph; one TJ per line with word gaps as TJ offsets, justified except the last line."""
+    import pymupdf as fitz
+    font = fitz.Font('tiro')
+    doc = fitz.open(); page = doc.new_page(width=400, height=300)
+    def obj(source, stream=None):
+        xref = doc.get_new_xref(); doc.update_object(xref, source)
+        if stream is not None: doc.update_stream(xref, stream)
+        return xref
+    width = lambda c: round(font.glyph_advance(ord(c)) * 1000)
+    used = sorted({c for words in lines for w in words for c in w if c not in LIGATURE_CODES})
+    widths = [width('\ufb01'), width('\ufb02'), 500] + [width(chr(c)) for c in range(4, 123)]
+    descriptor = obj('<</Type/FontDescriptor/FontName/ABCDEF+NimbusRoman-Regular/Flags 34/FontBBox[-168 -281 1000 924]'
+        '/ItalicAngle 0/Ascent 683/Descent -217/CapHeight 676/StemV 80/FontFile3 %d 0 R>>' % obj('<</Subtype/Type1C>>', font.buffer))
+    xref = obj('<</Type/Font/Subtype/Type1/BaseFont/ABCDEF+NimbusRoman-Regular/FirstChar 1/LastChar 122/Widths[%s]'
+        '/Encoding<</Type/Encoding/Differences[1/fi/fl/uniGARBAGE %s]>>/FontDescriptor %d 0 R>>'
+        % (' '.join(map(str, widths)), ' '.join('%d /%s' % (ord(c), NAMES.get(c, c)) for c in used), descriptor))
+    natural = lambda words: sum(width(c) for w in words for c in w) * size / 1000 * scale
+    right, ops = 50 + natural(lines[0]) + 3.5 * (len(lines[0]) - 1), []
+    for i, words in enumerate(lines):
+        gap = 333 if i == len(lines) - 1 else (right - 50 - natural(words)) / (len(words) - 1) * 1000 / size / scale
+        tj = ('-%.1f' % gap).join('<%s>' % bytes(LIGATURE_CODES.get(c, ord(c)) for c in w).hex() for w in words)
+        ops.append('%.3f 0 0 1 50 %.2f Tm [%s] TJ' % (scale, 260 - 12 * i, tj))
+    doc.xref_set_key(page.xref, 'Resources', '<</Font<</F1 %d 0 R>>>>' % xref)
+    doc.xref_set_key(page.xref, 'Contents', '%d 0 R' % obj('<<>>', ('BT /F1 %g Tf ' % size + ' '.join(ops) + ' ET').encode('ascii')))
+    raw = doc.tobytes(); doc.close()
+    return raw
+
+def first_line(raw):
+    import pymupdf as fitz
+    with fitz.open(stream=raw, filetype='pdf') as doc:
+        return {w[4]: w[0] for w in doc[0].get_text('words') if w[1] < 43}
+
+class DifferencesSubsetTests(unittest.TestCase):
+    """Type1 subset with /Differences and no /ToUnicode, rewritten in its own TJ operator."""
+    def export(self, before, after, raw=None, **extra):
+        return export_pdf(raw or differences_pdf(), [{'label': 'PDF p. 1', 'before': before, 'after': after, **extra}])
+
+    def test_same_width_digits_keep_font_and_positions(self):
+        out, verification = self.export('82.0%', '80.2%')
+        self.assertEqual(verification['unselectedGlyphsShiftedAlongEditedLine'], 0)
+        self.assertEqual(verification['movedRegions'], [])
+        import pymupdf as fitz
+        with fitz.open(stream=out, filetype='pdf') as doc:
+            self.assertIn('reached 80.2% in', doc[0].get_text())
+            self.assertEqual({f[3] for f in doc[0].get_fonts(full=True)}, {'ABCDEF+NimbusRoman-Regular'})
+
+    def test_fi_ligature_and_cumulative_word_gap_moves(self):
+        source = first_line(differences_pdf())
+        out, verification = self.export('better', 'fitter')
+        moved = first_line(out)
+        self.assertIn('\ufb01tter', moved)  # 'fi' is drawn with the source's own ligature code
+        shifts = [moved[w] - source[w] for w in ('model', 'is', 'signi\ufb01cantly')]
+        self.assertTrue(0 < shifts[0] < shifts[1] < shifts[2], shifts)  # every earlier gap widened once more
+        self.assertAlmostEqual(moved['The'], source['The'], places=2)
+        self.assertAlmostEqual(moved['the'], source['the'], places=2)  # the line keeps its end
+        self.assertEqual(verification['unselectedGlyphsShiftedAlongEditedLine'], 23)
+        self.assertEqual(len(verification['movedRegions']), 1)
+        self.assertLessEqual(verification['movedRegions'][0]['bbox'][0], source['model'])
+
+    def test_longer_after_takes_room_from_word_gaps(self):
+        source = first_line(differences_pdf())
+        out, verification = self.export('better', 'bolder')
+        moved = first_line(out)
+        self.assertLess(moved['model'], source['model'])
+        self.assertAlmostEqual(moved['the'], source['the'], places=2)
+        self.assertNotIn('gapCloseFallback', verification)
+
+    def test_duplicate_word_is_resolved_by_rect_only(self):
+        with self.assertRaises(ValueError): self.export('2017', '2018')
+        out, _ = self.export('2017', '2018', rect=[40, 44, 380, 55])
+        import pymupdf as fitz
+        with fitz.open(stream=out, filetype='pdf') as doc:
+            self.assertIn('early 2018\nand again in 2017.', doc[0].get_text())
+
+    def test_microtype_horizontal_scale(self):
+        raw = differences_pdf(scale=1.017)
+        out, verification = self.export('better', 'fitter', raw=raw)
+        self.assertAlmostEqual(verification['edits'][0]['fontSizePt'], (10.17 * 10) ** 0.5, places=2)
+        self.assertIn('\ufb01tter', first_line(out))
+
 if __name__ == '__main__': unittest.main()

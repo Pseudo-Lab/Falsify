@@ -1,29 +1,31 @@
-/* Bounded source-font lookup and single-byte encoding for same-length numeric
- * cell replacements. Keeps the source page's embedded font resource when every
- * target character maps unambiguously through ToUnicode/Encoding, has a
- * positive width, and exists in the embedded font program. Otherwise returns
+/* Bounded source-font lookup and single-byte encoding for replacement text.
+ * Keeps the source page's embedded font resource when every target character
+ * (or fi/fl/ff/ffi/ffl ligature) maps unambiguously through ToUnicode/Encoding,
+ * has a positive width, and exists in the embedded font program. Otherwise returns
  * null so callers fall back to the existing replacement font path.
  */
 
 const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)%?$/;
 
-const NUMERIC_GLYPHS = Object.freeze({
-  0x25: ['percent'],
-  0x2b: ['plus'],
-  0x2c: ['comma'],
-  0x2d: ['hyphen', 'minus'],
-  0x2e: ['period'],
-  0x30: ['zero'],
-  0x31: ['one'],
-  0x32: ['two'],
-  0x33: ['three'],
-  0x34: ['four'],
-  0x35: ['five'],
-  0x36: ['six'],
-  0x37: ['seven'],
-  0x38: ['eight'],
-  0x39: ['nine'],
+const DIGIT_NAMES = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+const ASCII_PUNCT_NAMES = Object.fromEntries([
+  [0x20, 'space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash'],
+  [0x3a, 'colon semicolon less equal greater question at'], [0x5b, 'bracketleft backslash bracketright asciicircum underscore grave'],
+  [0x7b, 'braceleft bar braceright asciitilde'],
+].flatMap(([start, names]) => names.split(' ').map((name, i) => [start + i, name])));
+/* Glyph names (AGL subset) to Unicode, for /Differences and seeded encodings only. */
+const GLYPH_UNICODE = Object.freeze({
+  quoteright: 0x2019, quoteleft: 0x2018, quotedblleft: 0x201c, quotedblright: 0x201d,
+  endash: 0x2013, emdash: 0x2014, minus: 0x2212, Lslash: 0x141, lslash: 0x142,
+  ff: 0xfb00, fi: 0xfb01, fl: 0xfb02, ffi: 0xfb03, ffl: 0xfb04,
+  ...Object.fromEntries(Object.entries(ASCII_PUNCT_NAMES).map(([cp, name]) => [name, Number(cp)])),
+  ...Object.fromEntries(DIGIT_NAMES.map((name, i) => [name, 0x30 + i])),
 });
+const CP_GLYPH = new Map(Object.entries(GLYPH_UNICODE).map(([name, cp]) => [cp, name]));
+const LIGATURES = [['ffi', 0xfb03], ['ffl', 0xfb04], ['ff', 0xfb00], ['fi', 0xfb01], ['fl', 0xfb02]];
+const LIGATURE_TEXT = Object.fromEntries(LIGATURES.map(([text, cp]) => [String.fromCodePoint(cp), text]));
+/* Typed ASCII forms a TeX text font usually draws with another glyph. */
+const ALT_CODEPOINT = {0x27: 0x2019, 0x60: 0x2018, 0x2d: 0x2212};
 
 const STANDARD_ASCII_ENCODINGS = new Set([
   'WinAnsiEncoding',
@@ -95,11 +97,17 @@ function parseSimpleToUnicode(cmapText) {
   return {byteToUnicode, unicodeToByte};
 }
 
-function seedAsciiGlyphs(byteToGlyph) {
-  for (const [cpStr, names] of Object.entries(NUMERIC_GLYPHS)) {
-    const cp = Number(cpStr);
-    byteToGlyph.set(cp, names[0]);
-  }
+function seedAsciiGlyphs(byteToGlyph, encodingName) {
+  for (let b = 0x21; b <= 0x7e; b++) byteToGlyph.set(b, DIGIT_NAMES[b - 0x30] || ASCII_PUNCT_NAMES[b] || String.fromCharCode(b));
+  if (encodingName === 'StandardEncoding') byteToGlyph.set(0x27, 'quoteright').set(0x60, 'quoteleft');
+}
+
+function glyphUnicode(name) {
+  if (!name) return undefined;
+  if (/^[A-Za-z]$/.test(name)) return name.charCodeAt(0);
+  if (GLYPH_UNICODE[name] !== undefined) return GLYPH_UNICODE[name];
+  const m = /^uni([0-9A-F]{4})$/.exec(name);
+  return m ? parseInt(m[1], 16) : undefined;
 }
 
 function safeResolve(ref) {
@@ -127,14 +135,14 @@ function parseSimpleEncoding(fontObj) {
   const enc = safeResolve(fontObj.get('Encoding'));
   if (!enc) return {byteToGlyph, explicit: false};
   if (enc.isName()) {
-    if (STANDARD_ASCII_ENCODINGS.has(String(enc.asName() || ''))) seedAsciiGlyphs(byteToGlyph);
+    const name = String(enc.asName() || '');
+    if (STANDARD_ASCII_ENCODINGS.has(name)) seedAsciiGlyphs(byteToGlyph, name);
     return {byteToGlyph, explicit: true};
   }
   if (!enc.isDictionary()) return {byteToGlyph, explicit: false};
   const base = enc.get('BaseEncoding');
-  if (base && !base.isNull() && STANDARD_ASCII_ENCODINGS.has(String(base.asName() || ''))) {
-    seedAsciiGlyphs(byteToGlyph);
-  }
+  const baseName = base && !base.isNull() ? String(base.asName() || '') : '';
+  if (STANDARD_ASCII_ENCODINGS.has(baseName)) seedAsciiGlyphs(byteToGlyph, baseName);
   applyEncodingDifferences(safeResolve(enc.get('Differences')), byteToGlyph);
   return {byteToGlyph, explicit: true};
 }
@@ -197,49 +205,47 @@ function findEmbeddedStream(fontDescriptor) {
   return null;
 }
 
-function embeddedFontHasCodePoints(mupdf, fontDescriptor, baseFont, codePoints) {
+/* Returns cp => embedded program has the glyph, plus a destroy hook. A font
+ * that is neither embedded nor subset-named is drawn by the viewer's own copy. */
+function embeddedGlyphChecker(mupdf, fontDescriptor, baseFont) {
   const streamRef = findEmbeddedStream(fontDescriptor);
   if (!streamRef) {
-    return !/^[A-Z]{6}\+/.test(baseFont);
+    const ok = !/^[A-Z]{6}\+/.test(baseFont);
+    return {has: () => ok, destroy() {}};
   }
-  const streamBytes = readStreamBytes(streamRef);
   let font = null;
   try {
-    font = new mupdf.Font(baseFont, streamBytes);
-    for (const cp of codePoints) {
-      if (!(font.encodeCharacter(cp) > 0)) return false;
-    }
-    return true;
+    font = new mupdf.Font(baseFont, readStreamBytes(streamRef));
   } catch {
-    return false;
-  } finally {
-    try { font?.destroy(); } catch { /* ignore */ }
+    return {has: () => false, destroy() {}};
   }
+  return {
+    has: (cp) => { try { return font.encodeCharacter(cp) > 0; } catch { return false; } },
+    destroy() { try { font.destroy(); } catch { /* ignore */ } },
+  };
 }
 
-function byteForCodePoint(cp, toUnicode, encoding) {
-  const expectedNames = NUMERIC_GLYPHS[cp];
-  if (!expectedNames) return null;
+/* Unicode -> single byte, through ToUnicode (checked against Encoding glyph
+ * names when both exist) or through Encoding glyph names alone. A code point
+ * reachable from two bytes maps to -1 (ambiguous). */
+function buildCodePointMap(toUnicode, encoding) {
+  const byteToCp = new Map();
   if (toUnicode) {
-    const b = toUnicode.unicodeToByte.get(cp);
-    if (b === undefined || b < 0 || b > 255) return null;
-    if (encoding.byteToGlyph.size) {
-      const gName = encoding.byteToGlyph.get(b);
-      if (!gName || !expectedNames.includes(gName)) return null;
+    for (const [b, cp] of toUnicode.byteToUnicode) {
+      if (!encoding.byteToGlyph.size || glyphUnicode(encoding.byteToGlyph.get(b)) === cp) byteToCp.set(b, cp);
     }
-    return {byte: b, glyphName: encoding.byteToGlyph.get(b) || expectedNames[0]};
+  } else {
+    for (const [b, name] of encoding.byteToGlyph) {
+      const cp = glyphUnicode(name);
+      if (cp !== undefined) byteToCp.set(b, cp);
+    }
   }
-  if (!encoding.byteToGlyph.size) return null;
-  let found = null;
-  for (const [b, gName] of encoding.byteToGlyph.entries()) {
-    if (!expectedNames.includes(gName)) continue;
-    if (found !== null) return null;
-    found = {byte: b, glyphName: gName};
-  }
-  return found;
+  const cpToByte = new Map();
+  for (const [b, cp] of byteToCp) cpToByte.set(cp, cpToByte.has(cp) ? -1 : b);
+  return cpToByte;
 }
 
-function encodePdfBytes(bytes) {
+export function encodePdfBytes(bytes) {
   const asciiSafe = bytes.every(b => b >= 32 && b <= 126);
   if (asciiSafe) {
     let out = '(';
@@ -268,21 +274,44 @@ function widthForByte(widthsInfo, byte, fontSize) {
   return Number.isFinite(rawW) && rawW > 0 ? (rawW / 1000) * fontSize : NaN;
 }
 
-function encodeNumericText(text, toUnicode, encoding, charSet, widthsInfo, fontSize) {
+/* A byte is usable for cp only when the encoding maps it, CharSet (if any)
+ * lists its glyph, /Widths (if any) is positive and the program has it. */
+function makeByteResolver(cpToByte, encoding, charSet, widthsInfo, glyphs) {
+  return (cp) => {
+    const b = cpToByte.get(cp);
+    if (b === undefined || b < 0 || b > 255) return null;
+    if (charSet && !charSet.has(encoding.byteToGlyph.get(b) || CP_GLYPH.get(cp))) return null;
+    if (widthsInfo ? !Number.isFinite(widthForByte(widthsInfo, b, 1)) : cp >= 0xfb00) return null;
+    return glyphs.has(cp) ? b : null;
+  };
+}
+
+function encodeRun(run, byteFor) {
   const bytes = [];
-  const codePoints = [];
-  let totalWidth = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0);
-    const mapped = byteForCodePoint(cp, toUnicode, encoding);
-    if (!mapped || (charSet && !charSet.has(mapped.glyphName))) return null;
-    const w = widthForByte(widthsInfo, mapped.byte, fontSize);
-    if (!Number.isFinite(w)) return null;
-    totalWidth += w;
-    bytes.push(mapped.byte);
-    codePoints.push(cp);
+  for (let i = 0; i < run.length;) {
+    const lig = LIGATURES.find(([seq, cp]) => run.startsWith(seq, i) && byteFor(cp) !== null);
+    const cp = lig ? lig[1] : run.codePointAt(i);
+    const b = lig ? byteFor(cp) : (byteFor(cp) ?? byteFor(ALT_CODEPOINT[cp]));
+    if (b === null) return null;
+    bytes.push(b);
+    i += lig ? lig[0].length : String.fromCodePoint(cp).length;
   }
-  return bytes.length ? {bytes, codePoints, width: widthsInfo ? totalWidth : null} : null;
+  return bytes;
+}
+
+/* One run when the font has a usable space glyph, else one run per word so
+ * callers can space words with TJ adjustments (TeX subsets lack /space). */
+function encodeText(text, byteFor, widthsInfo, fontSize) {
+  const plain = text.replace(/[\ufb00-\ufb04]/g, ch => LIGATURE_TEXT[ch]).replace(/\s+/g, ' ').trim();
+  const runs = byteFor(0x20) !== null ? [plain] : plain.split(' ');
+  const words = [];
+  for (const run of runs) {
+    const bytes = run ? encodeRun(run, byteFor) : null;
+    if (!bytes) return null;
+    const width = widthsInfo ? bytes.reduce((sum, b) => sum + widthForByte(widthsInfo, b, fontSize), 0) : null;
+    words.push({bytes, pdfLiteral: encodePdfBytes(bytes), width});
+  }
+  return words;
 }
 
 export function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf) {
@@ -296,17 +325,16 @@ export function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, 
 
   const encoding = parseSimpleEncoding(fontObj);
   const fontDescriptor = safeResolve(fontObj.get('FontDescriptor'));
-  const charSet = parseCharSet(fontDescriptor);
   const widthsInfo = readWidths(fontObj);
-  const encoded = encodeNumericText(text, tu.map, encoding, charSet, widthsInfo, fontSize);
-  if (!encoded) return null;
-  if (!embeddedFontHasCodePoints(mupdf, fontDescriptor, sourceFontName, encoded.codePoints)) return null;
-
-  return {
-    resName,
-    baseFont: sourceFontName,
-    bytes: encoded.bytes,
-    pdfLiteral: encodePdfBytes(encoded.bytes),
-    width: encoded.width,
-  };
+  const glyphs = embeddedGlyphChecker(mupdf, fontDescriptor, sourceFontName);
+  try {
+    const cpToByte = buildCodePointMap(tu.map, encoding);
+    const byteFor = makeByteResolver(cpToByte, encoding, parseCharSet(fontDescriptor), widthsInfo, glyphs);
+    const words = encodeText(text, byteFor, widthsInfo, fontSize);
+    if (!words) return null;
+    const width = widthsInfo ? words.reduce((sum, w) => sum + w.width, 0) : null;
+    return {resName, baseFont: sourceFontName, words, ...(words.length === 1 ? words[0] : {bytes: null, pdfLiteral: null}), width};
+  } finally {
+    glyphs.destroy();
+  }
 }

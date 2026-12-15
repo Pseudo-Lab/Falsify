@@ -10,12 +10,18 @@ No Word/HTML renderer is configured: those exports fail closed, not reconstruct.
 import base64
 import hashlib
 import re
+import statistics
 import struct
 from typing import NamedTuple
 
-from pdf_typography import (EPS, MAX_TRACKING_EM, MICRO_OVERLAP_PT, MIN_SPACE_RATIO, TIGHT_SPACE_RATIO, find_show, plan_fit,
-    rewrite_items, rewrite_parts, rewrite_words, serialize_tj, source_space_range, verify_fit, verify_words)
-from pdf_font_codec import font_codec  # Base14/Type0 existing-font codec (separate module).
+from pdf_typography import (EPS, MAX_TRACKING_EM, MICRO_OVERLAP_PT, MIN_SPACE_RATIO, TIGHT_SPACE_RATIO, _glyph_items, find_show,
+    plan_fit, rewrite_items, rewrite_line, rewrite_parts, rewrite_words, serialize_tj, source_space_range, verify_fit, verify_words)
+from pdf_font_codec import font_codec, simple_encoding_table  # Base14/Type0/simple-encoding codecs (separate module).
+
+# A ligature glyph the source font already draws replaces its letters in After (TeX draws them that way).
+LIGATURES = {'ffi': '\ufb03', 'ffl': '\ufb04', 'ff': '\ufb00', 'fi': '\ufb01', 'fl': '\ufb02'}
+# Word gaps of a typeset line are TJ offsets of this size (1/1000 text space); line fit limits.
+GAP_UNITS, GAP_CEILING_MEDIAN, GAP_CEILING_EM = (150, 1200), 1.60, 0.55
 
 def font_names(buffer):
     """Read bounded SFNT name records (no font substitution or fuzzy matching)."""
@@ -166,6 +172,18 @@ def truetype_symbolic_gid(buffer, code):
         return None
     except (struct.error, IndexError): return None
 
+def _ligature_glyphs(after, reverse, widths, first, drawn):
+    """After as drawn glyph characters: a ligature with one code, a positive width and an original drawing replaces
+    its letters."""
+    proven = lambda c: (len(reverse.get(c, [])) == 1 and c in drawn
+        and 0 <= reverse[c][0] - first < len(widths) and widths[reverse[c][0] - first] > 0)
+    glyphs, i = [], 0
+    while i < len(after):
+        lig = next((l for l in LIGATURES if after.startswith(l, i) and proven(LIGATURES[l])), None)
+        glyphs.append(LIGATURES[lig] if lig else after[i]); i += len(lig) if lig else 1
+    return glyphs
+
+
 def _encode_page_chars(after, reverse, widths, first, symbolic_tt, fontbuffer, drawn):
     codes, units, absent, ambiguous, unproven = [], 0.0, [], [], []
     for c in after:
@@ -237,12 +255,15 @@ def page_encoding_codes(doc, xref, fontbuffer, after, drawn):
     is actually drawn with this font in the original document (proving the glyph exists).
     For a symbolic TrueType (no /Encoding) the code must also resolve to a nonzero GID in the
     embedded (3,0)/(1,0) cmap. `drawn` must come from spans of this exact font object only.
-    Returns (codes, width_units) or raises ValueError naming the characters that are missing.
+    Without /ToUnicode the font's /Encoding (/BaseEncoding plus /Differences glyph names) is the mapping.
+    Returns (codes, width_units, mapping, glyphs) where glyphs are After's characters as drawn (a proven
+    ligature replaces its letters), or raises ValueError naming the characters that are missing.
     """
     get = lambda key: doc.xref_get_key(xref, key)
-    if get('Subtype')[1] not in ['/TrueType', '/Type1', '/MMType1'] or get('ToUnicode')[0] != 'xref':
+    if get('Subtype')[1] not in ['/TrueType', '/Type1', '/MMType1'] or (get('ToUnicode')[0] != 'xref' and get('Encoding')[0] == 'null'):
         raise ValueError('원본 subset 글꼴의 문자 매핑(ToUnicode)을 검증할 수 없습니다. 원본 글꼴의 문자로 수정하세요.')
-    mapping = parse_to_unicode(doc.xref_stream(int(get('ToUnicode')[1].split()[0])) or b'')
+    mapping = (parse_to_unicode(doc.xref_stream(int(get('ToUnicode')[1].split()[0])) or b'') if get('ToUnicode')[0] == 'xref'
+        else simple_encoding_table(doc, xref) or None)
     first, last = _int_value(doc, get('FirstChar')), _int_value(doc, get('LastChar'))
     widths = _width_units(doc, get('Widths'))
     if mapping is None or first is None or last is None or not widths or len(widths) != last - first + 1:
@@ -250,9 +271,10 @@ def page_encoding_codes(doc, xref, fontbuffer, after, drawn):
     symbolic_tt = get('Subtype')[1] == '/TrueType' and get('Encoding')[0] == 'null'
     reverse = {}
     for code, value in mapping.items(): reverse.setdefault(value, []).append(code)
-    codes, units, absent, ambiguous, unproven = _encode_page_chars(after, reverse, widths, first, symbolic_tt, fontbuffer, drawn)
+    glyphs = _ligature_glyphs(after, reverse, widths, first, drawn)
+    codes, units, absent, ambiguous, unproven = _encode_page_chars(glyphs, reverse, widths, first, symbolic_tt, fontbuffer, drawn)
     _raise_encoding_errors(absent, ambiguous, unproven)
-    return codes, units
+    return codes, units, mapping, glyphs
 
 def font_resource_name(doc, page, xref):
     """Name under which the page's own /Resources/Font already references `xref`, else None."""
@@ -338,6 +360,8 @@ class _SourceMatch(NamedTuple):
     chars: list
     previous: object
     next: object
+    block: dict
+    ordinal: int
 
 def _quote_hits(chars, rect):
     """True when the selected glyph run overlaps the caller's target rectangle."""
@@ -361,16 +385,16 @@ def _match_source_quote(raw_text, quote, rect=None):
                 text = ''.join(c['c'] for c in chars).replace('\u00a0', ' ')
                 start = text.find(quote)
                 while start >= 0:
-                    matches.append((line, span, start))
+                    matches.append((len(matches), block, line, span, start))
                     start = text.find(quote, start + 1)
     if rect is not None:
-        matches = [m for m in matches if _quote_hits(m[1]['chars'][m[2]:m[2] + len(quote)], rect)]
+        matches = [m for m in matches if _quote_hits(m[3]['chars'][m[4]:m[4] + len(quote)], rect)]
     if len(matches) != 1: raise ValueError('한 줄·한 글꼴 안의 고유 인용만 보존 편집할 수 있습니다. 줄바꿈/혼합 글꼴/추출 오차를 확인하세요.')
-    line, span, start = matches[0]
+    ordinal, block, line, span, start = matches[0]
     chars = span['chars'][start:start + len(quote)]
     prev = span['chars'][start - 1] if start else None
     nxt = span['chars'][start + len(quote)] if start + len(quote) < len(span['chars']) else None
-    return _SourceMatch(line, span, chars, prev, nxt)
+    return _SourceMatch(line, span, chars, prev, nxt, block, ordinal)
 
 def _apply_pdf_splices(doc, jobs):
     """Apply planned replacements in reverse stream order to preserve offsets."""
@@ -393,6 +417,15 @@ def _verify_masked_pixels(pix_a, pix_b, masks):
             if row_a[x*3:x*3+3] != row_b[x*3:x*3+3] and not any(m.x0 <= x < m.x1 and m.y0 <= y < m.y1 for m in masks):
                 raise ValueError('선택 영역 밖의 픽셀이 바뀌었습니다. 레이아웃 보존 다운로드를 차단합니다.')
 
+def _drawn_in_document(doc, fontxref, font, normalize):
+    """Characters drawn with font object `fontxref` on every page where it is the only font of that name."""
+    drawn = set()
+    for other in doc:
+        if [f[0] for f in other.get_fonts(full=True) if normalize(f[3]) == normalize(font)] != [fontxref]: continue
+        drawn |= {c['c'] for c, s in page_chars(other.get_text('rawdict')) if normalize(s['font']) == normalize(font)}
+    return drawn
+
+
 def _embedded_source_codec(doc, page, span, after, label, fitz, normalize, drawn, existing_codec):
     # Reuse only the actual embedded font, never substitute a similar-looking font.
     fonts = []
@@ -408,16 +441,17 @@ def _embedded_source_codec(doc, page, span, after, label, fitz, normalize, drawn
     except Exception: raise ValueError('원본 글꼴을 재사용할 수 없습니다. 다른 글꼴로 대체하지 않습니다.') from None
     fontxref = fonts[0][0][0]
     # Exactly one font object on this page matches this name (checked above), so spans
-    # carrying the name were drawn with that object.
+    # carrying the name were drawn with that object. A glyph drawn on another page with the
+    # same object (one name, one object there too) proves it as well.
+    if not set(after) - {' '} <= drawn: drawn = drawn | _drawn_in_document(doc, fontxref, span['font'], normalize)
     # Type0 goes straight to the codec: its drawn-char + unique CID/ToUnicode + /W proof does
     # not depend on a Unicode cmap in the program (has_glyph would be a false absence).
     if doc.xref_get_key(fontxref, 'Subtype')[1] == '/Type0': codec = existing_codec()
     else:
         try:
-            codes, _ = page_encoding_codes(doc, fontxref, fontbuffer, after, drawn)
+            codes, _, mapping, glyphs = page_encoding_codes(doc, fontxref, fontbuffer, after, drawn)
             codec = {'xref': fontxref, 'resource': font_resource_name(doc, page, fontxref), 'codes': codes, 'codeBytes': 1,
-                'mapping': parse_to_unicode(doc.xref_stream(int(doc.xref_get_key(fontxref, 'ToUnicode')[1].split()[0])) or b''),
-                'widths': simple_widths(doc, fontxref)}
+                'mapping': mapping, 'widths': simple_widths(doc, fontxref), 'glyphs': glyphs}
         except ValueError as error:
             if any(not font.has_glyph(ord(c), fallback=False) for c in after): raise ValueError(f"{label}: {error}") from None
             raise unsupported(label, 'codec', str(error))
@@ -444,38 +478,134 @@ def _resolve_source_codec(doc, page, raw_text, span, after, label, fitz, normali
         codec = _embedded_source_codec(doc, page, span, after, label, fitz, normalize, drawn, existing_codec)
     return codec, codec_error
 
-def _close_operator_gap(parts, codes, extras_units, widths, shift, span, codec):
+def _close_operator_gap(parts, codes, extras_units, widths, shift, sx, codec):
     # The followers move only through the compensating offset after the replacement (natural extras, so it
     # directly follows the codes). Anything else is not closed here; export_pdf falls back.
     if len(parts) != 1 or any(extras_units): raise ValueError('gap close: not a single natural operator')
-    start_, end_, items, index, count, _ = parts[0]
+    start_, end_, items, index, count, *_ = parts[0]
     new, comp = rewrite_items(items, index, count, codes, extras_units, lambda code: widths[code])
     at = [k for k, (kind, _) in enumerate(items) if kind == 'g'][index] + len(codes)
     if comp is None or at >= len(new) or new[at] != ('k', comp): raise ValueError('gap close: no compensating offset')
-    new[at] = ('k', comp - shift * 1000 / span['size'])
+    new[at] = ('k', comp - shift * 1000 / sx)
     splices, compensation = [(start_, end_, serialize_tj(new, codec['codeBytes']))], [round(new[at][1], 3)]
     return splices, compensation
 
 
-def _plan_operator_rewrite(doc, page, codec, quote, span, plan, codes, widths, content_owners, n, followers, shift, label):
-    """Plan original text-operator splices, including provable gap closure."""
+def _find_operator(doc, page, codec, quote, span, content_owners, n, label, target):
+    """The original text operator(s) drawing the quote (the one at `target` among duplicates) and their sx."""
     # Rewrite the original text operator itself so content order and following glyphs stay.
     # Graphics/text state carries across the page's content streams in order.
     if not codec['resource'] or font_resource_name(doc, page, codec['xref']) != codec['resource']: raise unsupported(label, 'resource')
     try: parts = find_show([(x, doc.xref_stream(x)) for x in page.get_contents()], codec['resource'], codec['mapping'], quote,
-        size=span['size'], code_bytes=codec['codeBytes'])
-    except LookupError as error: raise unsupported(label, error.args[0] if error.args else 'content') from None
-    except ValueError as error: raise unsupported(label, error.args[0] if error.args else 'content') from None
+        size=span['size'], code_bytes=codec['codeBytes'], widths=codec['widths'], target=target)
+    except (LookupError, ValueError) as error: raise unsupported(label, error.args[0] if error.args else 'content') from None
     if not parts: raise unsupported(label, 'not found')
     if any(content_owners.get(part[5]) != {n} for part in parts): raise unsupported(label, 'shared')
-    # TJ offsets are 1/1000 of the effective font size; the result is re-measured after export.
-    extras_units = [v * 1000 / span['size'] for v in plan['extras']]
+    return parts, parts[0][6]
+
+
+def _plan_operator_rewrite(parts, codec, plan, codes, sx, followers, shift, line, label):
+    """Plan original text-operator splices, including provable gap closure or a whole-line gap plan."""
+    # TJ offsets are 1/1000 of the effective horizontal font size; the result is re-measured after export.
+    extras_units = [v * 1000 / sx for v in plan['extras']]
+    widths = codec['widths']
+    if line:
+        start, end, items, index, count, key, _ = parts[0]
+        new = rewrite_line(items, index, count, codes, extras_units, line['adjust'])
+        return {'splices': [(key, start, end, serialize_tj(new, codec['codeBytes']))], 'operators': 1,
+            'compensationUnits': [round(sum(line['adjust'].values()), 3)]}
     try: splices, compensation = rewrite_parts(parts, codes, extras_units, lambda code: widths[code], codec['codeBytes'])
     except (LookupError, KeyError) as error: raise unsupported(label, 'rewrite', str(error)) from None
     if followers:
-        splices, compensation = _close_operator_gap(parts, codes, extras_units, widths, shift, span, codec)
+        splices, compensation = _close_operator_gap(parts, codes, extras_units, widths, shift, sx, codec)
     inplace = {'splices': [(part[5], *splice) for part, splice in zip(parts, splices)], 'operators': len(parts), 'compensationUnits': compensation}
     return inplace
+
+
+def _share(total, caps):
+    """Split `total` as evenly as each cap allows (sum may fall short)."""
+    out, left = [0.0] * len(caps), total
+    for k, i in enumerate(sorted(range(len(caps)), key=caps.__getitem__)):
+        out[i] = min(caps[i], left / (len(caps) - k)); left -= out[i]
+    return out
+
+
+def _justified(source):
+    """The line is a non-final line of its paragraph block and ends at the block's right edge."""
+    lines = source.block.get('lines', [])
+    return len(lines) > 1 and source.line is not lines[-1] and abs(source.line['bbox'][2] - source.block['bbox'][2]) <= 1.5
+
+
+def _selection_units(items, index, count, widths):
+    """Selected item positions, their advance (widths and inner kerns, 1/1000 text space) and the word-gap positions
+    of the operator outside the selection."""
+    sel = [pos for pos, g, _ in _glyph_items(items) if index <= g < index + count]
+    old = sum(widths[items[pos][1]] for pos in sel) - sum(items[pos][1] for pos in range(sel[0], sel[-1]) if items[pos][0] == 'k')
+    gaps = [pos for pos, (kind, v) in enumerate(items) if kind == 'k' and GAP_UNITS[0] <= -v <= GAP_UNITS[1] and not sel[0] < pos < sel[-1]]
+    return sel, old, gaps
+
+
+def _line_gaps(parts, natural, widths, sx, span, source, close_gaps, state):
+    """Unified single-line TJ plan: the width change is spread over the operator's word gaps (TJ offsets of
+    GAP_UNITS) down to MIN_SPACE_RATIO or up to the ceiling of the median gap, so the line keeps its end. None
+    when nothing changes width, there are no gaps, or a shorter After is on a ragged line (followers move)."""
+    if not close_gaps or len(parts) != 1: return None
+    items = parts[0][2]
+    sel, old, gaps = _selection_units(items, *parts[0][3:5], widths)
+    delta = sum(natural) * 1000 / sx - old
+    if abs(delta) * sx / 1000 <= EPS or not gaps or (delta < 0 and not _justified(source)): return None
+    state['closed'] += 1
+    median = statistics.median(-items[pos][1] for pos in gaps)
+    ceiling = max(GAP_CEILING_MEDIAN * median, GAP_CEILING_EM * span['size'] ** 2 / sx * 1000 / sx)
+    caps = [max(0.0, -items[pos][1] - MIN_SPACE_RATIO * median if delta > 0 else ceiling + items[pos][1]) for pos in gaps]
+    shares = _share(abs(delta), caps)
+    if delta < 0 and sum(shares) < -delta - 1e-6: raise ValueError('gap close: word gaps cannot absorb the shorter After')
+    sign = 1.0 if delta > 0 else -1.0
+    return {'adjust': {pos: sign * s for pos, s in zip(gaps, shares)}, 'old': old, 'sel': (sel[0], sel[-1]),
+        'target': (old + sign * sum(shares)) * sx / 1000}
+
+
+def _line_shifts(source, part, line, plan, natural, sx, raw_text, mapping):
+    """{id(char): dx pt} for the operator's unselected glyphs after the line plan, and the selection's dx."""
+    items, index, count = part[2:5]
+    lo, hi = line['sel']
+    glyph_at = {pos: g for pos, g, _ in _glyph_items(items)}
+    new = (sum(natural) + sum(plan['extras'])) * 1000 / sx
+    off, start, moved = 0.0, 0.0, {}
+    for pos, (kind, value) in enumerate(items):
+        if pos == lo: start, off = off, off + new - line['old']
+        if lo <= pos <= hi: continue
+        if kind == 'k': off -= line['adjust'].get(pos, 0.0)
+        else: moved[glyph_at[pos]] = (value, off * sx / 1000)
+    origin = source.chars[0]['origin']
+    baseline = [c for c, _ in page_chars(raw_text) if abs(c['origin'][1] - origin[1]) <= 0.01]
+    at = next(k for k, c in enumerate(baseline) if c is source.chars[0]) - index
+    shifts = {}
+    for g, (code, dx) in moved.items():
+        char = baseline[at + g] if 0 <= at + g < len(baseline) else None
+        if char is None or char['c'] != mapping.get(code, '').replace('\u00a0', ' '): raise ValueError('gap close: glyph order')
+        if abs(dx) > 1e-6: shifts[id(char)] = dx
+    return shifts, start * sx / 1000
+
+
+def _line_geometry(p, source, geometry, shifts, dx, target, raw_text, original, n, inks, fitz):
+    """Edit area of a line plan: selection, new extent and every moved glyph before and after its move."""
+    origin = source.chars[0]['origin']
+    ink = lambda c: fitz.Rect(c['bbox']) | inks[n].get(id(c), fitz.Rect(c['bbox']))
+    rect = fitz.Rect(source.chars[0]['bbox'])
+    for c in source.chars[1:]: rect |= fitz.Rect(c['bbox'])
+    extent = fitz.Rect(origin[0] + dx, rect.y0, origin[0] + dx + target, rect.y1)
+    moved = fitz.Rect(extent)
+    for c, _ in page_chars(raw_text):
+        if id(c) in shifts: moved |= ink(c) | (ink(c) + (shifts[id(c)], 0, shifts[id(c)], 0))
+    # Ink of the line (ascenders/descenders pass the line box) before and after the move.
+    area = rect | moved
+    for c in source.chars: area |= ink(c)
+    area += (-DECOR_BLEED_PT, -DECOR_BLEED_PT, DECOR_BLEED_PT, DECOR_BLEED_PT)
+    unsafe = _foreign_overlap(p, raw_text, geometry.selected, set(shifts), origin, inks[n], extent, area, fitz)
+    if unsafe is None and any(moved.intersects(box) for box in decoration_boxes(original[n])): unsafe = 'vector/image'
+    if unsafe: raise ValueError(f'gap close: {unsafe} under the moved line')
+    return area, (origin[0] + dx, origin[1]), origin[0] + dx + target
 
 class _EditGeometry(NamedTuple):
     area: object
@@ -564,7 +694,9 @@ def _validate_source_trace(p, page, chars):
 
 def _validate_patch_area(page, area, jobs, n):
     if any(area.intersects(a.rect) for a in (page.annots() or [])): raise ValueError('주석과 겹치는 영역은 편집하지 않습니다.')
-    if any(area.intersects(link['from']) for link in page.get_links()): raise ValueError('링크와 겹치는 영역은 편집하지 않습니다.')
+    # Text wholly inside a link rectangle stays under that link; only an edit crossing its edge is refused.
+    if any(area.intersects(link['from']) and not link['from'].contains(area) for link in page.get_links()):
+        raise ValueError('링크와 겹치는 영역은 편집하지 않습니다.')
     if any(area.intersects(widget.rect) for widget in (page.widgets() or [])): raise ValueError('폼 필드와 겹치는 영역은 편집하지 않습니다.')
     for existing in jobs.get(n, []):
         if area.intersects(existing['rect']): raise ValueError('선택한 PDF 변경 영역이 겹칩니다.')
@@ -581,24 +713,24 @@ def _plan_word_geometry(p, source, original, n, raw_text, inks, fitz):
     return _EditGeometry(rect, rect.x1, selected, tightened, [], set(), 0.0)
 
 
-def _plan_word_rewrite(doc, page, quote, span, codecs, code_bytes, label):
+def _plan_word_rewrite(doc, page, quote, span, codecs, code_bytes, label, target):
     """Splice the original operator's own glyph codes, word by word, keeping its TJ word gaps."""
     if not codecs[0]['resource'] or font_resource_name(doc, page, codecs[0]['xref']) != codecs[0]['resource']:
         raise unsupported(label, 'resource')
     try:
         parts = find_show([(x, doc.xref_stream(x)) for x in page.get_contents()], codecs[0]['resource'],
-            codecs[0]['mapping'], quote, size=span['size'], code_bytes=code_bytes, squeeze=True)
+            codecs[0]['mapping'], quote, size=span['size'], code_bytes=code_bytes, squeeze=True, widths=codecs[0]['widths'], target=target)
     except LookupError as error: raise unsupported(label, error.args[0] if error.args else 'content') from None
     if not parts: raise unsupported(label, 'not found')
     if len(parts) != 1: raise unsupported(label, 'partial')
-    start, end, items, index, count, key = parts[0]
+    start, end, items, index, count, key, sx = parts[0]
     widths = codecs[0]['widths']
     try:
         new_items, deltas = rewrite_words(items, index, count, [c['codes'] for c in codecs],
             lambda code: widths[code], code_bytes)
     except (LookupError, KeyError) as error: raise unsupported(label, 'rewrite', str(error)) from None
     splices = [(key, start, end, serialize_tj(new_items, code_bytes))]
-    return {'splices': splices, 'operators': 1, 'compensationUnits': deltas, 'wordGaps': len(codecs) - 1}
+    return {'splices': splices, 'operators': 1, 'compensationUnits': deltas, 'wordGaps': len(codecs) - 1, 'sx': sx}
 
 
 def _word_job(p, after, origin, span, codecs, geometry, inplace, code_bytes):
@@ -606,7 +738,7 @@ def _word_job(p, after, origin, span, codecs, geometry, inplace, code_bytes):
     widths = codecs[0]['widths']
     codes = [code for codec in codecs for code in codec['codes']]
     return {'patch': p, 'after': after, 'afterSqueezed': ''.join(words),
-        'natural': [widths[code] * span['size'] / 1000 for code in codes],
+        'natural': [widths[code] * inplace['sx'] / 1000 for code in codes],
         'rect': geometry.area, 'end': geometry.end, 'origin': origin, 'font': codecs[0]['resource'],
         'plan': {'wordGaps': len(words) - 1}, 'size': span['size'], 'spanfont': span['font'],
         'selected': geometry.selected, 'tightened': geometry.tightened, 'inplace': inplace,
@@ -634,11 +766,12 @@ def _apply_word_patch(p, doc, page, source, span, quote, after, original, jobs, 
     if not codecs[0].get('resource') or not codecs[0].get('mapping'):
         raise unsupported(p['label'], 'resource')
     _validate_patch_area(page, geometry.area, jobs, n)
-    inplace = _plan_word_rewrite(doc, page, quote, span, codecs, codecs[0]['codeBytes'], p['label'])
+    inplace = _plan_word_rewrite(doc, page, quote, span, codecs, codecs[0]['codeBytes'], p['label'], _target(page, origin, fitz))
     touched = {(sp[0], sp[1]) for sp in inplace['splices']}
     if any(touched & {(sp[0], sp[1]) for sp in o['inplace']['splices']} for o in jobs.get(n, [])):
         raise ValueError('같은 원본 텍스트 연산자 안의 여러 변경은 아직 보존 편집하지 않습니다.')
-    jobs.setdefault(n, []).append(_word_job(p, after, origin, span, codecs, geometry, inplace, codecs[0]['codeBytes']))
+    jobs.setdefault(n, []).append(_word_job(p, after, origin, span, codecs, geometry, inplace, codecs[0]['codeBytes'])
+        | {'ordinal': source.ordinal})
 
 
 def _plan_pdf_patch(p, doc, original, jobs, rawdict, document_raw, inks, content_owners, normalize, close_gaps, state, fitz):
@@ -659,22 +792,43 @@ def _plan_pdf_patch(p, doc, original, jobs, rawdict, document_raw, inks, content
         _apply_word_patch(p, doc, page, source, span, quote, after, original, jobs, raw_text, inks, n, normalize, fitz, origin)
         return
     codec, codec_error = _resolve_source_codec(doc, page, raw_text, span, after, p['label'], fitz, normalize)
+    after = ''.join(codec.get('glyphs') or after)
     codes, widths = codec['codes'], codec['widths']
-    natural = [widths[code] * span['size'] / 1000 for code in codes]
-    geometry = _plan_edit_geometry(p, source, natural, original, n, raw_text, inks, close_gaps, state, fitz)
+    parts, sx, natural, line = _operator_line(p, doc, page, codec, codec_error, quote, source, content_owners, n, close_gaps, state, fitz)
+    geometry = _plan_edit_geometry(p, source, natural, original, n, raw_text, inks, close_gaps and not line, state, fitz)
     area, end, selected_chars, tightened, followers, moved, shift = geometry
     space_natural = next((w for w, c in zip(natural, after) if c == ' '), 0.25 * span['size'])
     space_range = source_space_range(document_raw(), lambda name: normalize(name) == normalize(span['font']), span['size'], space_natural)
-    try: plan = plan_fit(after, natural, end - origin[0], span['size'], space_natural, space_range)
+    try: plan = plan_fit(after, natural, line['target'] if line else end - origin[0], span['size'], space_natural, space_range)
     except ValueError as error: raise ValueError(f"{p['label']}: {error}") from None
     if codec_error: raise codec_error
+    shifts = dict.fromkeys(moved, shift)
+    if line:
+        shifts, dx = _line_shifts(source, parts[0], line, plan, natural, sx, raw_text, codec['mapping'])
+        area, origin, end = _line_geometry(p, source, geometry, shifts, dx, line['target'], raw_text, original, n, inks, fitz)
     _validate_patch_area(page, area, jobs, n)
-    inplace = _plan_operator_rewrite(doc, page, codec, quote, span, plan, codes, widths,
-        content_owners, n, followers, shift, p['label'])
+    inplace = _plan_operator_rewrite(parts, codec, plan, codes, sx, followers, shift, line, p['label'])
     _assert_no_splice_overlap(inplace, jobs, n)
     jobs.setdefault(n, []).append({'patch': p, 'after': after, 'rect': area, 'end': end, 'origin': origin, 'font': codec['resource'],
         'natural': natural, 'plan': plan, 'size': span['size'], 'spanfont': span['font'], 'selected': selected_chars,
-        'tightened': tightened, 'inplace': inplace, 'codeBytes': codec['codeBytes'], 'shift': dict.fromkeys(moved, shift)})
+        'tightened': tightened, 'inplace': inplace, 'codeBytes': codec['codeBytes'], 'shift': shifts, 'ordinal': source.ordinal})
+
+
+def _operator_line(p, doc, page, codec, codec_error, quote, source, content_owners, n, close_gaps, state, fitz):
+    """The operator is found first: its horizontal size sx (microtype Tm scale) sets the natural widths and TJ units."""
+    span = source.span
+    if codec_error: parts, sx = None, span['size']
+    else: parts, sx = _find_operator(doc, page, codec, quote, span, content_owners, n, p['label'],
+        _target(page, source.chars[0]['origin'], fitz) if p.get('rect') else None)
+    natural = [codec['widths'][code] * sx / 1000 for code in codec['codes']]
+    line = _line_gaps(parts, natural, codec['widths'], sx, span, source, close_gaps, state) if parts else None
+    return parts, sx, natural, line
+
+
+def _target(page, origin, fitz):
+    """User-space (PDF) point of an extracted glyph origin."""
+    point = fitz.Point(origin) * ~page.transformation_matrix
+    return point.x, point.y
 
 def _patch_rect(p, fitz):
     """Optional caller-verified target box for a patch (RED text spans carry one)."""
@@ -688,7 +842,7 @@ def _patch_rect(p, fitz):
 def _verify_page_text(n, a, b, page_jobs, masks, fitz):
     text_a, text_b = a.get_text().replace('\u00a0', ' '), b.get_text().replace('\u00a0', ' ')
     expected = text_a
-    for e in page_jobs:
+    for e in sorted(page_jobs, key=lambda e: -e['ordinal']):
         masks.append((e['rect'] * fitz.Matrix(4/3, 4/3) + (-2, -2, 2, 2)).irect)
         before = e['patch']['before'].replace('\u00a0', ' ')
         after = e['after']
@@ -699,13 +853,22 @@ def _verify_page_text(n, a, b, page_jobs, masks, fitz):
         elif (text_b.count(before) != text_a.count(before) - 1
                 or text_b.count(after) != text_a.count(after) + 1):
             raise ValueError('PDF 텍스트 제거/삽입 검증에 실패했습니다.')
-        expected = expected.replace(before, after, 1)
+        expected = _replace_nth(expected, before, after, e['ordinal'])
     # Reading order: the same words in the same order. A shorter replacement leaves white
     # space inside the selection, which an extractor may report as a line break; that is
     # recorded, not treated as reordering.
     if expected.split() != text_b.split(): raise ValueError(f'PDF p. {n + 1}: 추출되는 읽기 순서가 원본과 달라졌습니다. 레이아웃 보존 다운로드를 차단합니다.')
     exact_extraction = expected == text_b
     return exact_extraction
+
+
+def _replace_nth(text, old, new, k):
+    """Replace the k-th occurrence (the matched one) of `old`."""
+    at = -1
+    for _ in range(k + 1):
+        at = text.find(old, at + 1)
+        if at < 0: raise ValueError('PDF 텍스트 제거/삽입 검증에 실패했습니다.')
+    return text[:at] + new + text[at + len(old):]
 
 
 def _match_unselected_glyphs(n, b, page_jobs, rawdict, selected, shifts):
@@ -805,7 +968,8 @@ def _export_pdf(raw, patches, close_gaps, state):
             # Sequential 96dpi raster comparison; no edited pixels outside precise masks.
             for n in range(original.page_count):
                 shifted += _verify_pdf_page(n, original, verified, jobs, rawdict, normalize, fitz, report)
-            return output, {'mode': 'pdf-original-font-single-line', 'pages': doc.page_count, 'rasterDpi': 96,
+            moved = [{'pageIndex': n, 'bbox': [round(v, 3) for v in e['rect']]} for n, page_jobs in jobs.items() for e in page_jobs if e['shift']]
+            return output, {'mode': 'pdf-original-font-single-line', 'pages': doc.page_count, 'rasterDpi': 96, 'movedRegions': moved,
                 'outsideSelectedAreasUnchanged': True, 'textActuallyRemoved': True, 'unselectedGlyphPositionsUnchanged': not shifted,
                 'unselectedGlyphsShiftedAlongEditedLine': shifted,
                 'metadataUnchanged': True, 'fontResourcesUnchanged': True, 'logicalTextOrderPreserved': True, 'edits': report,

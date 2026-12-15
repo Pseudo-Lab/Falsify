@@ -8,7 +8,7 @@ self.onmessage = async (event) => {
   try {
     if (data.op === 'rewrite') {
       const owned = new Uint8Array(data.bytes);
-      const out = await rewrite(owned, data.edits);
+      const out = await rewrite(owned, data.edits, data.options || {});
       const transfer = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength
         ? out.buffer
         : out.slice().buffer;
@@ -49,7 +49,7 @@ self.onmessage = async (event) => {
       error: {
         name: error && error.name || 'Error',
         message: String(error && error.message || 'engine'),
-        code: data.op === 'rewrite' ? 'engine_unavailable' : (error && error.code || 'engine'),
+        code: data.op === 'rewrite' && !(error && error.code === 'edit_overflow') ? 'engine_unavailable' : (error && error.code || 'engine'),
         details: error && error.details || {},
       },
     });

@@ -783,6 +783,215 @@ function wordBoxesOnPage(pdfBytes, pageIndex) {
   return words;
 }
 
+const TIMES = new mupdf.Font('Times-Roman');
+const timesWidth = (cp) => TIMES.advanceGlyph(TIMES.encodeCharacter(cp), 0) * 1000;
+const fiBytes = (word) => word.replace(/fi/g, '\x02');
+const wordUnits = (word) => [...fiBytes(word)].reduce((sum, ch) => sum + (ch === '\x02' ? timesWidth(0xfb01) : timesWidth(ch.charCodeAt(0))), 0);
+
+/* TeX-style Type1 font: /Differences only (no /space, byte 2 = /fi), /Widths, no /ToUnicode. */
+function makeType1ParagraphPdf(lines, {width = 300, size = 10} = {}) {
+  const names = [];
+  for (let b = 2; b <= 126; b++) names[b] = b === 2 ? 'fi' : null;
+  const diff = ['2/fi', '44/comma/hyphen/period', '48/zero/one/two/three/four/five/six/seven/eight/nine'];
+  diff.push('65/' + Array.from({length: 26}, (_, i) => String.fromCharCode(65 + i)).join('/'));
+  diff.push('97/' + Array.from({length: 26}, (_, i) => String.fromCharCode(97 + i)).join('/'));
+  const widths = [];
+  for (let b = 2; b <= 126; b++) widths.push(b === 2 ? timesWidth(0xfb01) : b < 44 ? 0 : timesWidth(b));
+  const streams = lines.map((words, li) => {
+    const justified = li < lines.length - 1;
+    const total = words.reduce((sum, w) => sum + wordUnits(w), 0);
+    const gap = justified ? (width * 1000 / size - total) / (words.length - 1) : 250;
+    assert.ok(gap >= 150 && gap <= 1200, 'fixture line ' + li + ' gap ' + gap);
+    const parts = words.map(w => '(' + fiBytes(w).replace(/\x02/g, '\\002') + ')').join(' ' + (-gap).toFixed(3) + ' ');
+    return 'BT /F1 ' + size + ' Tf 1 0 0 1 72 ' + (700 - li * 12) + ' Tm [' + parts + ']TJ ET';
+  });
+  const doc = new mupdf.PDFDocument();
+  try {
+    const font = doc.addObject(doc.newDictionary());
+    font.put('Type', doc.newName('Font'));
+    font.put('Subtype', doc.newName('Type1'));
+    font.put('BaseFont', doc.newName('Times-Roman'));
+    font.put('FirstChar', 2);
+    font.put('LastChar', 126);
+    const w = doc.newArray();
+    for (const v of widths) w.push(v);
+    font.put('Widths', w);
+    const enc = doc.newDictionary();
+    enc.put('Type', doc.newName('Encoding'));
+    const d = doc.newArray();
+    for (const item of diff.join(' ').split(/(?=\/)|\s+/).filter(Boolean)) {
+      for (const tok of item.split('/').filter(Boolean)) d.push(/^\d+$/.test(tok) ? Number(tok) : doc.newName(tok));
+    }
+    enc.put('Differences', d);
+    font.put('Encoding', enc);
+    const resources = doc.newDictionary();
+    const fonts = doc.newDictionary();
+    fonts.put('F1', font);
+    resources.put('Font', fonts);
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, resources, streams.join('\n') + '\n'));
+    const buf = doc.saveToBuffer('garbage=compact');
+    try { return buf.asUint8Array().slice(); } finally { buf.destroy(); }
+  } finally {
+    doc.destroy();
+  }
+}
+
+const PARAGRAPH = [
+  ['The', 'first', 'official', 'result', 'shows', 'that', 'the', 'final', 'model', 'is', 'better', 'than', 'the', 'old', 'one'],
+  ['baseline', 'in', 'every', 'setting', 'and', 'the', 'figures', 'confirm', 'a', 'clear', 'and', 'steady', 'gain', 'over'],
+  ['prior', 'work', 'on', 'all', 'five', 'benchmarks', 'we', 'tested'],
+];
+
+function pageFontNames(pdfBytes) {
+  const doc = mupdf.Document.openDocument(pdfBytes, 'application/pdf').asPDF();
+  try {
+    const names = [];
+    doc.findPage(0).getInheritable('Resources').get('Font').forEach((_v, key) => names.push(String(key)));
+    return names;
+  } finally {
+    doc.destroy();
+  }
+}
+
+const normalizeLigatures = (text) => text.replace(/ﬁ/g, 'fi').replace(/\s+/g, ' ').trim();
+
+function wordsByRow(pdfBytes) {
+  const rows = new Map();
+  for (const w of wordBoxesOnPage(pdfBytes, 0)) {
+    const key = Math.round(w.box[3]);
+    if (!rows.has(key)) rows.set(key, []);
+    rows.get(key).push({...w, text: normalizeLigatures(w.text)});
+  }
+  return [...rows.values()].map(row => row.sort((a, b) => a.box[0] - b.box[0]));
+}
+
+function editFor(pdfBytes, row, text, newText, id) {
+  const word = wordsByRow(pdfBytes)[row].find(w => w.text === text);
+  assert.ok(word, 'fixture word ' + text);
+  return {id, pageIndex: 0, rects: [word.frac], originalText: text, newText, source: 'tap'};
+}
+
+test('source font with /Differences, fi ligature and no ToUnicode: first, middle and last words redistribute TJ gaps inline', async () => {
+  const src = makeType1ParagraphPdf(PARAGRAPH);
+  const before = wordsByRow(src);
+  const out = await rewrite(src, [
+    editFor(src, 0, 'The', 'Our', 'first'),
+    editFor(src, 0, 'official', 'final', 'mid-1'),
+    editFor(src, 0, 'better', 'superior', 'mid-2'),
+    editFor(src, 1, 'over', 'above', 'last'),
+    editFor(src, 2, 'benchmarks', 'tasks', 'ragged-shrink'),
+    editFor(src, 2, 'tested', 'evaluated', 'ragged-end'),
+  ]);
+  assert.deepEqual(pageFontNames(out), ['F1'], 'replacements stay in the source font resource');
+  const ligatures = (pdf) => {
+    const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+    try { return doc.loadPage(0).toStructuredText('preserve-ligatures').asText().match(/\ufb01/g).length; } finally { doc.destroy(); }
+  };
+  assert.equal(ligatures(out), ligatures(src), 'the new "final" is drawn with the /fi ligature byte');
+  const text = normalizeLigatures(await pdfOracle.extractText(out, 0));
+  assert.equal(text, 'Our first final result shows that the final model is superior than the old one '
+    + 'baseline in every setting and the figures confirm a clear and steady gain above prior work on all five tasks we evaluated');
+  const after = wordsByRow(out);
+  for (let r = 0; r < 3; r++) {
+    for (let i = 1; i < after[r].length; i++) {
+      assert.ok(after[r][i].box[0] >= after[r][i - 1].box[2] - 0.1, 'row ' + r + ' word ' + after[r][i].text + ' overlaps');
+    }
+    assert.ok(Math.abs(after[r][0].box[0] - before[r][0].box[0]) < 0.5, 'row ' + r + ' keeps its left edge');
+  }
+  for (const r of [0, 1]) {
+    const edge = (row) => row[row.length - 1].box[2];
+    assert.ok(Math.abs(edge(after[r]) - edge(before[r])) < 0.5, 'justified row ' + r + ' keeps its right edge');
+  }
+  const at = (rows, text) => rows[2].find(w => w.text === text).box[0];
+  const shrink = (wordUnits('tasks') - wordUnits('benchmarks')) / 100;
+  assert.ok(Math.abs(at(after, 'five') - at(before, 'five')) < 0.5, 'ragged line keeps words before the edit');
+  assert.ok(Math.abs(at(after, 'we') - at(before, 'we') - shrink) < 0.1, 'ragged line pulls later words left by the width change');
+});
+
+test('Base14 source font without /Widths is measured and rewritten inline in a justified paragraph', async () => {
+  const lines = [[72, 700, '(Several)-600(models)-600(were)-600(trained)-600(on)-600(the)-600(same)-600(data)'],
+    [72, 688, '(and)-600(their)-600(results)-600(were)-600(compared)-600(across)-600(tasks)'],
+    [72, 676, '(using)-250(one)-250(metric)']];
+  const helv = new mupdf.Font('Helvetica');
+  const unitsOf = (s) => [...s].reduce((sum, ch) => sum + helv.advanceGlyph(helv.encodeCharacter(ch.charCodeAt(0)), 0) * 1000, 0);
+  const justify = (words) => {
+    const gap = (30000 - words.reduce((sum, w) => sum + unitsOf(w), 0)) / (words.length - 1);
+    return words.map(w => '(' + w + ')').join(' ' + (-gap).toFixed(3) + ' ');
+  };
+  lines[0][2] = justify(['Several', 'models', 'were', 'trained', 'on', 'the', 'same', 'data']);
+  lines[1][2] = justify(['and', 'their', 'results', 'were', 'compared', 'across', 'all', 'tasks']);
+  const src = makeStreamPdf(lines.map(([x, y, tj]) => 'BT /F1 10 Tf 1 0 0 1 ' + x + ' ' + y + ' Tm [' + tj + ']TJ ET').join('\n') + '\n');
+  const before = wordsByRow(src);
+  const out = await rewrite(src, [editFor(src, 0, 'trained', 'evaluated', 'b14')], {strictFit: true});
+  assert.deepEqual(pageFontNames(out), ['F1']);
+  const after = wordsByRow(out);
+  assert.equal(after[0].map(w => w.text).join(' '), 'Several models were evaluated on the same data');
+  assert.ok(Math.abs(after[0][after[0].length - 1].box[2] - before[0][before[0].length - 1].box[2]) < 0.5);
+  for (let i = 1; i < after[0].length; i++) assert.ok(after[0][i].box[0] >= after[0][i - 1].box[2] - 0.1);
+});
+
+test('strictFit collects every overflowing edit with ligature-normalized unique context', async () => {
+  const src = makeType1ParagraphPdf(PARAGRAPH);
+  const edits = [
+    editFor(src, 0, 'official', 'extraordinarily unconventional', 'o-1'),
+    editFor(src, 1, 'and', 'unbelievably and remarkably', 'o-2'),
+    editFor(src, 0, 'model', 'net', 'fits'),
+  ];
+  await assert.rejects(rewrite(src, edits, {strictFit: true}), (err) => {
+    assert.equal(err.code, 'edit_overflow');
+    assert.deepEqual(err.details.overflows, [
+      {editId: 'o-1', pageIndex: 0, uniqueBefore: 'official', uniqueAfter: 'extraordinarily unconventional'},
+      {editId: 'o-2', pageIndex: 0, uniqueBefore: 'setting and the', uniqueAfter: 'setting unbelievably and remarkably the'},
+    ]);
+    return true;
+  });
+  assert.ok((await rewrite(src, edits)) instanceof Uint8Array, 'without strictFit rewrite still returns a PDF');
+});
+
+test('worker and classic loader pass options through and keep edit_overflow code and details', async () => {
+  const posted = [];
+  const prevSelf = globalThis.self;
+  globalThis.self = {postMessage: (msg) => posted.push(msg)};
+  try {
+    await import('../dist/browser-pdf-worker.mjs?edit-overflow');
+    const src = makeType1ParagraphPdf(PARAGRAPH);
+    const edit = editFor(src, 0, 'official', 'extraordinarily unconventional', 'w-1');
+    await globalThis.self.onmessage({data: {id: 7, op: 'rewrite', bytes: src.slice().buffer, edits: [edit], options: {strictFit: true}}});
+    const reply = posted.find(m => m.id === 7);
+    assert.equal(reply.error.code, 'edit_overflow');
+    assert.equal(reply.error.details.overflows[0].uniqueBefore, 'official');
+  } finally {
+    globalThis.self = prevSelf;
+  }
+
+  const loaderSource = readFileSync(new URL('../dist/browser-pdf.js', import.meta.url), 'utf8');
+  const sent = [];
+  class OverflowWorker {
+    constructor() { queueMicrotask(() => this.onmessage?.({data: {ready: true}})); }
+    postMessage(data) {
+      sent.push(data);
+      const error = {name: 'BrowserPdfError', message: 'overflow', code: 'edit_overflow', details: {overflows: [{editId: 'x', pageIndex: 0, uniqueBefore: 'a', uniqueAfter: 'b'}]}};
+      queueMicrotask(() => this.onmessage?.({data: {id: data.id, ok: false, op: 'rewrite', error}}));
+    }
+    terminate() {}
+  }
+  const prev = {document: globalThis.document, Worker: globalThis.Worker};
+  globalThis.document = {currentScript: {src: 'http://127.0.0.1:19900/dist/browser-pdf.js'}};
+  globalThis.Worker = OverflowWorker;
+  try {
+    vm.runInThisContext(loaderSource, {filename: 'dist/browser-pdf.js'});
+    await assert.rejects(globalThis.FalsifyBrowserPdf.rewrite(Uint8Array.from([0x25]), [], {strictFit: true}), (err) => {
+      assert.equal(err.code, 'edit_overflow');
+      assert.equal(err.details.overflows[0].editId, 'x');
+      return true;
+    });
+    assert.deepEqual(sent[0].options, {strictFit: true});
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.Worker = prev.Worker;
+  }
+});
+
 test('rv90b P0-2: -8000 TJ gap does not teleport wordA when replacing "in" -> "on"', async () => {
   const src = makeStreamPdf('BT /F1 10 Tf 1 0 0 1 70 700 Tm [(col1)-8000(wordA)-300(in)-300(wordB)]TJ ET\n');
   const srcWords = wordBoxesOnPage(src, 0);
@@ -1032,18 +1241,24 @@ test('fast mission PDF fuzzer: 8 pages x 15 words keeps every unedited word inta
       const outText = await pdfOracle.extractText(out, p);
       assert.equal(outText.includes(replacement), true, `p${p + 1} edit ${k} (${target.text} -> ${replacement}): new word missing`);
 
-      // Verify every unedited word on the page stayed within 0.5 pt of its original coordinates
+      // Other rows stay within 0.5 pt; the edited row keeps order, does not overlap and moves by at most the width change
       const outWords = wordBoxesOnPage(out, p);
+      const maxShift = Math.max(target.box[2] - target.box[0], replacement.length * (target.box[3] - target.box[1])) + 0.5;
+      const row = [];
       for (const orig of words) {
         if (orig === target) continue;
-        // Skip words physically overlapped by a longer replacement on the same line
-        if (orig.lineId === target.lineId && orig.box[0] > target.box[0] && orig.box[0] - target.box[0] < replacement.length * 8) continue;
-        const found = outWords.some(ow =>
+        const sameRow = Math.abs(orig.box[1] - target.box[1]) <= 0.5;
+        const found = outWords.find(ow =>
           ow.text.includes(orig.text) &&
-          Math.abs(ow.box[0] - orig.box[0]) <= 0.5 &&
+          Math.abs(ow.box[0] - orig.box[0]) <= (sameRow ? maxShift : 0.5) &&
           Math.abs(ow.box[1] - orig.box[1]) <= 0.5
         );
-        assert.equal(found, true, `p${p + 1} edit ${k} (${target.text} -> ${replacement}): unedited word ${JSON.stringify(orig.text)} moved or lost`);
+        assert.ok(found, `p${p + 1} edit ${k} (${target.text} -> ${replacement}): unedited word ${JSON.stringify(orig.text)} moved or lost`);
+        if (sameRow) row.push([orig, found]);
+      }
+      row.sort((a, b) => a[0].box[0] - b[0].box[0]);
+      for (let r = 1; r < row.length; r++) {
+        assert.ok(row[r][1].box[0] >= row[r - 1][1].box[2] - 0.5, `p${p + 1} edit ${k}: ${row[r][0].text} overlaps or reorders on the edited row`);
       }
       totalEdits += 1;
     }

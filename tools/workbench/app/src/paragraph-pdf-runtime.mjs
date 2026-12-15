@@ -9,7 +9,7 @@ export const RUNTIME = Object.freeze({
   moduleCommit: 'cd4ba2cdd68ae7e51198f615bd4ac6130206b162',
   moduleOverlayCommit: overlay.commit,
   jsSha256: 'cbef240d8893fd9624c08eadbb1ffb405a583c96878d6a14d11d8e9816c0832b',
-  wasmSha256: '7674fe4cce4a8e15d702b02988610891693ac68f6121b4621e237949736778cb',
+  wasmSha256: '4345d87aabe33929afd914931fffc12794a42decd1dbdb24eb5de22397dff889',
   sourceBuildVerified: false, trust: 'locally-supplied-hash-verified-artifacts',
 });
 

@@ -89,7 +89,7 @@ self.onmessage = async (event) => {
   try {
     if (data.op === 'rewrite') {
       const owned = new Uint8Array(data.bytes);
-      const out = await rewrite(owned, data.edits);
+      const out = await rewrite(owned, data.edits, data.options || {});
       const transfer = out.byteOffset === 0 && out.byteLength === out.buffer.byteLength
         ? out.buffer
         : out.slice().buffer;
@@ -130,7 +130,7 @@ self.onmessage = async (event) => {
       error: {
         name: error && error.name || 'Error',
         message: String(error && error.message || 'engine'),
-        code: data.op === 'rewrite' ? 'engine_unavailable' : (error && error.code || 'engine'),
+        code: data.op === 'rewrite' && !(error && error.code === 'edit_overflow') ? 'engine_unavailable' : (error && error.code || 'engine'),
         details: error && error.details || {},
       },
     });
@@ -173,7 +173,7 @@ writeFileSync(join(app, 'dist/browser-pdf.js'), `/*!
     var message = cause && cause.message ? String(cause.message) : 'PDF 엔진을 불러오지 못했습니다.';
     var error = new Error(message);
     error.name = 'BrowserPdfError';
-    error.code = 'engine_unavailable';
+    error.code = cause && cause.code === 'edit_overflow' ? 'edit_overflow' : 'engine_unavailable';
     error.details = cause && cause.details || {};
     return error;
   }
@@ -258,7 +258,7 @@ writeFileSync(join(app, 'dist/browser-pdf.js'), `/*!
         return Promise.resolve(false);
       }
     },
-    rewrite: function (sourceBytes, edits) {
+    rewrite: function (sourceBytes, edits, options) {
       if (!current || typeof Worker !== 'function') return Promise.reject(unavailableError(new Error('FalsifyBrowserPdf 로더는 script URL과 Worker가 필요합니다.')));
       var id = nextId++;
       return new Promise(function (resolve, reject) {
@@ -288,6 +288,7 @@ writeFileSync(join(app, 'dist/browser-pdf.js'), `/*!
                   id: id,
                   op: 'rewrite',
                   edits: edits,
+                  options: options || {},
                   bytes: buffer,
                 }, [buffer]);
               } catch (error) {

@@ -269,6 +269,28 @@ class InPlaceRouteTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'text_span_trace_detected')
         self.assertEqual(ctx.exception.details['trace']['appendInsertOps'], ['strict-1'])
 
+    def test_differences_subset_in_place_with_strict_trace_and_moved_region(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_pdf_glyph_mapping import differences_pdf, first_line
+        raw = differences_pdf()
+        result = mutate_pdf_text_spans(raw, [{'id': 'lig-1', 'kind': 'text-span', 'pageIndex': 0,
+            'before': 'better', 'after': 'fitter'}], allow_trace=False)
+        self.assertEqual((result['inPlaceCount'], result['fallbackCount']), (1, 0))
+        source, moved = first_line(raw), first_line(result['pdfBytes'])
+        self.assertIn('\ufb01tter', moved)
+        # The region covers every glyph the unified line plan moved, not only the replaced word.
+        region = result['modifiedRegions'][0]['bbox']
+        self.assertLessEqual(region[0], source['model'])
+        self.assertGreaterEqual(region[2], source['than'] + 10)
+        self.assertLess(region[0], result['changes'][0]['bbox'][0])
+
+    def test_line_end_fallback_stays_inside_the_block(self):
+        raw = _single_span_pdf('alpha beta gamma delta')
+        with self.assertRaises(SpanMutationError) as ctx:
+            mutate_pdf_text_spans(raw, [{'id': 'end-1', 'kind': 'text-span', 'pageIndex': 0,
+                'before': 'delta', 'after': 'deltas'}])
+        self.assertEqual(ctx.exception.code, 'text_span_no_room')
+
     def test_empty_operation_list_reports_zero_trace(self):
         raw = _single_span_pdf('Nothing changes here.')
         result = mutate_pdf_text_spans(raw, [])

@@ -28,6 +28,17 @@ const EDGE_BAND = 0.1;
 const OBJ_TEXT = 1;
 
 const normStr = (s) => String(s).replace(/\s+/g, " ").trim();
+const DISCRETIONARY_RE = /([\p{L}]+)\u0002\s*([\p{L}]+)/gu;
+const sourceDiscretionaryWords = (text) => new Set([...text.matchAll(DISCRETIONARY_RE)].map((m) => m[1] + m[2]));
+const stripDiscretionary = (text, words) => words.size ? text.replace(DISCRETIONARY_RE, (raw, left, right) => words.has(left + right) ? left + right : raw) : text;
+function applyDiscretionaryMatch(row, s, expectedText, outputText, pageIndex, warnings) {
+  if (row.text_equal) return;
+  const words = sourceDiscretionaryWords(s.text);
+  if (!words.size || stripDiscretionary(expectedText, words) !== stripDiscretionary(normStr(outputText), words)) return;
+  row.text_equal = true;
+  row.discretionary_hyphen_normalized = true;
+  warnings.push({ code: "discretionary_hyphen_normalized", pageIndex, severity: "warning", detail: "Only source-proven discretionary line-break hyphens differ" });
+}
 const paraText = (p) => (p.runs || []).map((r) => r.text || "").join("");
 const bottomOf = (b) => b.top - b.h;
 const median = (xs) => {
@@ -1287,6 +1298,7 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
           row.stationary_glyph_order_normalized = true;
           warnings.push({ code: "stationary_glyph_order_normalized", pageIndex: i, severity: "warning" });
         }
+        applyDiscretionaryMatch(row, s, exp.text, o.text, i, warnings);
         if (!row.text_equal) {
           const spatial = compareSourceGeometry(s, o, pageEdits, { expectedPageText });
           const counts = evidence => evidence && ({
@@ -1804,8 +1816,8 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
     failures.push({ code: "expected_text_uncomputable", pageIndex: i, id: exp.id, reason: exp.reason });
   } else {
     row.text_equal = exp.text === got;
-    const sourceWords = new Set([...flowText(s, flowHi).matchAll(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu)].map((m) => m[1] + m[2]));
-    const expectedTypography = exp.text.replace(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu, (raw, left, right) => sourceWords.has(left + right) ? left + right : raw);
+    const sourceWords = sourceDiscretionaryWords(flowText(s, flowHi));
+    const expectedTypography = stripDiscretionary(exp.text, sourceWords);
     if (!row.text_equal) {
       const actual = [selected(o, flowHi), ...conts.map((g) => selected(g, hi))]
         .flatMap((part, k) => k ? [{ u: 32, generated: true }, ...part] : part);

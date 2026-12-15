@@ -196,8 +196,21 @@ def _make_show(value, operands, decode, mapping, tm, state, default, size, e, ke
     m = _mul(tm, state['ctm'])
     sx, sy = (m[0] ** 2 + m[1] ** 2) ** 0.5 * state['fs'], (m[2] ** 2 + m[3] ** 2) ** 0.5 * state['fs']
     spacing = any(state[k] != v for k, v in default.items())
-    wrong_size = size is not None and (abs(sx - sy) > 0.01 or abs(sx - size) > 0.01)
-    return (last[2], e, items, ''.join(pieces), spacing, wrong_size, key, pieces)
+    # Microtype expansion draws a line with a small horizontal scale in Tm (e.g. 1.017 0 0 1 Tm); the extracted
+    # size is the geometric mean, and widths and TJ units use the horizontal size sx.
+    wrong_size = size is not None and (not 0.95 <= sx / sy <= 1.05 or abs((sx * sy) ** 0.5 - size) > 0.01)
+    return (last[2], e, items, ''.join(pieces), spacing, wrong_size, key, pieces, sx)
+
+
+def _place(items, state, tm, widths, code_bytes):
+    """User-space origin of every glyph of one show and its text-space advance, or (None, None) when unknown."""
+    if widths is None or state['lost'] or any(k == 'g' and v not in widths for k, v in items): return None, None
+    m, th, fs, tx, points = _mul(tm, state['ctm']), state['Tz'] / 100, state['fs'], 0.0, []
+    for kind, value in items:
+        if kind == 'k': tx -= value / 1000 * fs * th; continue
+        points.append((tx * m[0] + m[4], tx * m[1] + m[5]))
+        tx += (widths[value] / 1000 * fs + state['Tc'] + (state['Tw'] if code_bytes == 1 and value == 32 else 0)) * th
+    return points, tx
 
 
 def _set_font_spacing(value, operands, state):
@@ -229,18 +242,34 @@ def _apply_text_state(value, operands, state, stack, tm, font, resource):
         m = nums(6)
         if m is None: raise LookupError('cm')
         state['ctm'] = _mul(tuple(m), state['ctm'])
-    elif value == 'BT': tm = IDENTITY
-    elif value == 'Tm':
-        m = nums(6)
-        if m is None: raise LookupError('Tm')
-        tm = tuple(m)
     elif value in ("'", '"') and font == resource: raise LookupError(value)
     elif value == '"':
         _set_quote_spacing(value, operands, state)
-    return state, tm
+    return state, _apply_text_position(value, nums, state, tm)
 
 
-def find_show(data, resource, mapping, before, size=None, code_bytes=1, squeeze=False):
+def _apply_text_position(value, nums, state, tm):
+    """Text and line matrices for BT/Tm/Td/TD/T*/TL; a quote operator draws another font, so x becomes unknown."""
+    move = lambda tx, ty: _mul((1.0, 0.0, 0.0, 1.0, tx, ty), state['tlm'])
+    if value == 'TL':
+        m = nums(1)
+        if m is None: raise LookupError('TL')
+        state['TL'] = m[0]
+    elif value in ('BT', 'Tm'):
+        m = nums(6) if value == 'Tm' else IDENTITY
+        if m is None: raise LookupError('Tm')
+        tm = state['tlm'] = tuple(m); state['lost'] = False
+    elif value in ('Td', 'TD'):
+        m = nums(2)
+        if m is None: raise LookupError(value)
+        if value == 'TD': state['TL'] = -m[1]
+        tm = state['tlm'] = move(*m); state['lost'] = False
+    elif value in ('T*', "'", '"'):
+        tm = state['tlm'] = move(0.0, -state['TL']); state['lost'] = value != 'T*'
+    return tm
+
+
+def find_show(data, resource, mapping, before, size=None, code_bytes=1, squeeze=False, widths=None, target=None):
     """Locate `before` in consecutive Tj/TJ operators of font `resource` (one source line may be
     split into several text objects, e.g. around a hyphen).
 
@@ -252,9 +281,9 @@ def find_show(data, resource, mapping, before, size=None, code_bytes=1, squeeze=
     (key, bytes); graphics and text state carry across streams as in the concatenated page
     content. String operands are decoded as big-endian `code_bytes`-byte codes.
 
-    Returns a list of parts (start, end, items, index, count, key): start..end spans operand and
-    operator inside stream `key`, items are ('g', code) / ('k', number), and glyphs
-    index..index+count of that operator are selected. Returns None when not present; raises
+    Returns a list of parts (start, end, items, index, count, key, sx): start..end spans operand and
+    operator inside stream `key`, items are ('g', code) / ('k', number), glyphs index..index+count
+    of that operator are selected and sx is its effective horizontal font size. Returns None when not present; raises
     LookupError when a unique, decodable match cannot be proved (non-default Tc/Tw/Tz/Ts at a
     matched operator, matched operator's effective font size different from `size` or
     anisotropic, q/Q imbalance, incomplete codes, quote operators, duplicate matches, malformed
@@ -262,12 +291,16 @@ def find_show(data, resource, mapping, before, size=None, code_bytes=1, squeeze=
 
     Bounded state model: q/Q save and restore the spacing state, the font resource, the Tf size
     and the CTM; BT resets and Tm sets the text matrix (Td/TD/T* only translate), and the scale of
-    Tm x CTM times the Tf size is the effective size. Glyph positions are not interpreted here;
-    they are re-measured after export.
+    Tm x CTM times the Tf size is the effective size. With `widths` ({code: 1/1000 text space}) the
+    position of this font's glyphs is followed (an other font's show makes x unknown until the
+    next line move), and `target` (user-space x, y of the quote's first glyph) picks one of
+    several occurrences; without it duplicates stay unprovable. Glyph positions are re-measured
+    after export.
     """
     streams = [(None, data)] if isinstance(data, (bytes, bytearray)) else list(data)
     default = {'Tc': 0, 'Tw': 0, 'Ts': 0, 'Tz': 100}
-    state, stack, tm, shows = dict(default, font=None, fs=None, ctm=IDENTITY), [], IDENTITY, []
+    state = dict(default, font=None, fs=None, ctm=IDENTITY, tlm=IDENTITY, TL=0.0, lost=False)
+    stack, tm, shows = [], IDENTITY, []
     def decode(raw):
         if len(raw) % code_bytes: raise LookupError('incomplete code')
         return [('g', int.from_bytes(raw[i:i + code_bytes], 'big')) for i in range(0, len(raw), code_bytes)]
@@ -284,15 +317,18 @@ def find_show(data, resource, mapping, before, size=None, code_bytes=1, squeeze=
             if kind != 'op': operands.append((kind, value, s, e)); continue
             font = state['font']
             if value in ('Tj', 'TJ'):
-                if font != resource: shows.append(None); operands = []; continue
+                if font != resource: shows.append(None); state['lost'] = True; operands = []; continue
                 show = _make_show(value, operands, decode, mapping, tm, state, default, size, e, key)
-                shows.append(show)
+                points, tx = _place(show[2], state, tm, widths, code_bytes)
+                if tx is None: state['lost'] = True
+                else: tm = (*tm[:4], tm[4] + tx * tm[0], tm[5] + tx * tm[1])
+                shows.append((*show, points))
             else:
                 state, tm = _apply_text_state(value, operands, state, stack, tm, font, resource)
             operands = []
         if array is not None: raise LookupError('array')
     if stack: raise LookupError('unbalanced q')
-    return _find_show_parts(shows, before, squeeze)
+    return _find_show_parts(shows, before, squeeze, target)
 
 
 def _glyph_bounds(pieces, offset, squeeze=False):
@@ -334,31 +370,48 @@ def _runs(shows):
     return runs
 
 
-def _run_parts(run, needle, squeeze):
-    """Glyph parts of one run whose text contains `needle` exactly once, else None."""
+def _occurrences(run, needle, squeeze):
+    """[(chunks, character offset)] of every occurrence of `needle` in one run."""
     chunks = [(_show_text(show[7], squeeze), show) for show in run]
-    text = ''.join(chunk for chunk, _ in chunks)
+    text, found = ''.join(chunk for chunk, _ in chunks), []
     at = text.find(needle)
-    if at < 0: return None
-    if text.find(needle, at + 1) >= 0: raise LookupError('duplicate')
-    parts, offset, left = [], 0, len(needle)
-    for chunk, (start, end, items, _chars, spacing, wrong_size, key, pieces) in chunks:
-        lo, hi = max(at - offset, 0), min(at + len(needle) - offset, len(chunk))
+    while at >= 0: found.append((chunks, at)); at = text.find(needle, at + 1)
+    return found
+
+
+def _first_point(chunks, at, squeeze):
+    """User-space origin of the glyph starting at character `at`, or None when it is unknown."""
+    offset = 0
+    for chunk, show in chunks:
+        if offset <= at < offset + len(chunk):
+            index = next((g for g, start, _ in _glyph_bounds(show[7], offset, squeeze) if start == at), None)
+            return show[9][index] if show[9] and index is not None else None
+        offset += len(chunk)
+    return None
+
+
+def _occurrence_parts(chunks, at, length, squeeze):
+    parts, offset, left = [], 0, length
+    for chunk, (start, end, items, _chars, spacing, wrong_size, key, pieces, sx, _points) in chunks:
+        lo, hi = max(at - offset, 0), min(at + length - offset, len(chunk))
         if lo < hi:
             if spacing: raise LookupError('spacing state')
             if wrong_size: raise LookupError('font size')
             index, count = _selection_glyphs(_glyph_bounds(pieces, offset, squeeze), offset + lo, offset + hi)
-            parts.append((start, end, items, index, count, key)); left -= hi - lo
+            parts.append((start, end, items, index, count, key, sx)); left -= hi - lo
         offset += len(chunk)
     if left: raise LookupError('partial')
     return parts
 
 
-def _find_show_parts(shows, before, squeeze=False):
+def _find_show_parts(shows, before, squeeze=False, target=None):
     needle = before.replace(' ', '') if squeeze else before
-    found = [parts for parts in (_run_parts(run, needle, squeeze) for run in _runs(shows)) if parts is not None]
+    found = [hit for run in _runs(shows) for hit in _occurrences(run, needle, squeeze)]
+    if len(found) > 1 and target is not None:
+        near = lambda point: point is not None and abs(point[0] - target[0]) <= 1 and abs(point[1] - target[1]) <= 1
+        found = [hit for hit in found if near(_first_point(*hit, squeeze))] or found
     if len(found) > 1: raise LookupError('duplicate')
-    return found[0] if found else None
+    return _occurrence_parts(*found[0][:2], len(needle), squeeze) if found else None
 
 def _rewrite_selection(items, i, count, codes, extras_units, widths_units, out):
     new_units, old_units, comp = 0.0, 0.0, 0.0
@@ -393,6 +446,22 @@ def rewrite_items(items, index, count, codes, extras_units, widths_units):
         out.append((kind, value)); i += 1
     if not seen: raise LookupError('selection not in operator')
     return out, None if comp is None else new_units - old_units
+
+def rewrite_line(items, index, count, codes, extras_units, adjust):
+    """Replace glyphs index..index+count with `codes` (each followed by its spacing offset), keep the
+    kerning after the selection and add `adjust` {item position: units} to the operator's word gaps,
+    so the width change is spread over the line instead of one compensating offset."""
+    sel = [pos for pos, g, _ in _glyph_items(items) if index <= g < index + count]
+    if len(sel) != count: raise LookupError('selection outside operator')
+    out = []
+    for pos, (kind, value) in enumerate(items):
+        if pos == sel[0]:
+            for code, extra in zip(codes, extras_units):
+                out.append(('g', code))
+                if abs(extra) > 1e-9: out.append(('k', -extra))
+        if sel[0] <= pos <= sel[-1]: continue
+        out.append((kind, value + adjust[pos]) if pos in adjust else (kind, value))
+    return out
 
 def serialize_tj(items, code_bytes=1):
     parts, run = [], bytearray()

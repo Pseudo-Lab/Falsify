@@ -183,6 +183,75 @@ class StealthAuditTests(unittest.TestCase):
         self.assertTrue(any(i['code'] == 'boundary_seam_discontinuity' for i in audit2['issues']))
 
 
+def _ops_pdf(words, inline_image=False):
+    """Helvetica words, each its own text object: (x, baseline y, text, size, Tz)."""
+    doc = pymupdf.open(); page = doc.new_page(width=595, height=842)
+    xref = doc.get_new_xref(); doc.update_object(xref, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>')
+    body = b'q 4 0 0 4 500 100 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x80 EI Q ' if inline_image else b''
+    body += b' '.join(b'BT /F1 %g Tf %g Tz 1 0 0 1 %g %g Tm (%s) Tj ET' % (size, tz, x, y, text.encode('latin-1'))
+        for x, y, text, size, tz in words)
+    content = doc.get_new_xref(); doc.update_object(content, '<<>>'); doc.update_stream(content, body)
+    doc.xref_set_key(page.xref, 'Resources', '<</Font<</F1 %d 0 R>>>>' % xref)
+    doc.xref_set_key(page.xref, 'Contents', '%d 0 R' % content)
+    raw = doc.tobytes(); doc.close()
+    return raw
+
+
+def _line(text, y=700, size=12, x=72.0, gap=3.3):
+    out = []
+    for word in text.split():
+        out.append((x, y, word, size, 100)); x += pymupdf.get_text_length(word, 'helv', size) + gap
+    return out
+
+
+class TypographyAuditTests(unittest.TestCase):
+    def audit(self, src_words, out_words, **kw):
+        audit = audit_pdf_stealth(_ops_pdf(src_words, **kw), _ops_pdf(out_words, **kw))
+        return audit, {(i['code'], i['severity']) for i in audit['issues']}
+
+    def test_horizontal_scale_and_shrunk_size_past_inline_image(self):
+        base = _line('Seedlings were taller on average.')
+        audit, codes = self.audit(base, base + [(72, 660, 'substantially', 12, 70)], inline_image=True)
+        self.assertIn(('horizontal_scale_distorted', 'detectable_artifact'), codes)
+        self.assertFalse(audit['checks']['typographyClean'])
+        self.assertEqual(audit['status'], 'detectable_artifact')
+        _, codes = self.audit(base, base[:-1] + [(base[-1][0], 700, 'average.', 12, 95)])
+        self.assertEqual(codes, set())
+        _, codes = self.audit(base, base[:-1] + [(base[-1][0], 700, 'average.', 12, 90)])
+        self.assertEqual(codes, {('horizontal_scale_distorted', 'warning')})
+        _, codes = self.audit(base, base[:-1] + [(base[-1][0], 700, 'avg.', 11, 100)])
+        self.assertEqual(codes, {('font_size_shrunk', 'warning')})
+        _, codes = self.audit(base, base[:-1] + [(base[-1][0], 700, 'avg.', 10, 100)])
+        self.assertEqual(codes, {('font_size_shrunk', 'detectable_artifact')})
+
+    def test_word_gaps_on_one_baseline_across_extraction_rows(self):
+        base = _line('one two three four five')
+        far = base[:-1] + [(base[-1][0] + 8, 700, 'five', 12, 100)]
+        self.assertEqual(self.audit(base, far)[1], {('word_gap_anomaly', 'warning')})
+        farther = base[:-1] + [(base[-1][0] + 30, 700, 'five', 12, 100)]
+        self.assertEqual(self.audit(base, farther)[1], {('word_gap_anomaly', 'detectable_artifact')})
+        # A word drawn later on a slightly different baseline is another extraction row but the same visual line.
+        audit, codes = self.audit(base, base + [(base[1][0] + 4, 701, 'zz', 12, 100)])
+        self.assertIn(('word_overlap', 'detectable_artifact'), codes)
+
+    def test_superscripts_tables_short_lines_and_existing_overlaps_stay_clean(self):
+        mass = _line('Mass m') + [(_line('Mass m')[-1][0] + 9, 703, '2', 7, 100)]
+        moved_sup = mass[:-1] + [(mass[-1][0] - 2.5, 703, '2', 7, 100)]
+        short = _line('Alpha beta')
+        table = [(72, 600, 'Shade', 12, 100), (232, 600, '20', 12, 100), (360, 600, '18', 12, 100)]
+        overlap = _line('Alpha') + [(80, 650, 'beta', 12, 100)]
+        cases = [
+            (mass, moved_sup),                                                   # superscript excluded from word gaps
+            (short, short[:1] + [(300, 700, 'beta', 12, 100)]),                  # one source gap: no median
+            (table, table[:2] + [(360, 600, '19', 12, 100)]),                    # wide table columns
+            (overlap, overlap[:1] + [(79.6, 650, 'beta', 12, 100)]),             # already overlapping in the source
+        ]
+        for src, out in cases:
+            audit, codes = self.audit(src, out)
+            self.assertEqual(codes, set(), out)
+            self.assertTrue(audit['checks']['typographyClean'])
+
+
 class CoordinatedRedMcpTests(unittest.TestCase):
     def test_node_core_preserves_occurrence_span_and_visual_targets(self):
         script = r"""

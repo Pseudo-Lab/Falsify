@@ -206,18 +206,23 @@
     }
     return clusters;
   }
+  /* Full-width spans count against the split only inside the right column's vertical range, so a
+     full-width title, author block or top/bottom caption never cancels a real two-column body. */
   function isValidColumnSplit(valid, colX){
     const rightYs=new Set();
     const leftYs=new Set();
-    let deepCross=0;
+    const crossYs=[];
     for(const it of valid){
       const rowKey=Math.round(midY(it.rect)*100);
       const x=it.rect.x;
       const x2=x+it.rect.w;
       if(x>=colX-0.008&&x<=colX+0.008) rightYs.add(rowKey);
       else if(x<colX-0.12&&x2<=colX+0.03) leftYs.add(rowKey);
-      if(x<colX-0.05&&x2>colX+0.05) deepCross+=1;
+      if(x<colX-0.05&&x2>colX+0.05) crossYs.push(rowKey);
     }
+    const minY=Math.min(...rightYs);
+    const maxY=Math.max(...rightYs);
+    const deepCross=crossYs.filter(y=>y>=minY&&y<=maxY).length;
     return rightYs.size>=3&&leftYs.size>=3&&deepCross<Math.max(2,rightYs.size*0.25);
   }
   /* Detects strong vertical column boundaries (e.g. two-column papers where right-column lines
@@ -757,16 +762,53 @@
     range.nEnd=raw.length;
     return {oStart:0,oEnd:origText.length};
   }
+  const LIGATURES={'\ufb00':'ff','\ufb01':'fi','\ufb02':'fl','\ufb03':'ffi','\ufb04':'ffl'};
+  function normalizeLigatures(text){
+    return String(text).replace(/[\ufb00-\ufb04]/g,c=>LIGATURES[c]);
+  }
+  function countUpTo2(hay, needle){
+    let n=0;
+    for(let k=hay.indexOf(needle);k>=0&&n<2;k=hay.indexOf(needle,k+1)) n+=1;
+    return n;
+  }
+  /* Smallest whole-word contextBefore/contextAfter from the block (one column) around [start,end) such
+     that context+original+context occurs exactly once in the page text (whitespace collapsed, ligatures
+     spelled out, as FalsifyParagraphPdf matches). Null when even the whole block is not unique. */
+  function wordCuts(text, from, step){
+    const cuts=[from];
+    const isWordEdge=i=>i===0||i===text.length||(SPACE.test(text[i-1])!==SPACE.test(text[i])&&!SPACE.test(text[step<0?i:i-1]));
+    for(let i=from+step;i>=0&&i<=text.length;i+=step) if(isWordEdge(i)) cuts.push(i);
+    return cuts;
+  }
+  function uniqueContext(blockText, start, end, pageText){
+    const flat=s=>normalizeLigatures(s).replace(/\s+/g,' ').trim();
+    const hay=flat(pageText);
+    const cutsBefore=wordCuts(blockText,start,-1);
+    const cutsAfter=wordCuts(blockText,end,1);
+    for(let n=0;n<cutsBefore.length+cutsAfter.length-1;n+=1){
+      for(let b=Math.max(0,n-cutsAfter.length+1);b<=Math.min(n,cutsBefore.length-1);b+=1){
+        const from=cutsBefore[b];
+        const to=cutsAfter[n-b];
+        if(countUpTo2(hay,flat(blockText.slice(from,to)))!==1) continue;
+        return {contextBefore:normalizeLigatures(blockText.slice(from,start)),contextAfter:normalizeLigatures(blockText.slice(end,to))};
+      }
+    }
+    return null;
+  }
+  function withContext(edit, origText, start, end, pageText){
+    return pageText==null?edit:{...edit,...uniqueContext(origText,start,end,pageText)};
+  }
   /* Computes the commit action for a paragraph sheet: removes any earlier edits inside the block that
      were reverted to original, leaves untouched earlier edits outside the changed range intact, and
-     emits ONE changed-range BoothEdit (or full-block delete) covering only the touched characters. */
-  function commitParagraphChange(blockLines, pageEdits, newText, measureSpanRange){
+     emits ONE changed-range BoothEdit (or full-block delete) covering only the touched characters.
+     With pageText the edit also carries the unique contextBefore/contextAfter (see uniqueContext). */
+  function commitParagraphChange(blockLines, pageEdits, newText, measureSpanRange, pageText){
     if(!Array.isArray(blockLines)||!blockLines.length) return {removeIds:[],edit:null};
     const {origText,prefill,subs}=applyEditsToBlockWithMap(blockLines,pageEdits);
     const raw=String(newText==null?'':newText).replace(/\r\n?/g,'\n');
     if(raw===prefill) return {removeIds:[],edit:null};
     if(raw===''||!raw.trim()){
-      return {removeIds:[],edit:{rects:blockLines.map(l=>l.rect),originalText:origText,newText:''}};
+      return {removeIds:[],edit:withContext({rects:blockLines.map(l=>l.rect),originalText:origText,newText:''},origText,0,origText.length,pageText)};
     }
     const stripped=stripRevertedSubs(prefill,subs,raw);
     const diff=diffChangedRange(stripped.prefill,raw);
@@ -779,7 +821,7 @@
     const rects=mapRangeToBlockLines(blockLines,oStart,oEnd,measureSpanRange);
     return {
       removeIds:stripped.removeIds,
-      edit:{rects:rects.length?rects:blockLines.map(l=>l.rect),originalText:originalSub,newText:newSub}
+      edit:withContext({rects:rects.length?rects:blockLines.map(l=>l.rect),originalText:originalSub,newText:newSub},origText,oStart,oEnd,pageText)
     };
   }
 
@@ -1410,7 +1452,8 @@
       if(!cur||!api) return;
       const raw=sheetArea.value.replace(/\r\n?/g,'\n');
       if(raw===cur.prefill){closeSheet(true);return;}
-      const plan=commitParagraphChange(cur.blockLines,cur.pageEdits,raw,(part,s,e)=>measureSpanRange(cur.page,part,s,e));
+      const pageText=groupLines(spanItems(cur.page)).map(l=>l.text).join('\n');
+      const plan=commitParagraphChange(cur.blockLines,cur.pageEdits,raw,(part,s,e)=>measureSpanRange(cur.page,part,s,e),pageText);
       for(const id of plan.removeIds) api.remove(id);
       if(plan.edit){
         api.add({
@@ -1418,7 +1461,8 @@
           rects:plan.edit.rects,
           originalText:plan.edit.originalText,
           newText:plan.edit.newText,
-          source:'paragraph'
+          source:'paragraph',
+          ...(typeof plan.edit.contextBefore==='string'?{contextBefore:plan.edit.contextBefore,contextAfter:plan.edit.contextAfter}:{})
         });
       }
       closeSheet(true);
@@ -1703,7 +1747,7 @@
     tokenAt,tokensIn,numericToken,placePopover,keyboardInset,padRect,overlaps,union,
     densest,hintBlock,fitZoom,detectColumnSplits,groupLines,clusterBlock,
     applyEditsToBlock,applyEditsToBlockWithMap,diffChangedRange,mapRangeToBlockLines,
-    changedBlockEdit,commitParagraphChange,
+    changedBlockEdit,commitParagraphChange,uniqueContext,
     mount:(targetDoc, opts)=>mount(targetDoc||root.document, opts),
     ZOOM,TABLE_ZOOM
   });

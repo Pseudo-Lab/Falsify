@@ -25,9 +25,9 @@ export const PARAGRAPH_WASM = Object.freeze([
   'app/src/paragraph-vendor/runtime/editcore.wasm',
   'app/dist/paragraph-vendor/editcore.wasm',
 ]);
-export const PARAGRAPH_WASM_SHA256 = '7674fe4cce4a8e15d702b02988610891693ac68f6121b4621e237949736778cb';
+export const PARAGRAPH_WASM_SHA256 = '4345d87aabe33929afd914931fffc12794a42decd1dbdb24eb5de22397dff889';
 export const PARAGRAPH_JS_SHA256 = 'cbef240d8893fd9624c08eadbb1ffb405a583c96878d6a14d11d8e9816c0832b';
-export const PARAGRAPH_WASM_BYTES = 7350963;
+export const PARAGRAPH_WASM_BYTES = 7354585;
 export const RECOMPOSITION_WASM = 'app/dist/recomposition-vendor/typst_ts_web_compiler_bg.wasm';
 export const RECOMPOSITION_WASM_SHA256 = '1fc968438a672366dfec39c96c842c26ed29caff4eb1bcaab19a6c60867de5fd';
 export const LATEX_WASM = 'app/dist/latex-compiler-vendor/busytex.wasm';

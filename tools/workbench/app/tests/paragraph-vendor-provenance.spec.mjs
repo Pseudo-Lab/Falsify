@@ -39,7 +39,7 @@ function initGitRepo(dir, files, message) {
   return git(dir, 'rev-parse', 'HEAD').trim();
 }
 
-test('paragraph-vendor provenance, 12 patches, and synced 51ae98a+8f3bef6 modules verify cleanly', () => {
+test('paragraph-vendor provenance, 13 patches, and synced 51ae98a+8f3bef6 modules verify cleanly', () => {
   const editorRepo = resolveEditorRepoDir(appDir);
   const report = verifyParagraphVendorProvenance({
     appDir,
@@ -47,7 +47,7 @@ test('paragraph-vendor provenance, 12 patches, and synced 51ae98a+8f3bef6 module
     verifyWasmBuild: true,
   });
   assert.equal(report.ok, true);
-  assert.equal(report.patchCount, 12);
+  assert.equal(report.patchCount, 13);
   assert.equal(report.modules.sourceModuleBase, EXPECTED_BASE);
   assert.equal(report.sourceBuildVerified, false);
   assert.equal(report.reason, REASON_EMSDK_NOT_SUPPLIED);

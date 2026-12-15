@@ -355,6 +355,55 @@ test('1-line single-word delete keeps rest of line in prefill and pure insertion
   assert.equal(endIns.edit.newText, 'b X');
 });
 
+test('a full-width title/author block above the body does not cancel a two-column split (2201.00978 p.1)', () => {
+  const h = 0.0126;
+  const items = [];
+  // Five full-width title, author, affiliation and e-mail rows (y=0.13..0.24) crossing the gutter.
+  for (const [i, y] of [0.133, 0.160, 0.190, 0.215, 0.244].entries()) {
+    items.push({text: 'Full width header row ' + i, rect: R(0.10, y, 0.80, h)});
+  }
+  // Twenty body rows per column (y=0.50..0.88); left column overshoots to x2=0.4897, right starts at 0.5047.
+  for (let i = 0; i < 20; i += 1) {
+    const y = 0.50 + i * 0.02;
+    items.push({text: 'left body ' + i, rect: R(0.0819, y, 0.4078, h)});
+    items.push({text: 'right body ' + i, rect: R(0.5047, y + 0.0053, 0.3944, h)});
+  }
+  const splits = plain(pe.detectColumnSplits(items));
+  assert.equal(splits.length, 1, 'the split survives the five full-width header rows');
+  assert.ok(Math.abs(splits[0] - 0.5047) < 0.002);
+  const lines = plain(pe.groupLines(items));
+  const row = lines.filter(l => Math.abs(l.rect.y - 0.70) < 0.012);
+  assert.deepEqual(row.map(l => l.text), ['left body 10', 'right body 10'], 'gap 0.015 < gutter still splits at the column');
+  assert.ok(lines.some(l => l.text === 'Full width header row 0' && l.rect.w > 0.7), 'header rows stay whole');
+});
+
+test('commitParagraphChange with page text stores the smallest unique contextBefore/contextAfter', () => {
+  const block = plain(pe.groupLines([
+    {text: 'We find the model is good and the model is \ufb01ne.', rect: R(0.10, 0.50, 0.38, 0.012)},
+  ]));
+  const pageText = 'The model is good. ' + block[0].text + '\nThe other column.';
+  const changed = plain(pe.commitParagraphChange(block, [], block[0].text.replace('good', 'great'), null, pageText));
+  assert.equal(changed.edit.originalText, 'good');
+  assert.equal(changed.edit.newText, 'great');
+  assert.equal(changed.edit.contextBefore, '');
+  assert.equal(changed.edit.contextAfter, ' and', '"good" alone is on the page twice, "good and" once');
+
+  const lig = plain(pe.commitParagraphChange(block, [], block[0].text.replace('\ufb01ne.', 'okay.'), null, pageText));
+  assert.equal(lig.edit.originalText, '\ufb01ne.', 'originalText keeps the page glyphs');
+  assert.equal(lig.edit.contextBefore, '', 'ligature-normalized context');
+  assert.equal(lig.edit.contextAfter, '');
+
+  const fullDelete = plain(pe.commitParagraphChange(block, [], '', null, pageText));
+  assert.equal(fullDelete.edit.newText, '', 'a full delete keeps newText empty');
+  assert.equal(fullDelete.edit.contextBefore, '');
+  assert.equal(fullDelete.edit.contextAfter, '');
+
+  const repeated = plain(pe.commitParagraphChange(block, [], block[0].text.replace('good', 'great'), null, pageText + ' ' + block[0].text));
+  assert.equal('contextBefore' in repeated.edit, false, 'no unique context on the page: none stored');
+  assert.equal(repeated.edit.originalText, 'good');
+  assert.deepEqual(plain(pe.uniqueContext('x \ufb01ne y', 2, 5, 'a x \ufb01ne y fine')), {contextBefore: '', contextAfter: ' y'});
+});
+
 test('tokenAt, tokensIn, numericToken, placePopover, keyboardInset and hintBlock work as expected', () => {
   const text = 'Ragas 0.95, (43%) "WikiEval".';
   const word = at => { const t = pe.tokenAt(text, at); return text.slice(t.start, t.end); };

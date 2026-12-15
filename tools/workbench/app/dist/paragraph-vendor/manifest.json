@@ -9,7 +9,7 @@
     "branch": "main",
     "repository": "https://github.com/Shinick-Han/falsify-pdf-editor",
     "patch": "patches/paragraph-flow-overlay.patch",
-    "patchSha256": "0f170f578391e868b39f54cf02fc4e313325cefc1adb8ec84a7a9b9faf95b845"
+    "patchSha256": "51538ff98075854928536815fae206ef075d3cb924c0921e735252acbced3d9b"
   },
   "upstream": {
     "bentopdfCommit": "3a5f146d1b89d54dc7ca576aa6797c8bd3e42b97",
@@ -64,6 +64,10 @@
     {
       "name": "native-standard-helvetica-coverage.patch",
       "sha256": "a2ad02c2c07e1df4f7401b9e3e73d1a30c3240fb74f8ec1d395f261bc9382382"
+    },
+    {
+      "name": "native-ligature-and-justify.patch",
+      "sha256": "49b088f7f47118f7a9d09cb5118000157b772f6b278ff62b0e3b9d0464b88739"
     }
   ],
   "artifacts": {
@@ -73,16 +77,16 @@
     },
     "wasm": {
       "path": "editcore.wasm",
-      "sha256": "7674fe4cce4a8e15d702b02988610891693ac68f6121b4621e237949736778cb"
+      "sha256": "4345d87aabe33929afd914931fffc12794a42decd1dbdb24eb5de22397dff889"
     }
   },
   "sourceBuildVerified": false,
   "trust": "locally-supplied-hash-verified-artifacts",
   "editorModuleSha256": {
     "editor.mjs": "e2ee19e041b374aab6444a7af9a6759db92a253b95afa5422dce15c9b8241344",
-    "quality.mjs": "c93b2be9ea27a5c5f1ba6ce3e8b88ef047d09ef9ba6a8260f2160dd13cf064a2",
+    "quality.mjs": "0bed5b9f8b5c8ceec67471fd9513cb734fe031d444192305871883096377cd51",
     "pagination.mjs": "2a1d14b573357c6054fc6434b73fdb7cdf0a57c9abff41fba916fb62e55901ca",
-    "inline-preservation.mjs": "7d31fb96575b42a31aae6042b5febaf91481c05647558af279129942f3a518c2",
+    "inline-preservation.mjs": "c49320bdbed61375804d0a01d5505b944ed10ef69012ac1c753a560f5e5488cd",
     "continuation-template.mjs": "815e43e32ce08b46ef531acf0154bdd4c94de98b851526dff46b0b7368926d38",
     "document-flow.mjs": "86f70b872d44034bc8ec33fbd045ede83b5ba8b8649305c46d86d3563bbe4067",
     "document-flow-band.mjs": "83ea4a0748ef2388191f815ad5497ee34b79d91b906340930dde03ec567bc3d8",

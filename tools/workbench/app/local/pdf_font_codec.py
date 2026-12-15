@@ -13,6 +13,7 @@ The module is independent of preserve.py (stdlib + PyMuPDF only) and never creat
 resources.
 """
 import re
+import unicodedata
 
 MAX_CMAP = 1024 * 1024
 MAX_TOKENS = 200000
@@ -35,6 +36,64 @@ STANDARD_HIGH = {0x27: '’', 0x60: '‘', 0xA1: '¡', 0xA2: '¢', 0xA3: '£', 0
     0xCA: '˚', 0xCB: '¸', 0xCD: '˝', 0xCE: '˛', 0xCF: 'ˇ', 0xD0: '—',
     0xE1: 'Æ', 0xE3: 'ª', 0xE8: 'Ł', 0xE9: 'Ø', 0xEA: 'Œ', 0xEB: 'º', 0xF1: 'æ',
     0xF5: 'ı', 0xF8: 'ł', 0xF9: 'ø', 0xFA: 'œ', 0xFB: 'ß'}
+
+# Adobe Glyph List names used by TeX/Type1 /Differences (single ASCII letters map to themselves).
+AGL = {'space': ' ', 'exclam': '!', 'quotedbl': '"', 'numbersign': '#', 'dollar': '$', 'percent': '%',
+    'ampersand': '&', 'quoteright': '\u2019', 'quotesingle': "'", 'parenleft': '(', 'parenright': ')',
+    'asterisk': '*', 'plus': '+', 'comma': ',', 'hyphen': '-', 'period': '.', 'slash': '/', 'colon': ':',
+    'semicolon': ';', 'less': '<', 'equal': '=', 'greater': '>', 'question': '?', 'at': '@',
+    'bracketleft': '[', 'backslash': '\\', 'bracketright': ']', 'asciicircum': '^', 'underscore': '_',
+    'quoteleft': '\u2018', 'grave': '`', 'braceleft': '{', 'bar': '|', 'braceright': '}', 'asciitilde': '~',
+    'quotedblleft': '\u201c', 'quotedblright': '\u201d', 'quotesinglbase': '\u201a', 'quotedblbase': '\u201e',
+    'endash': '\u2013', 'emdash': '\u2014', 'bullet': '\u2022', 'dagger': '\u2020', 'daggerdbl': '\u2021',
+    'ellipsis': '\u2026', 'section': '\u00a7', 'paragraph': '\u00b6', 'degree': '\u00b0', 'copyright': '\u00a9',
+    'registered': '\u00ae', 'trademark': '\u2122', 'minus': '\u2212', 'multiply': '\u00d7', 'divide': '\u00f7',
+    'plusminus': '\u00b1', 'periodcentered': '\u00b7', 'guillemotleft': '\u00ab', 'guillemotright': '\u00bb',
+    'exclamdown': '\u00a1', 'questiondown': '\u00bf', 'sterling': '\u00a3', 'yen': '\u00a5', 'cent': '\u00a2',
+    'Euro': '\u20ac', 'ff': '\ufb00', 'fi': '\ufb01', 'fl': '\ufb02', 'ffi': '\ufb03', 'ffl': '\ufb04',
+    'dotlessi': '\u0131', 'germandbls': '\u00df', 'ae': '\u00e6', 'AE': '\u00c6', 'oe': '\u0153', 'OE': '\u0152',
+    'oslash': '\u00f8', 'Oslash': '\u00d8', 'Lslash': '\u0141', 'lslash': '\u0142', 'acute': '\u00b4',
+    'dieresis': '\u00a8', 'circumflex': '\u02c6', 'tilde': '\u02dc', 'macron': '\u00af', 'cedilla': '\u00b8',
+    'caron': '\u02c7', 'breve': '\u02d8', 'dotaccent': '\u02d9', 'ring': '\u02da', 'ogonek': '\u02db',
+    'hungarumlaut': '\u02dd'} | {name: str(digit) for digit, name in enumerate(
+    ('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'))}
+ACCENTS = {'acute': 'ACUTE', 'grave': 'GRAVE', 'circumflex': 'CIRCUMFLEX', 'dieresis': 'DIAERESIS', 'tilde': 'TILDE',
+    'ring': 'RING ABOVE', 'cedilla': 'CEDILLA', 'caron': 'CARON'}
+
+def glyph_char(name):
+    """Unicode text of a glyph name (AGL subset, uniXXXX, accented Latin letters), else None."""
+    if len(name) == 1 and name.isascii() and name.isalpha(): return name
+    if name in AGL: return AGL[name]
+    match = re.fullmatch(r'uni([0-9A-F]{4})', name)
+    if match: return chr(int(match[1], 16))
+    match = re.fullmatch(r'([A-Za-z])(acute|grave|circumflex|dieresis|tilde|ring|cedilla|caron)', name)
+    if not match: return None
+    case = 'CAPITAL' if match[1].isupper() else 'SMALL'
+    try: return unicodedata.lookup(f'LATIN {case} LETTER {match[1].upper()} WITH {ACCENTS[match[2]]}')
+    except KeyError: return None
+
+def simple_encoding_table(doc, xref):
+    """{code: char} of a simple font from its /Encoding name, or /BaseEncoding plus /Differences.
+
+    Without /BaseEncoding only the /Differences entries are mapped (the program's built-in
+    encoding is not read). A glyph name this module does not know removes its code.
+    """
+    kind, value = doc.xref_get_key(xref, 'Encoding')
+    if kind == 'name': return dict(encoding_table(value.lstrip('/')) or {})
+    if kind not in ('dict', 'xref'): return {}
+    kind, value = doc.xref_get_key(xref, 'Encoding/BaseEncoding')
+    table = dict(encoding_table(value.lstrip('/')) or {}) if kind == 'name' else {}
+    kind, value = doc.xref_get_key(xref, 'Encoding/Differences')
+    source = object_text(doc, kind, value, '/Differences') if kind in ('array', 'xref') else ''
+    code = None
+    for token in re.findall(r'/[^\s/\[\]()<>]+|\d+', source):
+        if not token.startswith('/'): code = int(token); continue
+        if code is None: continue
+        char = glyph_char(token[1:])
+        if char is None: table.pop(code, None)
+        else: table[code] = char
+        code += 1
+    return table
 
 def encoding_table(name):
     """{code: char} for a supported simple-font base encoding, or None."""

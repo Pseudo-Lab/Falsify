@@ -1,7 +1,8 @@
 /* Booth edit store (event.html only). One flat list; every edit is a place on the page plus new text.
    An edit never needs a text search later: rects are the original glyph boxes the visitor chose.
    BoothEdit = {id, pageIndex, rects:[{x,y,w,h}] (page fractions, top-left origin), originalText, newText,
-                source:'tap'|'find'|'paragraph'|'recipe'|'myai', assist?:object}
+                source:'tap'|'find'|'paragraph'|'recipe'|'myai', assist?:object,
+                contextBefore?:string, contextAfter?:string} (paragraph: unique page context around originalText)
    Overlap rule: adding an edit removes every older edit whose rects overlap its rects (the newest wins).
    History: add, update and remove that change the list push the previous list on the undo stack;
    undo()/redo() step through those snapshots; clear() and restore() start a fresh history. */
@@ -32,7 +33,9 @@
       originalText:String(input.originalText==null?'':input.originalText),
       newText:String(input.newText==null?'':input.newText),
       source:typeof input.source==='string'?input.source:'tap',
-      ...(input.assist&&typeof input.assist==='object'?{assist:input.assist}:{})
+      ...(input.assist&&typeof input.assist==='object'?{assist:input.assist}:{}),
+      ...(typeof input.contextBefore==='string'?{contextBefore:input.contextBefore}:{}),
+      ...(typeof input.contextAfter==='string'?{contextAfter:input.contextAfter}:{})
     };
   }
   function emit(){

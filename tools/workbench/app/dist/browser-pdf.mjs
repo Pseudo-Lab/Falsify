@@ -357,23 +357,35 @@ function scanTextShows(input, { measure: measure2 } = {}) {
 
 // src/browser-pdf-source-font.mjs
 var NUMERIC_TOKEN_RE = /^[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)%?$/;
-var NUMERIC_GLYPHS = Object.freeze({
-  37: ["percent"],
-  43: ["plus"],
-  44: ["comma"],
-  45: ["hyphen", "minus"],
-  46: ["period"],
-  48: ["zero"],
-  49: ["one"],
-  50: ["two"],
-  51: ["three"],
-  52: ["four"],
-  53: ["five"],
-  54: ["six"],
-  55: ["seven"],
-  56: ["eight"],
-  57: ["nine"]
+var DIGIT_NAMES = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+var ASCII_PUNCT_NAMES = Object.fromEntries([
+  [32, "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen period slash"],
+  [58, "colon semicolon less equal greater question at"],
+  [91, "bracketleft backslash bracketright asciicircum underscore grave"],
+  [123, "braceleft bar braceright asciitilde"]
+].flatMap(([start, names]) => names.split(" ").map((name, i) => [start + i, name])));
+var GLYPH_UNICODE = Object.freeze({
+  quoteright: 8217,
+  quoteleft: 8216,
+  quotedblleft: 8220,
+  quotedblright: 8221,
+  endash: 8211,
+  emdash: 8212,
+  minus: 8722,
+  Lslash: 321,
+  lslash: 322,
+  ff: 64256,
+  fi: 64257,
+  fl: 64258,
+  ffi: 64259,
+  ffl: 64260,
+  ...Object.fromEntries(Object.entries(ASCII_PUNCT_NAMES).map(([cp, name]) => [name, Number(cp)])),
+  ...Object.fromEntries(DIGIT_NAMES.map((name, i) => [name, 48 + i]))
 });
+var CP_GLYPH = new Map(Object.entries(GLYPH_UNICODE).map(([name, cp]) => [cp, name]));
+var LIGATURES = [["ffi", 64259], ["ffl", 64260], ["ff", 64256], ["fi", 64257], ["fl", 64258]];
+var LIGATURE_TEXT = Object.fromEntries(LIGATURES.map(([text, cp]) => [String.fromCodePoint(cp), text]));
+var ALT_CODEPOINT = { 39: 8217, 96: 8216, 45: 8722 };
 var STANDARD_ASCII_ENCODINGS = /* @__PURE__ */ new Set([
   "WinAnsiEncoding",
   "StandardEncoding",
@@ -438,11 +450,16 @@ function parseSimpleToUnicode(cmapText) {
   for (const b of conflicts) byteToUnicode.delete(b);
   return { byteToUnicode, unicodeToByte };
 }
-function seedAsciiGlyphs(byteToGlyph) {
-  for (const [cpStr, names] of Object.entries(NUMERIC_GLYPHS)) {
-    const cp = Number(cpStr);
-    byteToGlyph.set(cp, names[0]);
-  }
+function seedAsciiGlyphs(byteToGlyph, encodingName) {
+  for (let b = 33; b <= 126; b++) byteToGlyph.set(b, DIGIT_NAMES[b - 48] || ASCII_PUNCT_NAMES[b] || String.fromCharCode(b));
+  if (encodingName === "StandardEncoding") byteToGlyph.set(39, "quoteright").set(96, "quoteleft");
+}
+function glyphUnicode(name) {
+  if (!name) return void 0;
+  if (/^[A-Za-z]$/.test(name)) return name.charCodeAt(0);
+  if (GLYPH_UNICODE[name] !== void 0) return GLYPH_UNICODE[name];
+  const m = /^uni([0-9A-F]{4})$/.exec(name);
+  return m ? parseInt(m[1], 16) : void 0;
 }
 function safeResolve(ref) {
   if (!ref || ref.isNull()) return null;
@@ -467,14 +484,14 @@ function parseSimpleEncoding(fontObj) {
   const enc = safeResolve(fontObj.get("Encoding"));
   if (!enc) return { byteToGlyph, explicit: false };
   if (enc.isName()) {
-    if (STANDARD_ASCII_ENCODINGS.has(String(enc.asName() || ""))) seedAsciiGlyphs(byteToGlyph);
+    const name = String(enc.asName() || "");
+    if (STANDARD_ASCII_ENCODINGS.has(name)) seedAsciiGlyphs(byteToGlyph, name);
     return { byteToGlyph, explicit: true };
   }
   if (!enc.isDictionary()) return { byteToGlyph, explicit: false };
   const base = enc.get("BaseEncoding");
-  if (base && !base.isNull() && STANDARD_ASCII_ENCODINGS.has(String(base.asName() || ""))) {
-    seedAsciiGlyphs(byteToGlyph);
-  }
+  const baseName = base && !base.isNull() ? String(base.asName() || "") : "";
+  if (STANDARD_ASCII_ENCODINGS.has(baseName)) seedAsciiGlyphs(byteToGlyph, baseName);
   applyEncodingDifferences(safeResolve(enc.get("Differences")), byteToGlyph);
   return { byteToGlyph, explicit: true };
 }
@@ -532,48 +549,51 @@ function findEmbeddedStream(fontDescriptor) {
   }
   return null;
 }
-function embeddedFontHasCodePoints(mupdf2, fontDescriptor, baseFont, codePoints) {
+function embeddedGlyphChecker(mupdf2, fontDescriptor, baseFont) {
   const streamRef = findEmbeddedStream(fontDescriptor);
   if (!streamRef) {
-    return !/^[A-Z]{6}\+/.test(baseFont);
+    const ok = !/^[A-Z]{6}\+/.test(baseFont);
+    return { has: () => ok, destroy() {
+    } };
   }
-  const streamBytes = readStreamBytes(streamRef);
   let font = null;
   try {
-    font = new mupdf2.Font(baseFont, streamBytes);
-    for (const cp of codePoints) {
-      if (!(font.encodeCharacter(cp) > 0)) return false;
-    }
-    return true;
+    font = new mupdf2.Font(baseFont, readStreamBytes(streamRef));
   } catch {
-    return false;
-  } finally {
-    try {
-      font?.destroy();
-    } catch {
-    }
+    return { has: () => false, destroy() {
+    } };
   }
+  return {
+    has: (cp) => {
+      try {
+        return font.encodeCharacter(cp) > 0;
+      } catch {
+        return false;
+      }
+    },
+    destroy() {
+      try {
+        font.destroy();
+      } catch {
+      }
+    }
+  };
 }
-function byteForCodePoint(cp, toUnicode, encoding) {
-  const expectedNames = NUMERIC_GLYPHS[cp];
-  if (!expectedNames) return null;
+function buildCodePointMap(toUnicode, encoding) {
+  const byteToCp = /* @__PURE__ */ new Map();
   if (toUnicode) {
-    const b = toUnicode.unicodeToByte.get(cp);
-    if (b === void 0 || b < 0 || b > 255) return null;
-    if (encoding.byteToGlyph.size) {
-      const gName = encoding.byteToGlyph.get(b);
-      if (!gName || !expectedNames.includes(gName)) return null;
+    for (const [b, cp] of toUnicode.byteToUnicode) {
+      if (!encoding.byteToGlyph.size || glyphUnicode(encoding.byteToGlyph.get(b)) === cp) byteToCp.set(b, cp);
     }
-    return { byte: b, glyphName: encoding.byteToGlyph.get(b) || expectedNames[0] };
+  } else {
+    for (const [b, name] of encoding.byteToGlyph) {
+      const cp = glyphUnicode(name);
+      if (cp !== void 0) byteToCp.set(b, cp);
+    }
   }
-  if (!encoding.byteToGlyph.size) return null;
-  let found = null;
-  for (const [b, gName] of encoding.byteToGlyph.entries()) {
-    if (!expectedNames.includes(gName)) continue;
-    if (found !== null) return null;
-    found = { byte: b, glyphName: gName };
-  }
-  return found;
+  const cpToByte = /* @__PURE__ */ new Map();
+  for (const [b, cp] of byteToCp) cpToByte.set(cp, cpToByte.has(cp) ? -1 : b);
+  return cpToByte;
 }
 function encodePdfBytes(bytes) {
   const asciiSafe = bytes.every((b) => b >= 32 && b <= 126);
@@ -601,21 +621,38 @@ function widthForByte(widthsInfo, byte, fontSize) {
   const rawW = idx >= 0 && idx < widthsInfo.widths.length ? widthsInfo.widths[idx] : NaN;
   return Number.isFinite(rawW) && rawW > 0 ? rawW / 1e3 * fontSize : NaN;
 }
-function encodeNumericText(text, toUnicode, encoding, charSet, widthsInfo, fontSize) {
+function makeByteResolver(cpToByte, encoding, charSet, widthsInfo, glyphs) {
+  return (cp) => {
+    const b = cpToByte.get(cp);
+    if (b === void 0 || b < 0 || b > 255) return null;
+    if (charSet && !charSet.has(encoding.byteToGlyph.get(b) || CP_GLYPH.get(cp))) return null;
+    if (widthsInfo ? !Number.isFinite(widthForByte(widthsInfo, b, 1)) : cp >= 64256) return null;
+    return glyphs.has(cp) ? b : null;
+  };
+}
+function encodeRun(run, byteFor) {
   const bytes = [];
-  const codePoints = [];
-  let totalWidth = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0);
-    const mapped = byteForCodePoint(cp, toUnicode, encoding);
-    if (!mapped || charSet && !charSet.has(mapped.glyphName)) return null;
-    const w = widthForByte(widthsInfo, mapped.byte, fontSize);
-    if (!Number.isFinite(w)) return null;
-    totalWidth += w;
-    bytes.push(mapped.byte);
-    codePoints.push(cp);
+  for (let i = 0; i < run.length; ) {
+    const lig = LIGATURES.find(([seq, cp2]) => run.startsWith(seq, i) && byteFor(cp2) !== null);
+    const cp = lig ? lig[1] : run.codePointAt(i);
+    const b = lig ? byteFor(cp) : byteFor(cp) ?? byteFor(ALT_CODEPOINT[cp]);
+    if (b === null) return null;
+    bytes.push(b);
+    i += lig ? lig[0].length : String.fromCodePoint(cp).length;
   }
-  return bytes.length ? { bytes, codePoints, width: widthsInfo ? totalWidth : null } : null;
+  return bytes;
+}
+function encodeText(text, byteFor, widthsInfo, fontSize) {
+  const plain = text.replace(/[\ufb00-\ufb04]/g, (ch) => LIGATURE_TEXT[ch]).replace(/\s+/g, " ").trim();
+  const runs = byteFor(32) !== null ? [plain] : plain.split(" ");
+  const words = [];
+  for (const run of runs) {
+    const bytes = run ? encodeRun(run, byteFor) : null;
+    if (!bytes) return null;
+    const width = widthsInfo ? bytes.reduce((sum, b) => sum + widthForByte(widthsInfo, b, fontSize), 0) : null;
+    words.push({ bytes, pdfLiteral: encodePdfBytes(bytes), width });
+  }
+  return words;
 }
 function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf2) {
   if (!page || !sourceFontName || !text || !(fontSize > 0) || !mupdf2) return null;
@@ -626,18 +663,18 @@ function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf2)
   if (!tu.ok) return null;
   const encoding = parseSimpleEncoding(fontObj);
   const fontDescriptor = safeResolve(fontObj.get("FontDescriptor"));
-  const charSet = parseCharSet(fontDescriptor);
   const widthsInfo = readWidths(fontObj);
-  const encoded = encodeNumericText(text, tu.map, encoding, charSet, widthsInfo, fontSize);
-  if (!encoded) return null;
-  if (!embeddedFontHasCodePoints(mupdf2, fontDescriptor, sourceFontName, encoded.codePoints)) return null;
-  return {
-    resName,
-    baseFont: sourceFontName,
-    bytes: encoded.bytes,
-    pdfLiteral: encodePdfBytes(encoded.bytes),
-    width: encoded.width
-  };
+  const glyphs = embeddedGlyphChecker(mupdf2, fontDescriptor, sourceFontName);
+  try {
+    const cpToByte = buildCodePointMap(tu.map, encoding);
+    const byteFor = makeByteResolver(cpToByte, encoding, parseCharSet(fontDescriptor), widthsInfo, glyphs);
+    const words = encodeText(text, byteFor, widthsInfo, fontSize);
+    if (!words) return null;
+    const width = widthsInfo ? words.reduce((sum, w) => sum + w.width, 0) : null;
+    return { resName, baseFont: sourceFontName, words, ...words.length === 1 ? words[0] : { bytes: null, pdfLiteral: null }, width };
+  } finally {
+    glyphs.destroy();
+  }
 }
 
 // src/browser-pdf.mjs
@@ -1076,7 +1113,8 @@ function tryLayoutSourceNumeric(plan, page, after) {
   const trimmed = after.trim();
   const sourceRes = resolveSourceFontEncoding(page, plan.sourceFont, trimmed, plan.size, mupdf);
   if (!sourceRes) return null;
-  if (sourceRes.width !== null && sourceRes.width > plan.hole + 0.8) return null;
+  const width = sourceRes.width ?? makePageFontMeasurer(page)(sourceRes.resName, sourceRes.bytes || [], { fontSize: plan.size, charSpace: 0, wordSpace: 0 });
+  if (!(width <= plan.hole + 0.8)) return null;
   return { lines: [trimmed], font: plan.sourceFont, substituted: false, encoding: "source-font", sourceResource: sourceRes };
 }
 function layout(plan, model, page) {
@@ -2147,7 +2185,8 @@ function pdfDirection(toPdf, dx, dy) {
   return [ux / len, uy / len];
 }
 var REWRITE_PAGE_MARGIN = 2;
-var REWRITE_MIN_SCALE = 65;
+var REWRITE_MIN_SCALE = 85;
+var REWRITE_MIN_SIZE = 0.85;
 function maxDistanceInBounds(ox, oy, dxPdf, dyPdf, transform, bounds, margin = REWRITE_PAGE_MARGIN) {
   const [sx, sy] = apply(transform, ox, oy);
   const [ex, ey] = apply(transform, ox + dxPdf, oy + dyPdf);
@@ -2580,15 +2619,11 @@ function emitRewriteLinesOps(doc, page, items, baseName, cidState) {
     let lineFontSize = item.fontSize;
     let lineScale = item.hScale;
     const rawW = measureRewriteLine(item.lineText, baseName, lineFontSize);
-    const maxW = item.pageAvailW;
+    const maxW = item.availW;
     if (maxW > 0 && rawW * (lineScale / 100) > maxW) {
-      const neededScale = Math.floor(maxW / rawW * 1e3) / 10;
-      if (neededScale >= 30) {
-        lineScale = Math.min(lineScale, neededScale);
-      } else {
-        lineScale = Math.min(lineScale, 30);
-        lineFontSize = Math.max(1, maxW / (rawW * (lineScale / 100)) * lineFontSize);
-      }
+      lineScale = Math.max(REWRITE_MIN_SCALE, Math.min(lineScale, Math.floor(maxW / rawW * 1e3) / 10));
+      const scaledW = rawW * (lineScale / 100);
+      if (scaledW > maxW) lineFontSize = Math.max(item.fontSize * REWRITE_MIN_SIZE, maxW / scaledW * lineFontSize);
     }
     out += `${num(r)} ${num(g)} ${num(b)} rg ${num(lineScale)} Tz `;
     out += `${num(item.ux)} ${num(item.uy)} ${num(-item.uy)} ${num(item.ux)} ${num(item.ox)} ${num(item.oy)} Tm `;
@@ -2635,7 +2670,7 @@ function buildOverflowItems(lastSlot, extraLines, baseName, fontSize, hScale, le
         ux: lastSlot.ux,
         uy: lastSlot.uy,
         color: lastSlot.color,
-        pageAvailW: lastSlot.pageAvailW,
+        availW: lastSlot.pageAvailW,
         lineText,
         fontSize,
         hScale: lineScale
@@ -2666,32 +2701,29 @@ function buildOverflowItems(lastSlot, extraLines, baseName, fontSize, hScale, le
       ux: lastSlot.ux,
       uy: lastSlot.uy,
       color: lastSlot.color,
-      pageAvailW: lastSlot.pageAvailW,
+      availW: lastSlot.pageAvailW,
       lineText,
       fontSize: restFontSize,
       hScale: restScale
     };
   });
 }
-function singleLineItem(slot, lineText, fontSize, hScale) {
+function singleLineItem(slot, lineText, fontSize, hScale, availW = slot.pageAvailW) {
   return {
     ox: slot.ox,
     oy: slot.oy,
     ux: slot.ux,
     uy: slot.uy,
     color: slot.color,
-    pageAvailW: slot.pageAvailW,
+    availW,
     lineText,
     fontSize,
     hScale
   };
 }
-function fitUnbrokenSingleToken(baseSlot, naturalW, baseSize) {
-  for (const scale of [65, 50]) {
-    const needed = baseSlot.pageAvailW / (naturalW * (scale / 100)) * baseSize;
-    if (needed >= 4) return { fontSize: needed, hScale: scale };
-  }
-  return null;
+function fitUnbrokenSingleToken(naturalW, baseSize, availW) {
+  const fontSize = availW / (naturalW * (REWRITE_MIN_SCALE / 100)) * baseSize;
+  return fontSize >= baseSize * REWRITE_MIN_SIZE ? { fontSize: Math.min(fontSize, baseSize), hScale: REWRITE_MIN_SCALE } : null;
 }
 var ADJACENT_PUNCT_RE = /^[,.;:)\]}!?'"”’»›]$/;
 function centerNarrowSingleSlot(baseSlot, naturalW, rightSibling) {
@@ -2706,35 +2738,32 @@ function centerNarrowSingleSlot(baseSlot, naturalW, rightSibling) {
 }
 function emitSingleSlotRewrite(doc, page, baseSlot, text, baseName, cidState, rightSibling = null) {
   const baseSize = baseSlot.size;
-  const minSize = Math.max(Math.min(baseSize, 5), baseSize * 0.72);
+  const minSize = baseSize * REWRITE_MIN_SIZE;
   const naturalW = measureRewriteLine(text, baseName, baseSize);
   let fontSize = baseSize;
   let hScale = 100;
   let targetSlot = baseSlot;
   if (naturalW > baseSlot.slotWidth && baseSlot.slotWidth > 0) {
     const ratio = baseSlot.slotWidth / naturalW;
-    if (ratio >= REWRITE_MIN_SCALE / 100) {
-      hScale = Math.round(ratio * 1e3) / 10;
-    } else {
-      hScale = REWRITE_MIN_SCALE;
+    hScale = Math.max(REWRITE_MIN_SCALE, Math.round(ratio * 1e3) / 10);
+    if (ratio < REWRITE_MIN_SCALE / 100) {
       fontSize = Math.max(minSize, baseSlot.slotWidth / (naturalW * (REWRITE_MIN_SCALE / 100)) * baseSize);
     }
   } else {
     targetSlot = centerNarrowSingleSlot(baseSlot, naturalW, rightSibling);
   }
+  const availW = rightSibling ? targetSlot.rightClearW : targetSlot.pageAvailW;
   const renderedW = measureRewriteLine(text, baseName, fontSize) * (hScale / 100);
-  if (!(targetSlot.pageAvailW > 0) || renderedW <= targetSlot.pageAvailW) {
-    return emitRewriteLinesOps(doc, page, [singleLineItem(targetSlot, text, fontSize, hScale)], baseName, cidState);
+  if (renderedW <= availW || !rightSibling && !(availW > 0)) {
+    return emitRewriteLinesOps(doc, page, [singleLineItem(targetSlot, text, fontSize, hScale, availW)], baseName, cidState);
   }
-  if (!/\s/.test(text.trim())) {
-    const fitted = fitUnbrokenSingleToken(baseSlot, naturalW, baseSize);
-    if (fitted) {
-      return emitRewriteLinesOps(doc, page, [singleLineItem(baseSlot, text, fitted.fontSize, fitted.hScale)], baseName, cidState);
-    }
+  const fitted = /\s/.test(text.trim()) ? null : fitUnbrokenSingleToken(naturalW, baseSize, availW);
+  if (fitted) {
+    return emitRewriteLinesOps(doc, page, [singleLineItem(baseSlot, text, fitted.fontSize, fitted.hScale, availW)], baseName, cidState);
   }
-  const wrapW = Math.max(minSize * 2, baseSlot.pageAvailW);
+  const wrapW = Math.max(minSize * 2, availW);
   const wrapped = wrapRewriteText(text, baseName, minSize, [wrapW], REWRITE_MIN_SCALE / 100, wrapW);
-  const items = [singleLineItem(baseSlot, wrapped[0], minSize, REWRITE_MIN_SCALE)];
+  const items = [singleLineItem(baseSlot, wrapped[0], minSize, REWRITE_MIN_SCALE, wrapW)];
   if (wrapped.length > 1) {
     items.push(...buildOverflowItems(baseSlot, wrapped.slice(1), baseName, minSize, REWRITE_MIN_SCALE, baseSize * 1.2, wrapW));
   }
@@ -2746,10 +2775,7 @@ function chooseMultiSlotWrap(text, baseName, baseSize, minSize, slotCount, wrapW
   let wrapped = wrapRewriteText(text, baseName, fontSize, wrapWidths, 1, overflowWidth);
   if (wrapped.length <= slotCount) return { fontSize, hScale, wrapped };
   const candidates = [
-    { size: baseSize, scale: 85 },
-    { size: baseSize, scale: 75 },
     { size: baseSize, scale: REWRITE_MIN_SCALE },
-    { size: Math.max(Math.min(baseSize, 5), baseSize * 0.85), scale: REWRITE_MIN_SCALE },
     { size: minSize, scale: REWRITE_MIN_SCALE }
   ];
   for (const cand of candidates) {
@@ -2793,7 +2819,7 @@ function buildInSlotItems(slots, wrapped, wrapWidths, baseName, fontSize, hScale
 }
 function emitMultiSlotRewrite(doc, page, slots, text, baseName, cidState) {
   const baseSize = slots[0].size;
-  const minSize = Math.max(Math.min(baseSize, 5), baseSize * 0.72);
+  const minSize = baseSize * REWRITE_MIN_SIZE;
   const baseWidths = slots.map((s) => Math.max(baseSize, s.slotWidth));
   const lastSlot = slots[slots.length - 1];
   const blockW = Math.max(...baseWidths);
@@ -2810,35 +2836,44 @@ function emitMultiSlotRewrite(doc, page, slots, text, baseName, cidState) {
   }
   return emitRewriteLinesOps(doc, page, items, baseName, cidState);
 }
-function tryEmitSourceFontNumericRewrite(page, plan, rawNewText) {
-  if (!plan || plan.slots.length !== 1) return null;
+function planSourceFont(plan) {
   const drawn = plan.selectedChars.filter((ch) => ch.c.trim());
-  if (!drawn.length) return null;
-  const fontName = drawn[0].fontName;
-  if (!fontName || drawn.some((ch) => ch.fontName !== fontName)) return null;
-  const origText = drawn.map((ch) => ch.c).join("");
-  const cleaned = sanitizeRewriteText(rawNewText).trim();
-  if (!isSameLengthNumericReplacement(origText, cleaned)) return null;
-  const slot = plan.slots[0];
-  const resolved = resolveSourceFontEncoding(page, fontName, cleaned, slot.size, mupdf);
+  const fontName = drawn[0]?.fontName;
+  return fontName && drawn.every((ch) => ch.fontName === fontName) ? fontName : null;
+}
+function tryEmitSourceFontRewrite(page, plan, text) {
+  const fontName = plan && plan.slots.length === 1 ? planSourceFont(plan) : null;
+  const slot = plan?.slots[0];
+  const resolved = fontName ? resolveSourceFontEncoding(page, fontName, text.trim(), slot.size, mupdf) : null;
   if (!resolved) return null;
-  if (resolved.width !== null) {
-    if (slot.slotWidth > 0 && resolved.width > slot.slotWidth + 0.8) return null;
-    if (slot.pageAvailW > 0 && resolved.width > slot.pageAvailW) return null;
-  }
+  const measure2 = makePageFontMeasurer(page);
+  const state = { fontSize: slot.size, charSpace: 0, wordSpace: 0 };
+  const width = resolved.words.reduce((sum, w) => sum + (w.width ?? measure2(resolved.resName, w.bytes, state)), 0) + slot.size * 0.25 * (resolved.words.length - 1);
+  if (!Number.isFinite(width) || slot.slotWidth > 0 && width > slot.slotWidth + 0.8) return null;
+  if (slot.pageAvailW > 0 && width > slot.pageAvailW) return null;
   const [r, g, b] = slot.color || [0, 0, 0];
+  const shown = `[${resolved.words.map((w) => w.pdfLiteral).join(" -250 ")}] TJ`;
   return `q BT
-${num(r)} ${num(g)} ${num(b)} rg 100 Tz ${num(slot.ux)} ${num(slot.uy)} ${num(-slot.uy)} ${num(slot.ux)} ${num(slot.ox)} ${num(slot.oy)} Tm /${resolved.resName} ${num(slot.size)} Tf ${resolved.pdfLiteral} Tj
+${num(r)} ${num(g)} ${num(b)} rg 100 Tz ${num(slot.ux)} ${num(slot.uy)} ${num(-slot.uy)} ${num(slot.ux)} ${num(slot.ox)} ${num(slot.oy)} Tm /${resolved.resName} ${num(slot.size)} Tf ${shown}
 ET Q
 `;
 }
-function emitRewriteEdit(doc, page, slots, rawNewText, cidState, rightOrigin = null, plan = null) {
-  const sourceOps = tryEmitSourceFontNumericRewrite(page, plan, rawNewText);
-  if (sourceOps) return sourceOps;
-  const sanitized = sanitizeRewriteText(rawNewText);
-  const text = sanitized.replace(/^\n+|\n+$/g, "").replace(/[ ]*\n+[ ]*/g, " ");
+function rewriteLineText(rawNewText) {
+  return sanitizeRewriteText(rawNewText).replace(/^\n+|\n+$/g, "").replace(/[ ]*\n+[ ]*/g, " ");
+}
+function fallbackOverflows(slots, text, baseName) {
+  const size = slots[0].size;
+  if (slots.length === 1) return measureRewriteLine(text, baseName, size) > slots[0].slotWidth + 0.8;
+  const widths = slots.map((s) => Math.max(size, s.slotWidth));
+  return wrapRewriteText(text, baseName, size, widths, 1, widths[widths.length - 1]).length > slots.length;
+}
+function emitRewriteEdit(doc, page, slots, rawNewText, cidState, rightOrigin = null, plan = null, strict = false) {
+  const text = rewriteLineText(rawNewText);
   if (!text.trim() || !slots.length) return "";
+  const sourceOps = tryEmitSourceFontRewrite(page, plan, text);
+  if (sourceOps) return sourceOps;
   const baseName = base14FromStyle(slots[0].style);
+  if (strict && fallbackOverflows(slots, text, baseName)) return null;
   if (slots.length === 1) return emitSingleSlotRewrite(doc, page, slots[0], text, baseName, cidState, rightOrigin);
   return emitMultiSlotRewrite(doc, page, slots, text, baseName, cidState);
 }
@@ -2953,39 +2988,6 @@ function makePageFontMeasurer(page) {
     return adv;
   };
 }
-function showXSpan(show, measure2) {
-  let x = show.textMatrix[4];
-  let firstInk = null;
-  const scaleX = show.textMatrix[0] * (show.hScale / 100);
-  for (const part of show.parts || []) {
-    if (part.type === "adjustment") {
-      x -= part.value / 1e3 * show.fontSize * scaleX;
-      continue;
-    }
-    if (firstInk === null) firstInk = x;
-    const w = measure2(show.fontName, part.bytes, show);
-    if (!Number.isFinite(w)) return { startX: firstInk, endX: NaN };
-    x += w * scaleX;
-  }
-  return { startX: firstInk === null ? show.textMatrix[4] : firstInk, endX: x };
-}
-function findInlineSpliceTarget(shows, latin1, slot, leftSibling, measure2) {
-  if (!leftSibling || Math.abs(slot.ux - 1) > 0.01 || Math.abs(slot.uy) > 0.01) return null;
-  const leftX = leftSibling.pdfOrigin[0];
-  const leftY = leftSibling.pdfOrigin[1];
-  let best = null;
-  for (const show of shows) {
-    if (!show.fontName || !isIdentityMatrix(show.ctm)) continue;
-    const sy = show.textMatrix[5] + show.rise * show.textMatrix[3];
-    if (Math.abs(sy - leftY) > 1.5) continue;
-    const { startX, endX } = showXSpan(show, measure2);
-    if (startX > leftX + 1.5) continue;
-    if (Number.isFinite(endX) && endX < leftX - 1.5) continue;
-    if (!nextOpAllowsSplice(latin1, show.end)) continue;
-    if (!best || startX >= best.startX) best = { show, startX };
-  }
-  return best ? best.show : null;
-}
 function pageContentStreams(page) {
   const contents = page.getObject().get("Contents");
   if (contents.isNull()) return [];
@@ -3023,13 +3025,6 @@ function horizontalEditDrawn(selectedChars, slot) {
 function survivingCharsOnLine(allChars, lineId, allSelectedSet) {
   return allChars.filter((ch) => ch.lineId === lineId && !allSelectedSet.has(ch) && ch.c.trim());
 }
-function rightmostBeforeX(chars, maxX) {
-  let best = null;
-  for (const ch of chars) {
-    if (ch.pdfOrigin[0] < maxX && (!best || ch.pdfOrigin[0] > best.pdfOrigin[0])) best = ch;
-  }
-  return best;
-}
 function leftmostAfterX(chars, minX) {
   let best = null;
   for (const ch of chars) {
@@ -3046,22 +3041,6 @@ function isAdjacentChars(allChars, firstCh, nextCh) {
   }
   return true;
 }
-function findLeftSibling(selectedChars, allChars, allSelectedSet, slot) {
-  const drawn = horizontalEditDrawn(selectedChars, slot);
-  if (!drawn) return null;
-  const lineId = drawn[0].lineId;
-  const sameLine = survivingCharsOnLine(allChars, lineId, allSelectedSet);
-  if (sameLine.length) return rightmostBeforeX(sameLine, slot.ox - 0.5);
-  for (let prevId = lineId - 1; prevId >= 0; prevId--) {
-    const prevAll = allChars.filter((ch) => ch.lineId === prevId && ch.c.trim());
-    if (!prevAll.length) continue;
-    const onBaseline = prevAll.filter((ch) => Math.abs(ch.pdfOrigin[1] - slot.oy) <= 1.5);
-    if (!onBaseline.length) break;
-    const prevSurviving = onBaseline.filter((ch) => !allSelectedSet.has(ch));
-    if (prevSurviving.length) return rightmostBeforeX(prevSurviving, slot.ox - 0.5);
-  }
-  return null;
-}
 function findRightSibling(selectedChars, allChars, allSelectedSet, slot) {
   const drawn = horizontalEditDrawn(selectedChars, slot);
   if (!drawn) return null;
@@ -3072,110 +3051,334 @@ function findRightSibling(selectedChars, allChars, allSelectedSet, slot) {
   if (!best) return null;
   return { origin: best.pdfOrigin, char: best.c, adjacent: isAdjacentChars(allChars, lastDrawn, best) };
 }
-function tjHoleMatches(part, idx, len, x, nextX, slot, rightOrigin) {
-  if (idx <= 0 || idx >= len - 1 || part.value >= 0) return false;
-  return x <= slot.ox + 2 && nextX >= slot.ox - 2 && Math.abs(nextX - rightOrigin[0]) <= 2.5;
+var GAP_MIN_UNITS = 150;
+var GAP_MAX_UNITS = 1200;
+var MAX_TRACKING_EM = 0.01;
+function showScaleX(show) {
+  return show.textMatrix[0] * (show.hScale / 100);
 }
-function findTjHolePart(show, slot, rightOrigin, measure2) {
-  if (show.kind !== "TJ" || !rightOrigin || Math.abs(show.rise) > 0.01) return null;
-  if (!Array.isArray(show.parts) || show.parts.length < 3) return null;
-  const scaleX = show.textMatrix[0] * (show.hScale / 100);
+function isInlineShow(show) {
+  const [a, b, c] = show.textMatrix;
+  return (show.kind === "TJ" || show.kind === "Tj") && !!show.fontName && isIdentityMatrix(show.ctm) && Math.abs(show.rise) < 0.01 && a > 0 && Math.abs(b) < 1e-6 && Math.abs(c) < 1e-6;
+}
+function layoutShow(show, measure2) {
+  const scaleX = showScaleX(show);
   let x = show.textMatrix[4];
-  const matches = [];
-  for (let i = 0; i < show.parts.length; i++) {
-    const part = show.parts[i];
-    if (part.type === "string") {
-      const w = measure2(show.fontName, part.bytes, show);
-      if (!Number.isFinite(w)) return null;
-      x += w * scaleX;
-      continue;
-    }
-    const nextX = x - part.value / 1e3 * show.fontSize * scaleX;
-    if (tjHoleMatches(part, i, show.parts.length, x, nextX, slot, rightOrigin)) matches.push(part);
-    x = nextX;
+  const out = [];
+  for (const part of show.parts) {
+    const w = part.type === "string" ? measure2(show.fontName, part.bytes, show) * scaleX : -(part.value / 1e3) * show.fontSize * scaleX;
+    if (!Number.isFinite(w)) return null;
+    out.push({ part, x0: x, x1: x + w });
+    x += w;
   }
-  return matches.length === 1 ? matches[0] : null;
+  return out;
 }
-function buildShowSplicePiece(latin1, show, holeEdits, postEdits) {
-  const lm = show.lineMatrix.map(num).join(" ");
-  const orderedPost = [...postEdits].sort((a, b) => (a.slots[0]?.ox ?? 0) - (b.slots[0]?.ox ?? 0));
-  if (!holeEdits.length) {
-    const ops = orderedPost.map((it) => it.ops).join("");
-    return { start: show.end, end: show.end, piece: ` ET
-${ops}${restoreTextStateOps(show)}` };
-  }
-  holeEdits.sort((a, b) => a.holePart.start - b.holePart.start);
-  let piece = latin1.slice(show.start, holeEdits[0].holePart.start) + "]TJ";
-  for (let i = 0; i < holeEdits.length; i++) {
-    const cur = holeEdits[i];
-    const rightOrigin = cur.item.rightSibling.origin;
-    const rightTm = [show.textMatrix[0], show.textMatrix[1], show.textMatrix[2], show.textMatrix[3], rightOrigin[0], rightOrigin[1]];
-    const nextEnd = i + 1 < holeEdits.length ? holeEdits[i + 1].holePart.start : show.end;
-    const seg = "[" + latin1.slice(cur.holePart.end, nextEnd) + (i + 1 < holeEdits.length ? "]TJ" : "");
-    piece += ` ET
-${cur.item.ops}${restoreTextStateOps(show, rightTm)}${seg}`;
-  }
-  piece += ` ${lm} Tm `;
-  if (orderedPost.length) {
-    piece += `ET
-${orderedPost.map((it) => it.ops).join("")}${restoreTextStateOps(show)}`;
-  }
-  return { start: show.start, end: show.end, piece };
+function scanPageShows(page) {
+  const measure2 = makePageFontMeasurer(page);
+  const streams = pageContentStreams(page).map((streamObj) => ({ streamObj, ...readStreamLatin1(streamObj) }));
+  for (const entry of streams) entry.parsed = scanTextShows(entry.bytes, { measure: measure2 });
+  return { measure: measure2, streams };
 }
-function assignItemToShow(scanned, item, measure2) {
-  const firstSlot = item.slots[0];
-  if (!firstSlot || !item.leftSibling) return null;
-  for (const entry of scanned) {
+function* inlineShowsAt(scan, y) {
+  for (const entry of scan.streams) {
     if (entry.parsed.diagnostics.length) continue;
-    const show = findInlineSpliceTarget(entry.parsed.shows, entry.latin1, firstSlot, item.leftSibling, measure2);
-    if (show) return { entry, show };
+    for (const show of entry.parsed.shows) {
+      if (isInlineShow(show) && Math.abs(show.textMatrix[5] - y) < 0.5) yield { entry, show };
+    }
+  }
+}
+function captureEditSpan(scan, plan) {
+  const drawn = plan.slots.length === 1 ? horizontalEditDrawn(plan.selectedChars, plan.slots[0]) : null;
+  if (!drawn || drawn.some((ch) => ch.lineId !== drawn[0].lineId)) return null;
+  const xs = drawn.map((ch) => ch.pdfOrigin[0]);
+  const first = Math.min(...xs);
+  const last = Math.max(...xs);
+  for (const { show } of inlineShowsAt(scan, drawn[0].pdfOrigin[1])) {
+    const glyphs = (layoutShow(show, scan.measure) || []).flatMap(({ part, x0 }) => [...part.bytes || []].map((byte, i) => {
+      const at = x0 + scan.measure(show.fontName, part.bytes.subarray(0, i), show) * showScaleX(show);
+      return { x: at, w: scan.measure(show.fontName, [byte], show) * showScaleX(show) };
+    }));
+    const end = glyphs.find((gl) => Math.abs(gl.x - last) < 0.5);
+    if (end && glyphs.some((gl) => Math.abs(gl.x - first) < 0.5)) {
+      return { y: show.textMatrix[5], tmX: show.textMatrix[4], fontName: show.fontName, oldStart: first, oldEnd: end.x + end.w };
+    }
   }
   return null;
 }
-function spliceRewriteOpsInline(page, emittedPlans) {
-  const streams = pageContentStreams(page);
-  if (!streams.length) return emittedPlans.map((p) => p.ops).join("");
-  const measure2 = makePageFontMeasurer(page);
-  const scanned = streams.map((streamObj) => {
-    const { bytes, latin1 } = readStreamLatin1(streamObj);
-    const parsed = scanTextShows(bytes, { measure: measure2 });
-    return { streamObj, latin1, parsed, byShow: /* @__PURE__ */ new Map() };
+function findHole(layout2, src) {
+  let a = -1;
+  let b = layout2.length;
+  layout2.forEach((e, i) => {
+    if (e.part.type === "string" && e.x1 <= src.oldStart + 1) a = i;
   });
-  let fallbackOps = "";
-  for (const item of emittedPlans) {
-    const match = assignItemToShow(scanned, item, measure2);
-    if (!match) {
-      fallbackOps += item.ops;
+  for (let i = layout2.length - 1; i > a; i--) {
+    if (layout2[i].part.type === "string" && layout2[i].x0 >= src.oldEnd - 1) b = i;
+  }
+  for (let i = a + 1; i < b; i++) if (layout2[i].part.type === "string") return null;
+  const xCut = a >= 0 ? layout2[a].x1 : src.tmX;
+  const right = b < layout2.length ? layout2[b].x0 - src.oldEnd : null;
+  return { a, b, left: src.oldStart - xCut, right };
+}
+function inlineItemWords(page, hole, show, measure2) {
+  const text = rewriteLineText(hole.plan.newText).trim();
+  if (!text) return [];
+  const fontName = planSourceFont(hole.plan);
+  const res = fontName ? resolveSourceFontEncoding(page, fontName, text, show.fontSize, mupdf) : null;
+  if (!res || res.resName !== show.fontName) return null;
+  const words = res.words.map((wd) => ({ ...wd, w: measure2(show.fontName, wd.bytes, show) * showScaleX(show) }));
+  return words.every((wd) => Number.isFinite(wd.w)) ? words : null;
+}
+function buildShowTokens(page, entry, show, layout2, holes, measure2) {
+  const unit = show.fontSize * showScaleX(show) / 1e3;
+  const tokens = [];
+  const gap = (w, x0, text) => tokens.push({ kind: "gap", w, w0: w, units: w / unit, x0, text });
+  const pushPart = (e) => e.part.type === "string" ? tokens.push({ kind: "str", w: e.x1 - e.x0, w0: e.x1 - e.x0, x0: e.x0, text: entry.latin1.slice(e.part.start, e.part.end) }) : gap(e.x1 - e.x0, e.x0, entry.latin1.slice(e.part.start, e.part.end));
+  let i = 0;
+  for (const h of holes) {
+    for (; i <= h.a; i++) pushPart(layout2[i]);
+    const words = inlineItemWords(page, h, show, measure2);
+    const drop = words && !words.length;
+    const left = drop && h.right === null ? 0 : h.left;
+    const right = drop && h.right !== null ? 0 : h.right;
+    const w0 = h.src.oldEnd - h.src.oldStart + (h.left - left) + (h.right === null ? 0 : h.right - right);
+    gap(left, h.src.oldStart - h.left);
+    tokens.push({ kind: "item", hole: h, words, w0, w: w0, x0: h.src.oldStart - (h.left - left), track: 0 });
+    if (right !== null) gap(right, h.src.oldEnd);
+    i = h.b;
+  }
+  for (; i < layout2.length; i++) pushPart(layout2[i]);
+  return { tokens, unit };
+}
+function waterFill(caps, amount) {
+  const out = caps.map(() => 0);
+  let rest = amount;
+  let open = caps.map((_, i) => i).filter((i) => caps[i] > 1e-6);
+  while (rest > 1e-6 && open.length) {
+    const share = rest / open.length;
+    for (const i of open) {
+      const take = Math.min(share, caps[i] - out[i]);
+      out[i] += take;
+      rest -= take;
+    }
+    open = open.filter((i) => caps[i] - out[i] > 1e-6);
+  }
+  return { out, rest: Math.max(0, rest) };
+}
+function lineContext(model, y, size, segStart, segEnd) {
+  const rights = /* @__PURE__ */ new Map();
+  const overlaps = /* @__PURE__ */ new Set();
+  for (const ch of model.chars) {
+    const dy = Math.abs(ch.pdfOrigin[1] - y);
+    if (dy < 1 || dy > 3 * size || !ch.c.trim()) continue;
+    const x = ch.pdfOrigin[0];
+    const advance = Math.hypot(ch.quad[2] - ch.quad[0], ch.quad[3] - ch.quad[1]);
+    rights.set(ch.lineId, Math.max(rights.get(ch.lineId) ?? -Infinity, x + advance));
+    if (x >= segStart - 1 && x <= segEnd + 1) overlaps.add(ch.lineId);
+  }
+  if (!overlaps.size) return null;
+  const colRight = Math.max(segEnd, ...[...overlaps].map((id) => rights.get(id)));
+  return { colRight, justified: segEnd >= colRight - 1.5 };
+}
+function compressSegment(gaps, items, delta, med, size) {
+  const floor = Math.max(0.7 * med, 1.5);
+  const fill = waterFill(gaps.map((gp) => Math.max(0, gp.w - floor)), delta);
+  const glyphs = items.reduce((n, it) => n + it.words.reduce((m, wd) => m + wd.bytes.length - 1, 0), 0);
+  if (fill.rest > MAX_TRACKING_EM * size * glyphs + 1e-6) return false;
+  gaps.forEach((gp, i) => {
+    gp.w -= fill.out[i];
+  });
+  for (const it of items) {
+    it.track = glyphs && fill.rest > 1e-3 ? fill.rest / glyphs : 0;
+    it.w -= it.track * it.words.reduce((m, wd) => m + wd.bytes.length - 1, 0);
+  }
+  return true;
+}
+function sizeInlineItems(items, gaps, show) {
+  const med = gaps.map((gp) => gp.w).sort((x, y) => x - y)[gaps.length >> 1] ?? NaN;
+  const inner = Number.isFinite(med) ? med : 0.25 * show.fontSize * showScaleX(show);
+  for (const it of items) {
+    it.inner = inner;
+    it.w = it.words.reduce((s, wd) => s + wd.w, 0) + inner * Math.max(0, it.words.length - 1);
+  }
+  return med;
+}
+function expandSegment(gaps, med, fontSize, amount) {
+  const cap = Math.max(1.6 * med, 0.55 * fontSize);
+  const fill = waterFill(gaps.map((gp) => Math.max(0, cap - gp.w)), amount);
+  gaps.forEach((gp, i) => {
+    gp.w += fill.out[i];
+  });
+  return "ok";
+}
+function fitSegment(seg, model, show, y) {
+  const items = seg.filter((t) => t.kind === "item");
+  const ink = seg.filter((t) => t.kind !== "gap");
+  const lastInk = ink[ink.length - 1];
+  const segEnd = lastInk ? lastInk.x0 + lastInk.w0 : 0;
+  const ctx = lastInk ? lineContext(model, y, show.fontSize, ink[0].x0, segEnd) : null;
+  if (!items.length || !ctx || items.some((t) => !t.words)) return items.length ? "pinned" : "ok";
+  const gaps = seg.filter((t) => t.kind === "gap" && t.units >= GAP_MIN_UNITS && t.units <= GAP_MAX_UNITS);
+  const med = sizeInlineItems(items, gaps, show);
+  const delta = items.reduce((s, t) => s + t.w - t.w0, 0);
+  if (!ctx.justified && delta <= (items[items.length - 1] === lastInk ? ctx.colRight - segEnd : 0)) return "ok";
+  if (delta <= 0) return expandSegment(gaps, med, show.fontSize, -delta);
+  return compressSegment(gaps, items, delta, Number.isFinite(med) ? med : 0, show.fontSize) ? "ok" : "overflow";
+}
+function splitSegments(tokens) {
+  const segs = [[]];
+  for (const t of tokens) {
+    if (t.kind === "gap" && Math.abs(t.units) > GAP_MAX_UNITS) segs.push(t, []);
+    else segs[segs.length - 1].push(t);
+  }
+  return segs;
+}
+function itemTjText(it, unit) {
+  const track = it.track ? ` ${num(it.track / unit)} ` : "";
+  const word = (wd) => track ? wd.bytes.map((b) => encodePdfBytes([b])).join(track) : wd.pdfLiteral;
+  return it.words.map(word).join(` ${num(-it.inner / unit)} `);
+}
+function tokenTjText(t, unit) {
+  if (t.kind === "item") return t.pinned || !t.words.length ? num(-t.w / unit) : itemTjText(t, unit);
+  if (t.kind === "gap" && (t.text === void 0 || Math.abs(t.w - t.w0) > 1e-6)) return num(-t.w / unit);
+  return t.text;
+}
+function renderShowTokens(show, tokens, unit) {
+  const [a, b, c, d] = show.textMatrix;
+  let x = show.textMatrix[4];
+  let out = "[";
+  let split = false;
+  for (const t of tokens) {
+    out += tokenTjText(t, unit) + " ";
+    x += t.w;
+    if (t.kind === "item" && t.pinned && t.ops) {
+      out += `]TJ ET
+${t.ops}${restoreTextStateOps(show, [a, b, c, d, x, show.textMatrix[5]])}[`;
+      split = true;
+    }
+  }
+  return out + "]TJ" + (split ? ` ${show.lineMatrix.map(num).join(" ")} Tm` : "");
+}
+function fitShowEdits(page, model, group, scan, strict) {
+  const { entry, show, holes, layout: layout2 } = group;
+  const { tokens, unit } = buildShowTokens(page, entry, show, layout2, holes, scan.measure);
+  const overflows = [];
+  let carry = 0;
+  for (const seg of splitSegments(tokens)) {
+    if (!Array.isArray(seg)) {
+      seg.w -= carry;
+      carry = 0;
       continue;
     }
-    let bucket = match.entry.byShow.get(match.show);
-    if (!bucket) {
-      bucket = { holes: [], usedParts: /* @__PURE__ */ new Set(), post: [] };
-      match.entry.byShow.set(match.show, bucket);
-    }
-    const rightOrigin = item.rightSibling ? item.rightSibling.origin : null;
-    const holePart = findTjHolePart(match.show, item.slots[0], rightOrigin, measure2);
-    if (holePart && !bucket.usedParts.has(holePart)) {
-      bucket.usedParts.add(holePart);
-      bucket.holes.push({ holePart, item });
-    } else {
-      bucket.post.push(item);
+    const fit = fitSegment(seg, model, show, show.textMatrix[5]);
+    if (fit === "overflow" && strict) overflows.push(...seg.filter((t) => t.kind === "item" && t.w > t.w0).map((t) => t.hole.plan));
+    for (const t of seg) {
+      if (t.kind === "item" && fit !== "ok") Object.assign(t, { pinned: true, w: t.w0, track: 0 });
+      if (t.kind === "gap" && fit !== "ok") t.w = t.w0;
+      carry += t.w - t.w0;
     }
   }
-  for (const entry of scanned) {
-    if (!entry.byShow.size) continue;
-    const splices = [];
-    for (const [show, bucket] of entry.byShow) {
-      splices.push(buildShowSplicePiece(entry.latin1, show, bucket.holes, bucket.post));
+  return { tokens, unit, overflows };
+}
+function groupInlineEdits(scan, plans) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const plan of plans) {
+    for (const { entry, show } of plan.src ? inlineShowsAt(scan, plan.src.y) : []) {
+      if (show.fontName !== plan.src.fontName || Math.abs(show.textMatrix[4] - plan.src.tmX) > 0.5) continue;
+      const layout2 = nextOpAllowsSplice(entry.latin1, show.end) ? layoutShow(show, scan.measure) : null;
+      const hole = layout2 && findHole(layout2, plan.src);
+      if (hole && !groups.has(show)) groups.set(show, { entry, show, layout: layout2, holes: [] });
+      if (hole) groups.get(show).holes.push({ ...hole, src: plan.src, plan });
+      break;
     }
-    splices.sort((a, b) => b.start - a.start);
+  }
+  for (const group of groups.values()) {
+    group.holes.sort((x, y) => x.a - y.a);
+    let lastB = -1;
+    group.holes = group.holes.filter((h) => h.a >= lastB ? (lastB = h.b, true) : false);
+    for (const h of group.holes) h.plan.inline = true;
+  }
+  return groups;
+}
+function writeShowSplices(fitted) {
+  const byEntry = /* @__PURE__ */ new Map();
+  for (const { group, tokens, unit } of fitted) {
+    byEntry.set(group.entry, [...byEntry.get(group.entry) || [], { start: group.show.start, end: group.show.end, piece: renderShowTokens(group.show, tokens, unit) }]);
+  }
+  for (const [entry, splices] of byEntry) {
     let next = entry.latin1;
-    for (const sp of splices) {
-      next = next.slice(0, sp.start) + sp.piece + next.slice(sp.end);
-    }
+    for (const sp of splices.sort((x, y) => y.start - x.start)) next = next.slice(0, sp.start) + sp.piece + next.slice(sp.end);
     writeStreamLatin1(entry.streamObj, next);
   }
-  return fallbackOps;
+}
+var LIGATURE_ASCII = { "\uFB00": "ff", "\uFB01": "fi", "\uFB02": "fl", "\uFB03": "ffi", "\uFB04": "ffl" };
+function plainText(text) {
+  return text.replace(/[ﬀ-ﬄ]/g, (ch) => LIGATURE_ASCII[ch]).replace(/\s+/g, " ");
+}
+function joinLineChars(chars) {
+  let text = "";
+  const at = chars.map((ch, i) => {
+    if (i && ch.lineId !== chars[i - 1].lineId) text += " ";
+    text += ch.c;
+    return text.length - ch.c.length;
+  });
+  return { text, at };
+}
+function columnTextParts(model, plan) {
+  const spans = /* @__PURE__ */ new Map();
+  for (const ch of model.chars) {
+    const [x0, x1] = spans.get(ch.lineId) || [Infinity, -Infinity];
+    spans.set(ch.lineId, [Math.min(x0, ch.pdfOrigin[0]), Math.max(x1, ch.pdfOrigin[0])]);
+  }
+  const editSpans = [...new Set(plan.selectedChars.map((ch) => ch.lineId))].map((id) => spans.get(id));
+  const lo = Math.min(...editSpans.map((sp) => sp[0]));
+  const hi = Math.max(...editSpans.map((sp) => sp[1]));
+  const cols = model.chars.filter((ch) => spans.get(ch.lineId)[0] <= hi && spans.get(ch.lineId)[1] >= lo);
+  const { text, at } = joinLineChars(cols);
+  const picked = cols.map((ch, i) => plan.selectedChars.includes(ch) ? i : -1).filter((i) => i >= 0);
+  const last = picked[picked.length - 1];
+  const start = at[picked[0]];
+  const end = at[last] + cols[last].c.length;
+  return [text.slice(0, start), text.slice(start, end), text.slice(end)].map(plainText);
+}
+function uniquePhrases(model, plan) {
+  const pageText = plainText(joinLineChars(model.chars).text);
+  const [before, target, after] = columnTextParts(model, plan);
+  const newText = plainText(rewriteLineText(plan.newText));
+  const left = before.split(/(\s+)/);
+  const right = after.split(/(\s+)/);
+  for (let k = 0; ; k++) {
+    const head = left.slice(Math.max(0, left.length - 2 * k - 1)).join("");
+    const tail = right.slice(0, 2 * k + 1).join("");
+    const phrase = (head + target + tail).trim();
+    if (count(pageText, phrase) === 1) {
+      return { uniqueBefore: phrase, uniqueAfter: (head + newText + tail).replace(/\s+/g, " ").trim() };
+    }
+    if (2 * k + 1 >= left.length && 2 * k + 1 >= right.length) return { uniqueBefore: null, uniqueAfter: null };
+  }
+}
+function emitPagePlans(doc, page, model, plans, cidState, run) {
+  const allSelectedSet = new Set(plans.flatMap((p) => p.selectedChars));
+  const scan = scanPageShows(page);
+  const overflow = /* @__PURE__ */ new Set();
+  const fitted = [...groupInlineEdits(scan, plans).values()].map((group) => {
+    const res = fitShowEdits(page, model, group, scan, run.strict);
+    res.overflows.forEach((p) => overflow.add(p));
+    return { group, ...res };
+  });
+  const legacyOps = (plan) => {
+    const right = findRightSibling(plan.selectedChars, model.chars, allSelectedSet, plan.slots[0]);
+    const ops = emitRewriteEdit(doc, page, plan.slots, plan.newText, cidState, right, plan, run.strict);
+    if (ops === null) overflow.add(plan);
+    return ops || "";
+  };
+  const appended = plans.filter((p) => !p.inline).map(legacyOps).join("");
+  for (const t of fitted.flatMap((f) => f.tokens)) if (t.pinned) t.ops = legacyOps(t.hole.plan);
+  for (const plan of plans.filter((p) => overflow.has(p))) {
+    run.overflows.push({ editId: plan.edit.id ?? null, pageIndex: plan.edit.pageIndex, ...uniquePhrases(model, plan) });
+  }
+  if (run.overflows.length) return;
+  writeShowSplices(fitted);
+  if (appended) appendStream(doc, page, appended);
 }
 function dedupeRewritePlans(pagePlans, model) {
   const claimed = /* @__PURE__ */ new Set();
@@ -3196,7 +3399,7 @@ function dedupeRewritePlans(pagePlans, model) {
   }
   return kept.reverse();
 }
-function applyRewritePage(doc, pageIndex, pageEdits, cidState) {
+function applyRewritePage(doc, pageIndex, pageEdits, cidState, run) {
   const page = doc.loadPage(pageIndex);
   try {
     const model = readRewritePage(page);
@@ -3213,21 +3416,10 @@ function applyRewritePage(doc, pageIndex, pageEdits, cidState) {
     }
     const pagePlans = dedupeRewritePlans(rawPlans, model);
     if (!pagePlans.length) return;
+    const before = scanPageShows(page);
+    for (const plan of pagePlans) plan.src = captureEditSpan(before, plan);
     redactRewritePage(page, pagePlans, model.chars);
-    const allSelectedSet = /* @__PURE__ */ new Set();
-    for (const plan of pagePlans) {
-      for (const ch of plan.selectedChars) allSelectedSet.add(ch);
-    }
-    const emitted = [];
-    for (const plan of pagePlans) {
-      const leftSibling = findLeftSibling(plan.selectedChars, model.chars, allSelectedSet, plan.slots[0]);
-      const rightSibling = findRightSibling(plan.selectedChars, model.chars, allSelectedSet, plan.slots[0]);
-      const ops = emitRewriteEdit(doc, page, plan.slots, plan.newText, cidState, rightSibling, plan);
-      if (ops) emitted.push({ slots: plan.slots, ops, leftSibling, rightSibling });
-    }
-    if (!emitted.length) return;
-    const fallbackOps = spliceRewriteOpsInline(page, emitted);
-    if (fallbackOps) appendStream(doc, page, fallbackOps);
+    emitPagePlans(doc, page, model, pagePlans, cidState, run);
   } finally {
     try {
       page.destroy();
@@ -3246,7 +3438,7 @@ function saveRewriteDoc(doc) {
     }
   }
 }
-async function rewriteExclusive(sourceBytes, edits) {
+async function rewriteExclusive(sourceBytes, edits, options) {
   let doc = null;
   try {
     const bytes = toUint8Array(sourceBytes);
@@ -3254,13 +3446,17 @@ async function rewriteExclusive(sourceBytes, edits) {
     const byPage = groupRewriteEditsByPage(edits, doc.countPages());
     if (!byPage.size) return bytes.slice();
     const cidState = /* @__PURE__ */ new Map();
+    const run = { strict: options?.strictFit === true, overflows: [] };
     for (const [pageIndex, pageEdits] of byPage) {
-      applyRewritePage(doc, pageIndex, pageEdits, cidState);
+      applyRewritePage(doc, pageIndex, pageEdits, cidState, run);
+    }
+    if (run.overflows.length) {
+      throw new BrowserPdfError("edit_overflow", `${run.overflows.length} edit(s) do not fit the source line`, { overflows: run.overflows });
     }
     finalizeCidFonts(doc, cidState);
     return saveRewriteDoc(doc);
   } catch (error2) {
-    if (error2 instanceof BrowserPdfError && error2.code === "engine_unavailable") throw error2;
+    if (error2 instanceof BrowserPdfError && ["engine_unavailable", "edit_overflow"].includes(error2.code)) throw error2;
     throw unavailableError(error2);
   } finally {
     try {
@@ -3269,8 +3465,8 @@ async function rewriteExclusive(sourceBytes, edits) {
     }
   }
 }
-async function rewrite(sourceBytes, edits) {
-  return exclusive(() => rewriteExclusive(sourceBytes, edits));
+async function rewrite(sourceBytes, edits, options = {}) {
+  return exclusive(() => rewriteExclusive(sourceBytes, edits, options));
 }
 globalThis.FalsifyBrowserPdf = { prepare, rewrite, warm, ENGINE, LIMITS, COORDINATE_SPACE, COORDINATES, BrowserPdfError };
 export {

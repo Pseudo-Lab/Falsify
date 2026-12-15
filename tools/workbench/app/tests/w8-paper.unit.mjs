@@ -266,6 +266,7 @@ function createFakeEnv(opts = {}) {
     pageEdit,
     blindPdf: opts.blindPdf === undefined ? blindPdf : opts.blindPdf,
     browserPdf: opts.browserPdf === undefined ? browserPdf : opts.browserPdf,
+    paragraphPdf: opts.paragraphPdf,
     storage,
     sourceBlobs,
     now: opts.now || (() => Date.now()),
@@ -723,4 +724,145 @@ test('a find spanning two lines exports cleanly; a line break in replace is draw
   assert.match(spanned, /0\.42 remains fixed/);
   const broken = await exportText([findWordFractionRect(bytes, 0, 'stays clear')], 'stays clear', 'goes\nunclear');
   assert.match(broken, /goes unclear/, 'the requested line break became a space');
+});
+
+
+// Stub engines for the inline/paragraph routing contract (Track A's strictFit rewrite is not merged here).
+const appendTag = (bytes, tag) => new Uint8Array([...bytes, ...new TextEncoder().encode('\n%' + tag + '\n')]);
+function routingEngines({overflows = [], verification = {status: 'applied'}, prepareError = null} = {}) {
+  const rewrites = [];
+  const prepares = [];
+  const browserPdf = {
+    warm: async () => true,
+    async rewrite(bytes, edits, options) {
+      rewrites.push(JSON.parse(JSON.stringify({ids: edits.map(e => e.source), options})));
+      const pending = overflows.shift();
+      if (pending) {
+        throw Object.assign(new Error('overflow'), {code: 'edit_overflow', details: {overflows: pending(edits)}});
+      }
+      return appendTag(bytes, 'inline-' + rewrites.length);
+    },
+  };
+  const paragraphPdf = {
+    async prepare(req) {
+      const bytes = new Uint8Array(await req.file.arrayBuffer());
+      prepares.push({bytes, fileHash: req.fileHash, edits: JSON.parse(JSON.stringify(req.edits))});
+      if (prepareError) throw prepareError;
+      return {file: new File([appendTag(bytes, 'para')], 'out.pdf'), verification};
+    },
+  };
+  return {browserPdf, paragraphPdf, rewrites, prepares};
+}
+async function routedEnv(engines, edits) {
+  const env = createFakeEnv({browserPdf: engines.browserPdf, paragraphPdf: engines.paragraphPdf});
+  await env.adapter.open(new File([makeSyntheticPdf({pages: 1})], 'route.pdf', {type: 'application/pdf'}));
+  for (const e of edits) env.boothEdits.add({pageIndex: 0, ...e});
+  return env;
+}
+const routeRect = i => ({x: 0.1, y: 0.05 + i * 0.08, w: 0.2, h: 0.02});
+
+test('tap/find/myai edits that fit go through rewrite(strictFit) only; FalsifyParagraphPdf is not called', async () => {
+  const engines = routingEngines();
+  const env = await routedEnv(engines, [
+    {rects: [routeRect(0)], originalText: '0.85', newText: '0.19', source: 'tap'},
+    {rects: [routeRect(1)], originalText: 'Beta', newText: 'Gamma', source: 'find'},
+    {rects: [routeRect(2)], originalText: 'clear', newText: 'plain', source: 'myai'},
+  ]);
+  const art = await env.adapter.artifact();
+  assert.equal(engines.rewrites.length, 1);
+  assert.deepEqual(engines.rewrites[0].options, {strictFit: true});
+  assert.equal(engines.prepares.length, 0);
+  assert.equal(art.editCount, 3);
+  env.adapter.dispose();
+});
+
+test('edit_overflow edits move to paragraph reflow on top of the inline result bytes', async () => {
+  const engines = routingEngines({overflows: [
+    edits => [
+      {editId: edits.find(e => e.source === 'tap').id, pageIndex: 0, uniqueBefore: 'score 0.85 stays', uniqueAfter: 'score 0.19 stays'},
+      {editId: edits.find(e => e.source === 'find').id, pageIndex: 0},
+    ],
+  ]});
+  const env = await routedEnv(engines, [
+    {rects: [routeRect(0)], originalText: '0.85', newText: '0.19', source: 'tap'},
+    {rects: [routeRect(1)], originalText: 'e\ufb03cient', newText: '', source: 'find'},
+    {rects: [routeRect(2)], originalText: 'Alpha', newText: 'Omega', source: 'myai'},
+    {rects: [routeRect(3)], originalText: 'stays', newText: 'is', source: 'paragraph', contextBefore: 'Alpha score 0.85 ', contextAfter: ' clear'},
+    {rects: [routeRect(4)], originalText: 'whole \ufb01gure line', newText: '', source: 'paragraph', contextBefore: '', contextAfter: ''},
+  ]);
+  const art = await env.adapter.artifact();
+  assert.deepEqual(engines.rewrites.map(r => r.ids), [['tap', 'find', 'myai'], ['myai']], 'second strictFit pass has only the edits that fit');
+  assert.equal(engines.prepares.length, 1);
+  const prep = engines.prepares[0];
+  assert.match(new TextDecoder().decode(prep.bytes.slice(-12)), /%inline-2/, 'paragraph reflow starts from the inline result');
+  assert.equal(prep.fileHash, sha256(prep.bytes), 'fileHash is recomputed for the inline result');
+  const bySource = Object.fromEntries(env.boothEdits.list().map(e => [e.id, e.source]));
+  const byId = Object.fromEntries(prep.edits.map(e => [bySource[e.id], e]));
+  assert.deepEqual(Object.keys(byId.tap).sort(), ['after', 'before', 'id', 'pageIndex']);
+  assert.equal(byId.tap.before, 'score 0.85 stays');
+  assert.equal(byId.tap.after, 'score 0.19 stays');
+  assert.equal(byId.find.before, 'efficient', 'ligatures spelled out');
+  assert.equal(byId.find.after, '', 'an overflowed delete stays a delete');
+  const paras = prep.edits.filter(e => bySource[e.id] === 'paragraph');
+  assert.deepEqual(paras.map(p => [p.before, p.after]), [
+    ['Omega score 0.85 stays clear', 'Omega score 0.85 is clear'],
+    ['whole figure line', ''],
+  ], 'applied inline edit rewrites the paragraph context; empty paragraph delete kept');
+  assert.equal(engines.rewrites.length, 2);
+  assert.equal(art.edits.find(e => e.source === 'paragraph').contextBefore, 'Alpha score 0.85 ');
+  env.adapter.dispose();
+});
+
+test('paragraph reflow verification blocks failures but passes warnings and unverified citation links', async () => {
+  const link = {code: 'paragraph_link_unverified', status: 'failed'};
+  const cases = [
+    [{status: 'applied'}, true],
+    [{status: 'warning', warnings: [{code: 'tight_fit'}]}, true],
+    [{status: 'failed', report: {selfCheck: {status: 'failed', failures: [link]}}}, true],
+    [{status: 'failed', checks: [link, {code: 'ok', status: 'passed'}]}, true],
+    [{status: 'failed', report: {selfCheck: {status: 'failed', failures: [link, {code: 'glyph_overlap'}]}}}, false],
+    [{status: 'failed', checks: [{code: 'document_flow_mismatch', status: 'failed'}]}, false],
+    [{status: 'failed'}, false],
+    [{status: 'applied', report: {selfCheck: {status: 'error'}}}, false],
+    [{status: 'applied', edits: [{id: 'x', status: 'applied'}, {id: 'y', status: 'failed'}]}, false],
+  ];
+  for (const [verification, ok] of cases) {
+    const engines = routingEngines({verification});
+    const env = await routedEnv(engines, [
+      {rects: [routeRect(0)], originalText: 'stays', newText: 'is', source: 'paragraph', contextBefore: '', contextAfter: ''},
+    ]);
+    if (ok) assert.equal((await env.adapter.artifact()).editCount, 1, JSON.stringify(verification));
+    else await assert.rejects(env.adapter.artifact(), err => err.code === 'edit_reflow_failed', JSON.stringify(verification));
+    env.adapter.dispose();
+  }
+});
+
+test('paragraph reflow errors: aborted and source_changed keep their code, anything else is edit_reflow_failed', async () => {
+  for (const [code, expected] of [['aborted', 'aborted'], ['source_changed', 'source_changed'], ['MATCH_FAILED', 'edit_reflow_failed']]) {
+    const engines = routingEngines({prepareError: Object.assign(new Error(code), {code})});
+    const env = await routedEnv(engines, [
+      {rects: [routeRect(0)], originalText: 'stays', newText: 'is', source: 'paragraph', contextBefore: '', contextAfter: ''},
+    ]);
+    await assert.rejects(env.adapter.artifact(), err => err.code === expected, code);
+    env.adapter.dispose();
+  }
+});
+
+test('changing a paragraph contextBefore/contextAfter changes the spec key and rebuilds the PDF', async () => {
+  const engines = routingEngines();
+  const para = {rects: [routeRect(0)], originalText: 'stays', newText: 'is', source: 'paragraph', contextBefore: 'score ', contextAfter: ''};
+  const env = await routedEnv(engines, [para]);
+  await env.adapter.artifact();
+  env.boothEdits.remove(env.boothEdits.list()[0].id);
+  env.boothEdits.add({pageIndex: 0, ...para});
+  await env.adapter.artifact();
+  assert.equal(engines.prepares.length, 1, 'same edit and context reuses the artifact');
+  env.boothEdits.add({pageIndex: 0, ...para, contextBefore: '0.85 score '});
+  await env.adapter.artifact();
+  assert.equal(engines.prepares.length, 2);
+  assert.equal(engines.prepares[1].edits[0].before, '0.85 score stays');
+  env.boothEdits.add({pageIndex: 0, ...para, contextBefore: '0.85 score ', contextAfter: ' clear'});
+  await env.adapter.artifact();
+  assert.equal(engines.prepares.length, 3);
+  env.adapter.dispose();
 });

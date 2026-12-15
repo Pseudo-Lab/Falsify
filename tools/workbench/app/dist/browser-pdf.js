@@ -32,7 +32,7 @@
     var message = cause && cause.message ? String(cause.message) : 'PDF 엔진을 불러오지 못했습니다.';
     var error = new Error(message);
     error.name = 'BrowserPdfError';
-    error.code = 'engine_unavailable';
+    error.code = cause && cause.code === 'edit_overflow' ? 'edit_overflow' : 'engine_unavailable';
     error.details = cause && cause.details || {};
     return error;
   }
@@ -117,7 +117,7 @@
         return Promise.resolve(false);
       }
     },
-    rewrite: function (sourceBytes, edits) {
+    rewrite: function (sourceBytes, edits, options) {
       if (!current || typeof Worker !== 'function') return Promise.reject(unavailableError(new Error('FalsifyBrowserPdf 로더는 script URL과 Worker가 필요합니다.')));
       var id = nextId++;
       return new Promise(function (resolve, reject) {
@@ -147,6 +147,7 @@
                   id: id,
                   op: 'rewrite',
                   edits: edits,
+                  options: options || {},
                   bytes: buffer,
                 }, [buffer]);
               } catch (error) {

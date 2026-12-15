@@ -3244,6 +3244,14 @@ __export(quality_exports, {
   restoreSourceOrder: () => restoreSourceOrder,
   validContinuationStyle: () => validContinuationStyle
 });
+function applyDiscretionaryMatch(row, s, expectedText, outputText, pageIndex, warnings) {
+  if (row.text_equal) return;
+  const words = sourceDiscretionaryWords(s.text);
+  if (!words.size || stripDiscretionary(expectedText, words) !== stripDiscretionary(normStr(outputText), words)) return;
+  row.text_equal = true;
+  row.discretionary_hyphen_normalized = true;
+  warnings.push({ code: "discretionary_hyphen_normalized", pageIndex, severity: "warning", detail: "Only source-proven discretionary line-break hyphens differ" });
+}
 function ensurePage(engine, pageIndex) {
   if (!engine.page || engine.pageIndex !== pageIndex) engine.loadPage(pageIndex);
 }
@@ -4323,6 +4331,7 @@ async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, edits, o
           row.stationary_glyph_order_normalized = true;
           warnings.push({ code: "stationary_glyph_order_normalized", pageIndex: i, severity: "warning" });
         }
+        applyDiscretionaryMatch(row, s, exp.text, o.text, i, warnings);
         if (!row.text_equal) {
           const spatial = compareSourceGeometry(s, o, pageEdits, { expectedPageText });
           const counts = (evidence) => evidence && {
@@ -4820,8 +4829,8 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
     failures.push({ code: "expected_text_uncomputable", pageIndex: i, id: exp.id, reason: exp.reason });
   } else {
     row.text_equal = exp.text === got;
-    const sourceWords = new Set([...flowText(s, flowHi).matchAll(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu)].map((m2) => m2[1] + m2[2]));
-    const expectedTypography = exp.text.replace(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu, (raw, left, right) => sourceWords.has(left + right) ? left + right : raw);
+    const sourceWords = sourceDiscretionaryWords(flowText(s, flowHi));
+    const expectedTypography = stripDiscretionary(exp.text, sourceWords);
     if (!row.text_equal) {
       const actual = [selected(o, flowHi), ...conts.map((g) => selected(g, hi))].flatMap((part, k) => k ? [{ u: 32, generated: true }, ...part] : part);
       const raw = actual.map((c) => String.fromCharCode(c.u)).join("");
@@ -4884,7 +4893,7 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
   const oe = extents(o);
   if (se && oe && (oe.right > se.right + TOL || oe.left < se.left - TOL)) failures.push({ code: "text_outside_source_columns", pageIndex: i });
 }
-var TOL, EDGE_BAND, OBJ_TEXT2, normStr, paraText, bottomOf, median2, STYLE_FNS, sameStyles, inBoxes, sameGlyphs, digest2, textOf2, samePlace;
+var TOL, EDGE_BAND, OBJ_TEXT2, normStr, DISCRETIONARY_RE, sourceDiscretionaryWords, stripDiscretionary, paraText, bottomOf, median2, STYLE_FNS, sameStyles, inBoxes, sameGlyphs, digest2, textOf2, samePlace;
 var init_quality = __esm({
   "src/paragraph-vendor/quality.mjs"() {
     init_paragraph_pdf_crypto();
@@ -4898,6 +4907,9 @@ var init_quality = __esm({
     EDGE_BAND = 0.1;
     OBJ_TEXT2 = 1;
     normStr = (s) => String(s).replace(/\s+/g, " ").trim();
+    DISCRETIONARY_RE = /([\p{L}]+)\u0002\s*([\p{L}]+)/gu;
+    sourceDiscretionaryWords = (text3) => new Set([...text3.matchAll(DISCRETIONARY_RE)].map((m) => m[1] + m[2]));
+    stripDiscretionary = (text3, words) => words.size ? text3.replace(DISCRETIONARY_RE, (raw, left, right) => words.has(left + right) ? left + right : raw) : text3;
     paraText = (p) => (p.runs || []).map((r) => r.text || "").join("");
     bottomOf = (b) => b.top - b.h;
     median2 = (xs) => {
@@ -7499,7 +7511,7 @@ var overlay_default = {
   branch: "main",
   repository: "https://github.com/Shinick-Han/falsify-pdf-editor",
   patch: "patches/paragraph-flow-overlay.patch",
-  patchSha256: "0f170f578391e868b39f54cf02fc4e313325cefc1adb8ec84a7a9b9faf95b845"
+  patchSha256: "51538ff98075854928536815fae206ef075d3cb924c0921e735252acbced3d9b"
 };
 
 // src/paragraph-pdf-runtime.mjs
@@ -7511,7 +7523,7 @@ var RUNTIME = Object.freeze({
   moduleCommit: "cd4ba2cdd68ae7e51198f615bd4ac6130206b162",
   moduleOverlayCommit: overlay_default.commit,
   jsSha256: "cbef240d8893fd9624c08eadbb1ffb405a583c96878d6a14d11d8e9816c0832b",
-  wasmSha256: "7674fe4cce4a8e15d702b02988610891693ac68f6121b4621e237949736778cb",
+  wasmSha256: "4345d87aabe33929afd914931fffc12794a42decd1dbdb24eb5de22397dff889",
   sourceBuildVerified: false,
   trust: "locally-supplied-hash-verified-artifacts"
 });
@@ -9504,6 +9516,7 @@ function commitNumericMarker(engine, para, before, after, scope = null) {
   engine._spliceOk = false;
   return { status: "source_numeric_marker", objects: handles.length };
 }
+var invalidWordHost = (full, old) => full.indexOf(old) !== full.lastIndexOf(old) || /[\r\n]/.test(full) || full.split(/\s+/).filter((t) => t === old).length !== 1;
 function commitSourceWord(engine, para, before, after) {
   let first = 0, last = 0;
   while (first < Math.min(before.length, after.length) && before[first] === after[first]) first++;
@@ -9537,7 +9550,7 @@ function commitSourceWord(engine, para, before, after) {
   }
   if (hits2.length !== 1) return null;
   const { h } = hits2[0], full = chars.filter((c) => c.h === h).map((c) => c.ch).join("");
-  if (full.indexOf(old) !== full.lastIndexOf(old) || /[\r\n]/.test(full)) return null;
+  if (invalidWordHost(full, old)) return null;
   const bounds = engine.objectBounds(h);
   if (!bounds || ![bounds.x, bounds.y, bounds.w, bounds.h].every(Number.isFinite) || bounds.h <= 0) return null;
   const objects = [];

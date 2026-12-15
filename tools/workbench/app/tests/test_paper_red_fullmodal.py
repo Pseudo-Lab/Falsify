@@ -372,19 +372,30 @@ class FullModalRedMcpTests(unittest.TestCase):
         spans = list_pdf_text_spans(raw, page_index=0, query='AUC = 0.94')['spans']
         self.assertEqual(len(spans), 1)
 
+        with self.assertRaises(SpanMutationError) as overflow_ctx:
+            mutate_pdf_text_spans(raw, [{
+                'id': 'scale-overflow',
+                'kind': 'text-span',
+                'pageIndex': 0,
+                'before': 'p = 0.04',
+                'after': 'p = 0.0412',
+                'occurrence': 0,
+            }])
+        self.assertEqual(overflow_ctx.exception.code, 'text_span_no_room')
+
         mutated = mutate_pdf_text_spans(raw, [{
             'id': 'scale-1',
             'kind': 'text-span',
             'pageIndex': 0,
-            'before': 'p = 0.04',
-            'after': 'p = 0.0412',
+            'before': 'cohort',
+            'after': 'groups',
             'occurrence': 0,
         }])
         self.assertEqual(mutated['schema'], TEXT_SPAN_SCHEMA)
         self.assertEqual(mutated['appliedCount'], 1)
         ch = mutated['changes'][0]
         self.assertLessEqual(ch['fontSize'], ch['originalFontSize'])
-        self.assertGreaterEqual(ch['fontSize'], max(5.5, ch['originalFontSize'] * 0.78))
+        self.assertGreaterEqual(ch['fontSize'], max(5.5, ch['originalFontSize'] * 0.94))
         audit = audit_pdf_stealth(raw, mutated['pdfBytes'], modified_regions=mutated['modifiedRegions'])
         self.assertNotEqual(audit['status'], 'detectable_artifact')
         self.assertTrue(audit['checks']['exteriorPixelsPreserved'])

@@ -347,17 +347,18 @@ def _max_line_width(page, page_lines, rect: pymupdf.Rect, matched_line: dict | N
         for ln in page_lines for sp in ln['spans']
         if abs((sp['bbox'][1] + sp['bbox'][3]) / 2.0 - rect_cy) <= tol and sp['bbox'][0] >= rect.x1 - 1.5
     ]
-    right_neighbors.extend(
-        w[0] for w in page.get_text('words')
-        if abs((w[1] + w[3]) / 2.0 - rect_cy) <= tol and w[0] >= rect.x1 - 1.0
-    )
-    if right_neighbors:
-        return max(rect.width, min(right_neighbors) - rect.x0 - max(1.2, orig_size * 0.18))
+    line_words = [w for w in page.get_text('words') if abs((w[1] + w[3]) / 2.0 - rect_cy) <= tol]
+    if any(w[0] < rect.x1 - 0.5 and w[2] > rect.x1 + 0.5 for w in line_words):
+        return rect.width
+    right_neighbors.extend(w[0] for w in line_words if w[0] >= rect.x1 - 1.0)
     page_w = float(page.rect.width)
     col = matched_line.get('column', 'full') if matched_line else 'full'
-    col_right = page_w * 0.48 if col == 'left' else page_w - 36.0
+    has_right = any(ln.get('column') == 'right' for ln in page_lines)
+    col_right = page_w * 0.48 if col == 'left' and has_right else page_w - 36.0
+    if right_neighbors:
+        return max(rect.width, min(col_right, min(right_neighbors) - max(1.2, orig_size * 0.18)) - rect.x0)
     blk_right = matched_line['blockBbox'][2] if matched_line else rect.x1
-    return max(rect.width, min(col_right, max(blk_right + 24.0, rect.x1 + 36.0)) - rect.x0)
+    return max(rect.width, min(col_right, blk_right) - rect.x0)
 
 
 def _orig_words(page, rect: pymupdf.Rect) -> list:
@@ -413,7 +414,7 @@ def _fit_word_layout(font_metrics, words, orig_words: list, orig_size: float,
     """Largest font size that fits the budget, preferring the original word x positions."""
     if not words:
         return orig_size, True, []
-    min_size = min(orig_size, max(5.5, orig_size * 0.78))
+    min_size = min(orig_size, max(5.5, orig_size * 0.94))
     keep_modes = (True, False) if len(words) == len(orig_words) else (False,)
     limit = rect.x0 + max_width
     keep, positions = _fit_mode(font_metrics, words, orig_words, orig_size, orig_size, rect, keep_modes, limit)
@@ -479,7 +480,7 @@ def _plan_page_text_op(doc, page, page_lines: list[dict], op: dict, font_idx: in
             ),
         })
     origin_y = float(span['origin'][1]) if span.get('origin') else float(rect.y1 - max(1.0, fitted_size * 0.2))
-    mod_x1 = max(rect.x1, rect.x0 + _layout_end_x(font_metrics, positions, fitted_size))
+    mod_x1 = max(rect.x1, _layout_end_x(font_metrics, positions, fitted_size))
     return {
         'op': op,
         'rect': rect,
@@ -593,26 +594,37 @@ def _preserve_patch(op: dict, rect) -> dict:
     }
 
 
-def _try_inplace(raw: bytes, items: list[dict]) -> tuple[bytes, set, dict]:
-    """Rewrite the original text operators in place; returns (bytes, applied ids, failure reasons).
+def _try_inplace(raw: bytes, items: list[dict]) -> tuple[bytes, set, dict, list]:
+    """Rewrite the original text operators in place; returns (bytes, applied ids, failure reasons, moved regions).
 
     The whole batch is attempted first because preserve verifies every edited page; a patch that
-    cannot be proved is then retried alone so the rest keep their traceless route.
+    cannot be proved is then retried alone so the rest keep their traceless route. Moved regions
+    are the line areas whose unselected glyphs moved along their baseline.
     """
     patches = [_preserve_patch(item['op'], item['rect']) for item in items]
     try:
-        out_bytes, _verification = preserve.export_pdf(raw, patches)
-        return out_bytes, {item['op']['id'] for item in items}, {}
+        out_bytes, verification = preserve.export_pdf(raw, patches)
+        return out_bytes, {item['op']['id'] for item in items}, {}, verification.get('movedRegions', [])
     except ValueError:
         pass
-    current, applied, failures = raw, set(), {}
+    current, applied, failures, moved = raw, set(), {}, []
     for item in items:
         try:
-            current, _verification = preserve.export_pdf(current, [_preserve_patch(item['op'], item['rect'])])
+            current, verification = preserve.export_pdf(current, [_preserve_patch(item['op'], item['rect'])])
             applied.add(item['op']['id'])
+            moved += verification.get('movedRegions', [])
         except ValueError as exc:
             failures[item['op']['id']] = str(exc)[:240]
-    return current, applied, failures
+    return current, applied, failures, moved
+
+
+def _with_moved(region: dict, moved: list) -> dict:
+    """A change region grown by the moved-line areas it touches (their glyphs changed position too)."""
+    box = pymupdf.Rect(region['bbox'])
+    for other in moved:
+        if other['pageIndex'] == region['pageIndex'] and box.intersects(other['bbox']):
+            box |= pymupdf.Rect(other['bbox'])
+    return {'pageIndex': region['pageIndex'], 'bbox': [round(v, 2) for v in box]}
 
 
 def _inplace_record(out_doc, op: dict, rect) -> dict:
@@ -716,7 +728,7 @@ def mutate_pdf_text_spans(pdf_bytes: bytes, operations: list[dict], allow_trace:
         validated = [_validate_text_op(op, len(doc), i) for i, op in enumerate(operations)]
         rects = _plan_rects(doc, validated)
     items = [{'op': op, 'rect': rects[op['id']]} for op in validated]
-    out_bytes, applied, failures = _try_inplace(raw, items)
+    out_bytes, applied, failures, moved = _try_inplace(raw, items)
     fallback = [op for op in validated if op['id'] not in applied]
     fallback_changes = []
     if fallback:
@@ -725,7 +737,7 @@ def mutate_pdf_text_spans(pdf_bytes: bytes, operations: list[dict], allow_trace:
         by_id = {change['id']: change for change in fallback_changes}
         changes = [_inplace_record(out_doc, item['op'], item['rect']) if item['op']['id'] in applied
                    else by_id[item['op']['id']] for item in items]
-    regions = [{'pageIndex': change['pageIndex'], 'bbox': change['bbox']} for change in changes]
+    regions = [_with_moved({'pageIndex': change['pageIndex'], 'bbox': change['bbox']}, moved) for change in changes]
     trace = _trace_report(raw, out_bytes, regions, failures)
     if not allow_trace and (trace['appendInsertOps'] or not trace['readingOrderOk']
             or not trace['fontInventoryPreserved']):

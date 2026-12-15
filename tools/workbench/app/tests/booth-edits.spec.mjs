@@ -147,3 +147,19 @@ test('clear and restore start a fresh history', () => {
   assert.equal(s.undo(), false);
   assert.equal(s.list().length, 1);
 });
+
+test('paragraph contextBefore/contextAfter survive add, update and restore, empty strings included', () => {
+  const s = load();
+  const a = s.add({pageIndex: 2, rects: [R(0.1, 0.5)], originalText: 'good', newText: '', source: 'paragraph', contextBefore: '', contextAfter: ' and'});
+  assert.equal(a.contextBefore, '');
+  assert.equal(a.contextAfter, ' and');
+  s.update(a.id, 'great');
+  assert.deepEqual({...s.list()[0]}.contextAfter, ' and');
+  const t = load();
+  const [restored] = t.restore(s.serialize());
+  assert.equal(restored.contextBefore, '');
+  assert.equal(restored.contextAfter, ' and');
+  assert.equal(restored.newText, 'great');
+  const tap = s.add({pageIndex: 3, rects: [R(0.1, 0.5)], originalText: '1', newText: '2', contextBefore: 7});
+  assert.equal('contextBefore' in tap, false, 'only strings are kept');
+});

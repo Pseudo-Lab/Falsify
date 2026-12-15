@@ -1,0 +1,174 @@
+--- a/packages/pdfium/build/code/editcore/layout.cpp
++++ b/packages/pdfium/build/code/editcore/layout.cpp
+@@ -1786,11 +1786,25 @@
+                     // after a kept glyph that carries the gap folded in. Only
+                     // between words: leading (indent) spaces keep the font.
+                     const bool naturalOk = cp == u' ' && naturalSpace[ri] > 0.0f;
+-                    const float base =
++                    float base =
+                         (ov >= 0 && (!anyEdited || atomicNbr ||
+                                      layoutRuns[ri].textUnchanged))
+                             ? ov
+                             : naturalOk ? naturalSpace[ri] : -1.0f;
++                    // A source gap folded into the glyph before the space
++                    // leaves that glyph: a kept space carries it (the total
++                    // is the same, a line-end space drops it once), an
++                    // edited space has its own width.
++                    if ((base == 0.0f || ov < 0.0f) && !tokens.empty() &&
++                        tokens.back().kind == Token::Word &&
++                        !tokens.back().advs.empty() && tokens.back().advs.back() > 0.0f) {
++                        Token& w = tokens.back();
++                        const float own = advanceOf(w.chars.back().second, w.chars.back().first);
++                        if (w.advs.back() > own) {
++                            if (base == 0.0f) base = w.advs.back() - own;
++                            w.advs.back() = own;
++                        }
++                    }
+                     bool afterWord = false;
+                     for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
+                         if (it->kind == Token::Space) continue;
+@@ -2450,8 +2464,30 @@
+         }
+         const float segL = ln.segL;
+         const float segR = ln.segR < 0 ? p.width : ln.segR;
++        float naturalWidth = ln.naturalWidth;
++        bool rebased = false;
++        // A justified line that does not already fill its width (an edit
++        // re-broke it) gives every gap between words one base, the narrowest
++        // of them, so kept gaps carry no source stretch and it justifies evenly.
++        if (p.fmt.align == 3 && !ln.endsHard &&
++            std::abs(segR - std::max(segL, lineIndent) - naturalWidth) > 0.05f) {
++            std::vector<Token*> gaps;
++            bool sawWord = false;
++            for (const Token* t : ln.tokens) {
++                if (t->kind == Token::Word) sawWord = true;
++                else if (t->kind == Token::Space && sawWord) gaps.push_back(const_cast<Token*>(t));
++            }
++            float base = 0;
++            for (size_t i = 0; i < gaps.size(); i++)
++                base = i ? std::min(base, gaps[i]->width) : gaps[i]->width;
++            for (Token* t : gaps) {
++                naturalWidth += base - t->width;
++                t->width = base;
++            }
++            rebased = true;
++        }
+         const float leftover =
+-            (segR - std::max(segL, lineIndent)) - ln.naturalWidth;
++            (segR - std::max(segL, lineIndent)) - naturalWidth;
+         switch (p.fmt.align) {
+             case 1:
+                 startX = p.x + segL + ((segR - segL) - ln.naturalWidth) / 2;
+@@ -2459,7 +2495,8 @@
+             case 2: startX = p.x + segR - ln.naturalWidth; break;
+             case 3:
+                 startX = p.x + std::max(segL, lineIndent);
+-                if (!ln.endsHard && gapCount > 0 && leftover > 0) {
++                // A re-broken line also takes in the wrap slack it overran.
++                if (!ln.endsHard && gapCount > 0 && (leftover > 0 || rebased)) {
+                     justifyExtra = leftover / static_cast<float>(gapCount);
+                 }
+                 break;
+@@ -2847,7 +2884,26 @@
+                         if (canTakeOrig) {
+                             const size_t room = sg.text.size() - ti;
+                             const size_t maxLen = std::min(maxClusterLen, room);
+-                            for (size_t len = 1; len <= maxLen; len++) {
++                            // A kept source ligature advances on its first
++                            // unit only: emit it whole as its source code.
++                            auto xAt = [&](size_t k) {
++                                return k == 0 ? 0.0f
++                                       : k <= sg.positions.size() ? sg.positions[k - 1]
++                                                                  : sg.width;
++                            };
++                            size_t lig = 1;
++                            while (havePos && lig < maxLen &&
++                                   std::abs(xAt(ti + lig + 1) - xAt(ti + lig)) < 1e-4f)
++                                lig++;
++                            const uint32_t whole =
++                                lig > 1 ? lookupOrigCluster(rr.font, sg.text.substr(ti, lig))
++                                        : 0xFFFFFFFFu;
++                            if (whole != 0xFFFFFFFFu) {
++                                codes.push_back(whole);
++                                if (ti > 0) clusterPos.push_back(sg.positions[ti - 1]);
++                                took = lig;
++                            }
++                            for (size_t len = 1; !took && len <= maxLen; len++) {
+                                 const uint32_t orig = lookupOrigCluster(
+                                     rr.font, sg.text.substr(ti, len));
+                                 if (orig != 0xFFFFFFFFu) {
+--- a/packages/pdfium/build/code/editcore/model.cpp
++++ b/packages/pdfium/build/code/editcore/model.cpp
+@@ -1267,6 +1267,7 @@
+     std::map<FPDF_PAGEOBJECT, size_t> objCursor;
+     std::set<FPDF_PAGEOBJECT> objCodesBad;
+     std::map<FPDF_PAGEOBJECT, std::vector<uint32_t>> objUnitCode;
++    std::map<FPDF_PAGEOBJECT, std::vector<int>> objChars;
+     auto unitCodesFor =
+         [&](FPDF_PAGEOBJECT o) -> const std::vector<uint32_t>& {
+         auto it = objUnitCode.find(o);
+@@ -1292,9 +1293,36 @@
+                     for (size_t k = 0; k < units; k++)
+                         if (wbuf[k] != u' ') at.push_back(k);
+                     out.assign(units, kNoCode);
+-                    if (at.size() == codes.size())
++                    if (at.size() == codes.size()) {
+                         for (size_t k = 0; k < codes.size(); k++)
+                             out[at[k]] = codes[k];
++                    } else if (at.size() > codes.size()) {
++                        // A ligature glyph (one code) extracts as adjacent
++                        // units at one origin: the first takes the code, the
++                        // others continue it. The units are the object's
++                        // text-page chars in page order.
++                        if (objChars.empty())
++                            for (int c = 0; c < charCount; c++)
++                                objChars[FPDFText_GetTextObject(tp, c)].push_back(c);
++                        const std::vector<int>& ch = objChars[o];
++                        size_t n = 0;
++                        double px = 0, py = 0;
++                        for (size_t k = 0; ch.size() == units && k < at.size(); k++) {
++                            double x = 0, y = 0;
++                            if (!FPDFText_GetCharOrigin(tp, ch[at[k]], &x, &y)) break;
++                            if (n && at[k] == at[k - 1] + 1 &&
++                                std::abs(x - px) < 0.01 && std::abs(y - py) < 0.01)
++                                out[at[k]] = kEcContCode;
++                            else if (n < codes.size())
++                                out[at[k]] = codes[n++];
++                            else
++                                break;
++                            px = x;
++                            py = y;
++                        }
++                        if (n != codes.size() || out[at.back()] == kNoCode)
++                            out.assign(units, kNoCode);
++                    }
+                 }
+             }
+         }
+@@ -1871,10 +1899,24 @@
+                     }
+                     cs--;
+                 }
+-                if (ligature && current.lastRealUnit > cs)
++                // A ligature whose codes bind it to one source glyph keeps
++                // that glyph's advance on its first unit; the units after it
++                // advance by nothing. Otherwise its units are measured.
++                bool bound = ligature && current.lastRealUnit > cs &&
++                             current.codes.size() > current.lastRealUnit &&
++                             current.codes[cs] != kNoCode &&
++                             current.codes[cs] != kEcContCode;
++                for (size_t k = cs + 1; bound && k <= current.lastRealUnit; k++)
++                    bound = current.codes[k] == kEcContCode;
++                if (bound) {
++                    current.adv[cs] = d;
++                    for (size_t k = cs + 1; k <= current.lastRealUnit; k++)
++                        current.adv[k] = 0.0f;
++                } else if (ligature && current.lastRealUnit > cs) {
+                     current.adv[current.lastRealUnit] = -1.0f;
+-                else
++                } else {
+                     current.adv[current.lastRealUnit] = d;
++                }
+             }
+ 
+             current.pairCount++;

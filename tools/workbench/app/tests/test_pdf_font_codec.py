@@ -201,5 +201,25 @@ class ParserTests(unittest.TestCase):
                 b'2 beginbfchar\n<0010> <0041>\n<0010> <0042>\nendbfchar', b'1 begincidrange\n<0000> <00ff> 0\nendcidrange']:
             with self.assertRaises(ValueError): parse_to_unicode(head + body, 2)
 
+class SimpleEncodingTests(unittest.TestCase):
+    def test_differences_without_base_encoding_or_tounicode(self):
+        import pymupdf as fitz
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_pdf_glyph_mapping import differences_pdf
+        from pdf_font_codec import simple_encoding_table
+        doc = fitz.open('pdf', differences_pdf())
+        xref = doc[0].get_fonts(full=True)[0][0]
+        self.assertEqual(doc.xref_get_key(xref, 'ToUnicode')[0], 'null')
+        table = simple_encoding_table(doc, xref)
+        self.assertEqual((table[1], table[2], table[ord('%')], table[ord('7')], table[ord('T')]), ('\ufb01', '\ufb02', '%', '7', 'T'))
+        self.assertNotIn(3, table)  # /uniGARBAGE is not a glyph name this codec knows: the code is dropped
+        self.assertNotIn(ord('A'), table)  # no /BaseEncoding: codes outside /Differences stay unmapped
+        doc.xref_set_key(xref, 'Encoding', '<</BaseEncoding/WinAnsiEncoding/Differences[65/Lslash/eacute/bogus]>>')
+        table = simple_encoding_table(doc, xref)
+        self.assertEqual((table[65], table[66], table[0x80], table[ord('a')]), ('\u0141', '\u00e9', '\u20ac', 'a'))
+        self.assertNotIn(67, table)
+        doc.xref_set_key(xref, 'Encoding', '/WinAnsiEncoding')
+        self.assertEqual(simple_encoding_table(doc, xref)[0x93], '\u201c')
+
 if __name__ == '__main__':
     unittest.main()

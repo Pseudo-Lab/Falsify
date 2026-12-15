@@ -585,7 +585,7 @@ index 5749099..bca92c9 100644
  }
 +
 diff --git a/src/inline-preservation.mjs b/src/inline-preservation.mjs
-index 162338b..3fc8e00 100644
+index 162338b..d8b8515 100644
 --- a/src/inline-preservation.mjs
 +++ b/src/inline-preservation.mjs
 @@ -1,3 +1,5 @@
@@ -677,7 +677,7 @@ index 162338b..3fc8e00 100644
      // Several styles replaced: map word to word when the token shape agrees.
      if (D.length !== X.length) return { failure: "AMBIGUOUS_STYLE" };
      // A changed After word that spells a source word of the match in another
-@@ -112,6 +183,281 @@ export function planInlineChange(paras, chars, map, hit, needle, after) {
+@@ -112,6 +183,283 @@ export function planInlineChange(paras, chars, map, hit, needle, after) {
    return ins ? { del, inserts: [ins] } : { failure: "AMBIGUOUS_STYLE" };
  }
  
@@ -733,6 +733,8 @@ index 162338b..3fc8e00 100644
 +// at the end of its physical line. Keep every object, baseline and style;
 +// translate the following text objects together, including separately modeled
 +// superscripts. Never rebuild the whole mixed-style paragraph for this case.
++const invalidWordHost=(full,old)=>full.indexOf(old)!==full.lastIndexOf(old)||/[\r\n]/.test(full)||full.split(/\s+/).filter(t=>t===old).length!==1;
++
 +export function commitSourceWord(engine, para, before, after) {
 +  let first=0,last=0;
 +  while(first<Math.min(before.length,after.length)&&before[first]===after[first])first++;
@@ -761,7 +763,7 @@ index 162338b..3fc8e00 100644
 +  }
 +  if(hits.length!==1)return null;
 +  const {h}=hits[0],full=chars.filter(c=>c.h===h).map(c=>c.ch).join('');
-+  if(full.indexOf(old)!==full.lastIndexOf(old)||/[\r\n]/.test(full))return null;
++  if(invalidWordHost(full,old))return null;
 +  const bounds=engine.objectBounds(h);
 +  if(!bounds||![bounds.x,bounds.y,bounds.w,bounds.h].every(Number.isFinite)||bounds.h<=0)return null;
 +  const objects=[];
@@ -959,7 +961,7 @@ index 162338b..3fc8e00 100644
  // ---------- source line retention ----------
  
  /**
-@@ -386,7 +732,7 @@ const paraKey = (p) => (p.box ? [p.box.x, p.box.top, p.box.w, p.box.h].map((v) =
+@@ -386,7 +734,7 @@ const paraKey = (p) => (p.box ? [p.box.x, p.box.top, p.box.w, p.box.h].map((v) =
   * line or the line break itself (an insertion at a line start also touches
   * the end of the previous line).
   */
@@ -968,7 +970,7 @@ index 162338b..3fc8e00 100644
    const lines = para.lines || [];
    if (!lines.length || lines.some((l) => !Number.isFinite(l?.y) || !Number.isFinite(l?.x) || !Number.isFinite(l?.w) || !Number.isInteger(l?.off))) return null;
    const runStart = [];
-@@ -413,13 +759,13 @@ export function editedLineSpan(para, del, inserts) {
+@@ -413,13 +761,13 @@ export function editedLineSpan(para, del, inserts) {
      touched.add(lineOf(f));
      if (f > 0) touched.add(lineOf(f - 1));
    }
@@ -985,7 +987,7 @@ index 162338b..3fc8e00 100644
    return { k, start, end };
  }
  
-@@ -771,6 +1117,63 @@ function sameGlyphs(a, b) {
+@@ -771,6 +1119,63 @@ function sameGlyphs(a, b) {
    return { ok: true, max };
  }
  
@@ -1049,7 +1051,7 @@ index 162338b..3fc8e00 100644
  /**
   * Re-lays out the edited source line and every line after it, leaving every
   * preceding line's text objects where they are. Used when the edit stays on
-@@ -783,12 +1186,13 @@ function sameGlyphs(a, b) {
+@@ -783,12 +1188,13 @@ function sameGlyphs(a, b) {
   * is on the first line: there is nothing to pin, and the caller keeps the
   * plain paragraph re-layout.
   */
@@ -1065,7 +1067,7 @@ index 162338b..3fc8e00 100644
    if (!span || span.reason) return { reason: span?.reason ?? "line_geometry_missing" };
    const { k, start } = span;
    if (k === 0) return { reason: "no_prefix" };
-@@ -839,6 +1243,16 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -839,6 +1245,16 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    const suffixBounds = suffixOrdered.map((h) => JSON.stringify(engine.objectBounds(h)));
    const prefixGlyphs = collectGlyphs(engine, prefix);
    const suffixGlyphs = collectGlyphs(engine, suffixOrdered);
@@ -1082,7 +1084,7 @@ index 162338b..3fc8e00 100644
    const onEdited = suffixGlyphs.filter((g) => g.u > 32 && Math.abs(g.y - source[k].y) <= 1);
    if (!prefixGlyphs.length || !onEdited.length) return { reason: "prefix_objects_unresolved" };
    if (onEdited.some((g) => drawnSize(g) == null)) return { reason: "suffix_matrix_unavailable" };
-@@ -858,9 +1272,48 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -858,9 +1274,48 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    const flat = textOf(para);
    const fullNew = runs.map((r) => r.text).join("");
    const suffixRuns = sliceRuns(runs, start);
@@ -1132,7 +1134,7 @@ index 162338b..3fc8e00 100644
    const step = (label, fn) => {
      const depth = engine.historyDepth().undo;
      engine.historyBeginStep(label);
-@@ -872,6 +1325,8 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -872,6 +1327,8 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
      }
    };
    const restore = (reason) => {
@@ -1141,7 +1143,7 @@ index 162338b..3fc8e00 100644
      const mutated = steps > 0;
      for (; steps > 0; steps--) if (!engine.historyUndo()) throw new LineRetentionError("undo_failed");
      const back = (engine.paragraphObjects(para.id) || []).map((h) => h >>> 0);
-@@ -940,10 +1395,13 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -940,10 +1397,13 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    });
    let a = 0;
    let b = 0;
@@ -1155,7 +1157,7 @@ index 162338b..3fc8e00 100644
      a++;
      b++;
    }
-@@ -951,13 +1409,19 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -951,13 +1411,19 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    while (b < qText.length && /\s/.test(qText[b])) b++;
    if (a !== suffixText.length || b !== qText.length) return restore("isolated_text_mismatch");
  
@@ -1176,7 +1178,7 @@ index 162338b..3fc8e00 100644
    if (!upd?.lines?.length || !["x", "y"].every((f) => Number.isFinite(upd.lines[0][f]))) return restore("suffix_commit_failed");
    if (prefix.some((h, i) => JSON.stringify(engine.objectBounds(h)) !== prefixBounds[i])) return restore("prefix_objects_moved");
    const fresh = (engine.paragraphObjects(upd.id ?? id) || []).map((h) => h >>> 0);
-@@ -987,18 +1451,79 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -987,18 +1453,79 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    if (!placed) return restore("line_order_not_restored");
    if (prefix.some((h, i) => JSON.stringify(engine.objectBounds(h)) !== prefixBounds[i])) return restore("prefix_objects_moved");
  
@@ -1263,7 +1265,7 @@ index 162338b..3fc8e00 100644
    const topGlyphs = got.filter((g) => Math.abs(g.y - source[k].y) <= 0.5);
    if (!topGlyphs.length || Math.abs(Math.min(...topGlyphs.map((g) => g.x)) - source[k].x) > PLACE_TOL) return restore("suffix_misplaced");
    const inkRight = Math.max(...fresh.map((h) => {
-@@ -1008,7 +1533,10 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
+@@ -1008,7 +1535,10 @@ export function commitPrefixSuffix(engine, paras, pi, del, inserts, runs, change
    if (inkRight > right + 1) return restore("suffix_exceeds_column");
    return {
      upd: { ...now, surgical: false },
@@ -1376,7 +1378,7 @@ index 3f2f25d..89d6317 100644
 +  return { ok: true, warnings, repairs, added: r.added, lineCounts: r.lineCounts, keptLines: r.keptLines, bodyTop: plan.bodyTop, flowTop: plan.flowTop, flowColumn: plan.flowColumn, floor: plan.floor, continuationStyle };
  }
 diff --git a/src/quality.mjs b/src/quality.mjs
-index b135a66..9435eac 100644
+index b135a66..4351876 100644
 --- a/src/quality.mjs
 +++ b/src/quality.mjs
 @@ -16,7 +16,9 @@
@@ -1389,7 +1391,25 @@ index b135a66..9435eac 100644
  import { deriveDocumentFlowBand } from "./document-flow-band.mjs";
  import { deriveNativeLinkMoves, deriveNativeFitRMoves, nativeFitRTargetPages, savedLinkGlyphs } from "./document-flow-links.mjs";
  import { verifySavedUnderlines } from "./document-flow-underlines.mjs";
-@@ -107,6 +109,25 @@ export function capturePageLayout(engine, pageIndex, paragraphs) {
+@@ -26,6 +28,17 @@ const EDGE_BAND = 0.1;
+ const OBJ_TEXT = 1;
+ 
+ const normStr = (s) => String(s).replace(/\s+/g, " ").trim();
++const DISCRETIONARY_RE = /([\p{L}]+)\u0002\s*([\p{L}]+)/gu;
++const sourceDiscretionaryWords = (text) => new Set([...text.matchAll(DISCRETIONARY_RE)].map((m) => m[1] + m[2]));
++const stripDiscretionary = (text, words) => words.size ? text.replace(DISCRETIONARY_RE, (raw, left, right) => words.has(left + right) ? left + right : raw) : text;
++function applyDiscretionaryMatch(row, s, expectedText, outputText, pageIndex, warnings) {
++  if (row.text_equal) return;
++  const words = sourceDiscretionaryWords(s.text);
++  if (!words.size || stripDiscretionary(expectedText, words) !== stripDiscretionary(normStr(outputText), words)) return;
++  row.text_equal = true;
++  row.discretionary_hyphen_normalized = true;
++  warnings.push({ code: "discretionary_hyphen_normalized", pageIndex, severity: "warning", detail: "Only source-proven discretionary line-break hyphens differ" });
++}
+ const paraText = (p) => (p.runs || []).map((r) => r.text || "").join("");
+ const bottomOf = (b) => b.top - b.h;
+ const median = (xs) => {
+@@ -107,6 +120,25 @@ export function capturePageLayout(engine, pageIndex, paragraphs) {
        topLevel: slots.length === handles.length,
      };
    });
@@ -1415,7 +1435,7 @@ index b135a66..9435eac 100644
    // A publisher footer can exceed the short-text heuristic. Require a
    // separate page number on its baseline inside the bottom edge band.
    const numbers = paras.filter((q) => q.role === "page_number" && q.box?.top <= edgeBottomY + pageH * EDGE_BAND);
-@@ -318,7 +339,7 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
+@@ -318,7 +350,7 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
    repairs.push(...(p?.repairs ?? []));
    warnings.push(...(p?.warnings ?? []));
    if (!p?.ok) return { repairs, warnings, pagination: null };
@@ -1424,7 +1444,7 @@ index b135a66..9435eac 100644
    if (p.continuationStyle !== undefined) {
      if (!validContinuationStyle(p.continuationStyle)) {
        warnings.push({ code: "continuation_style_invalid", pageIndex, severity: "error" });
-@@ -329,6 +350,68 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
+@@ -329,6 +361,68 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
    return { repairs, warnings, pagination };
  }
  
@@ -1493,7 +1513,7 @@ index b135a66..9435eac 100644
  // Shift following body paragraphs of the same column by the growth above
  // them. Edge paragraphs (headers, footers, page numbers) never move. If the
  // shift would push body text into the footer zone, nothing is moved and the
-@@ -339,20 +422,81 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
+@@ -339,20 +433,81 @@ export function repairPageLayout(engine, pageIndex, context, touched, options =
  // EDGE_BAND of the page's content extent: the saved-PDF check reads whole
  // lines inside that band as header/footer content, so body text is never
  // moved into it unless the source body already reached lower.
@@ -1585,7 +1605,7 @@ index b135a66..9435eac 100644
      }
    }
    const violations = [];
-@@ -361,7 +505,7 @@ function cascade(engine, ctx, grown, touchedIds, repairs, warnings, allowOverflo
+@@ -361,7 +516,7 @@ function cascade(engine, ctx, grown, touchedIds, repairs, warnings, allowOverflo
      if (bottomOf(q.box) - dy < floor - 0.01) violations.push(id);
    }
    // Growth of the last paragraph itself must also fit.
@@ -1594,7 +1614,7 @@ index b135a66..9435eac 100644
    if (violations.length) {
      if (allowOverflow) {
        warnings.push({ code: "pagination_required", severity: "info", paragraphs: violations, floor: +floor.toFixed(2) });
-@@ -372,6 +516,12 @@ function cascade(engine, ctx, grown, touchedIds, repairs, warnings, allowOverflo
+@@ -372,6 +527,12 @@ function cascade(engine, ctx, grown, touchedIds, repairs, warnings, allowOverflo
      repairs.push({ kind: "cascade", action: "skipped_no_room", moved: 0 });
      return null;
    }
@@ -1607,7 +1627,7 @@ index b135a66..9435eac 100644
    let moved = 0;
    for (const [id, dy] of plan) {
      if (!engine.moveParagraph(id, 0, -dy)) {
-@@ -403,7 +553,14 @@ export function restoreSourceOrder(engine, ctx, repairs, warnings) {
+@@ -403,7 +564,14 @@ export function restoreSourceOrder(engine, ctx, repairs, warnings) {
    const current = listObjects(engine);
    const present = new Set(current);
    const ownerOfSource = new Map();
@@ -1623,7 +1643,7 @@ index b135a66..9435eac 100644
  
    const changed = [];
    const claimed = new Map();
-@@ -423,31 +580,54 @@ export function restoreSourceOrder(engine, ctx, repairs, warnings) {
+@@ -423,31 +591,54 @@ export function restoreSourceOrder(engine, ctx, repairs, warnings) {
      if (q.sharesObjects) return fail("paragraph_shares_objects", { id: q.id });
      if (!q.slots.length) return fail("paragraph_without_source_slot", { id: q.id });
      const lo = q.slots[0], hi = q.slots[q.slots.length - 1];
@@ -1687,7 +1707,7 @@ index b135a66..9435eac 100644
      if (!present.has(h)) continue;
      if (claimed.has(h) && changedIds.has(claimed.get(h))) continue;
      desired.push(h);
-@@ -541,13 +721,20 @@ function readStyle(M, tp, i, buf) {
+@@ -541,13 +732,20 @@ function readStyle(M, tp, i, buf) {
  function sameStyle(a, b) {
    if (!a || !b) return a === b;
    const eq = (x, y, tol = 0) => (x === null || y === null ? x === y : x.every((v, k) => Math.abs(v - y[k]) <= tol));
@@ -1711,7 +1731,7 @@ index b135a66..9435eac 100644
    ensurePage(engine, pageIndex);
    const M = engine.M;
    const tp = M._FPDFText_LoadPage(engine.page);
-@@ -562,18 +749,25 @@ function readGlyphs(engine, pageIndex) {
+@@ -562,18 +760,25 @@ function readGlyphs(engine, pageIndex) {
      const u = M._FPDFText_GetUnicode(tp, i);
      text += String.fromCharCode(u);
      if (u <= 32 || !M._FPDFText_GetCharBox(tp, i, b, b + 8, b + 16, b + 24)) {
@@ -1740,7 +1760,7 @@ index b135a66..9435eac 100644
  }
  
  function offPage(g) {
-@@ -631,20 +825,16 @@ export function edgeGlyphs(g) {
+@@ -631,20 +836,16 @@ export function edgeGlyphs(g) {
    return g.glyphs.filter((c) => keep.has(c));
  }
  
@@ -1764,7 +1784,7 @@ index b135a66..9435eac 100644
      .map((p) => p.box);
  }
  
-@@ -663,27 +853,141 @@ const inBoxes = (c, boxes) => {
+@@ -663,27 +864,141 @@ const inBoxes = (c, boxes) => {
  function edgeBodySplit(src, out, i, oi, s, o, es, eo) {
    const sb = bodyBoxes(src, i, s), ob = bodyBoxes(out, oi, o);
    if (!sb || !ob) return null;
@@ -1922,7 +1942,7 @@ index b135a66..9435eac 100644
  }
  
  function extents(g) {
-@@ -732,6 +1036,181 @@ export function expectedPageText(sourceText, pageEdits, options = {}) {
+@@ -732,6 +1047,181 @@ export function expectedPageText(sourceText, pageEdits, options = {}) {
    return { ok: true, text: normStr(out + norm.slice(at)), ...(options.includeSpans ? {spans:spans.map(s=>({...s}))} : {}) };
  }
  
@@ -2104,7 +2124,7 @@ index b135a66..9435eac 100644
  export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, edits, options = {}) {
    const failures = [];
    const warnings = [];
-@@ -777,7 +1256,7 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
+@@ -777,7 +1267,7 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
        if (m.continuationPageIndices.length) {
          row.continuationPageIndices = [...m.continuationPageIndices];
          if (!pageEdits.length) failures.push({ code: "continuation_without_edit", pageIndex: i });
@@ -2113,7 +2133,7 @@ index b135a66..9435eac 100644
          continue;
        }
        if (!pageEdits.length) {
-@@ -786,15 +1265,58 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
+@@ -786,15 +1276,59 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
          continue;
        }
        const exp = expectedPageText(s.text, pageEdits);
@@ -2140,6 +2160,7 @@ index b135a66..9435eac 100644
 +          row.stationary_glyph_order_normalized = true;
 +          warnings.push({ code: "stationary_glyph_order_normalized", pageIndex: i, severity: "warning" });
 +        }
++        applyDiscretionaryMatch(row, s, exp.text, o.text, i, warnings);
 +        if (!row.text_equal) {
 +          const spatial = compareSourceGeometry(s, o, pageEdits, { expectedPageText });
 +          const counts = evidence => evidence && ({
@@ -2174,7 +2195,7 @@ index b135a66..9435eac 100644
          }
        }
        row.offpage = { source: offPage(s), output: offPage(o) };
-@@ -805,16 +1327,16 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
+@@ -805,16 +1339,16 @@ export async function inspectSavedPdf(engineFactory, sourceBytes, outputBytes, e
        row.extents = { source: se, output: oe };
        if (se && oe && (oe.right > se.right + TOL || oe.left < se.left - TOL)) failures.push({ code: "text_outside_source_columns", pageIndex: i });
        const es = edgeGlyphs(s), eo = edgeGlyphs(o);
@@ -2195,7 +2216,7 @@ index b135a66..9435eac 100644
          else failures.push({ code: "edge_band_body_changed", pageIndex: i, count: split.bodyChanged });
        }
      }
-@@ -949,6 +1471,27 @@ function inspectDocumentGroups(src, out, map, groups, byPage, failures, warnings
+@@ -949,6 +1483,27 @@ function inspectDocumentGroups(src, out, map, groups, byPage, failures, warnings
    return covered;
  }
  
@@ -2223,7 +2244,7 @@ index b135a66..9435eac 100644
  const sameGlyphs = (a, b) => a.length === b.length && a.every((c, k) => {
    const d = b[k];
    return c.u === d.u && Math.abs(c.l - d.l) <= 0.5 && Math.abs(c.b - d.b) <= 0.5;
-@@ -981,6 +1524,7 @@ export function normalizePageMap(map, sourcePageCount) {
+@@ -981,6 +1536,7 @@ export function normalizePageMap(map, sourcePageCount) {
      if (cont.length && !(Number.isFinite(m.bodyTop) && Number.isFinite(m.floor) && m.bodyTop > m.floor)) return null;
      if (m.flowTop !== undefined && !(cont.length && Number.isFinite(m.flowTop) && m.flowTop > m.floor && m.flowTop <= m.bodyTop + 2)) return null;
      if (cont.length && !(Array.isArray(m.lineCounts) && m.lineCounts.length === cont.length)) return null;
@@ -2231,7 +2252,7 @@ index b135a66..9435eac 100644
      if (m.continuationStyle !== undefined && !(cont.length && validContinuationStyle(m.continuationStyle))) return null;
      out.push({ ...m, continuationPageIndices: [...cont] });
    }
-@@ -1051,7 +1595,7 @@ const samePlace = (c, d) => c.u === d.u && Math.abs(c.l - d.l) <= 0.5 && Math.ab
+@@ -1051,7 +1607,7 @@ const samePlace = (c, d) => c.u === d.u && Math.abs(c.l - d.l) <= 0.5 && Math.ab
  // the number's style and baseline, digits at their source spacing, suffix
  // at natural advance, aligned on the number's source left, centre or right
  // (by page position). Anything else outside the body band is extra.
@@ -2240,7 +2261,7 @@ index b135a66..9435eac 100644
    const fail = (code, extra = {}) => failures.push({ code, pageIndex, outputPageIndex, ...extra });
    const res = { expected_glyphs: 0, output_glyphs: edge.length, page_numbers: [] };
    if (!s.styled || !g.styled) {
-@@ -1160,18 +1704,43 @@ export function joinFlowParts(parts, expected) {
+@@ -1160,18 +1716,43 @@ export function joinFlowParts(parts, expected) {
  // the caller's logical text has no space there. Only whitespace explicitly
  // marked generated by PDFium may be skipped; typed whitespace, visible
  // hyphens, character identity and order remain mandatory.
@@ -2288,7 +2309,7 @@ index b135a66..9435eac 100644
    const text = normStr(expected);
    let at = 0;
    for (const token of tokens) {
-@@ -1185,12 +1754,38 @@ export function matchesGeneratedWhitespace(expected, chars) {
+@@ -1185,12 +1766,38 @@ export function matchesGeneratedWhitespace(expected, chars) {
  // the output page followed by every continuation page must equal the
  // source body-band text with the edits applied, in order; everything
  // outside the band must be glyph-for-glyph where it was.
@@ -2329,7 +2350,7 @@ index b135a66..9435eac 100644
    if (flowHi < hi) {
      const fixed = (g) => g.glyphs.filter((c) => c.b + (c.t - c.b) / 2 > flowHi && c.b + (c.t - c.b) / 2 <= hi);
      const a = fixed(s), b = fixed(o);
-@@ -1200,7 +1795,7 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
+@@ -1200,7 +1807,7 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
    const conts = m.continuationPageIndices.map((k) => readGlyphs(out, k));
    // Every page of the flow is compared by its body band only; anything a
    // continuation page carries outside the band is checked as edge content.
@@ -2338,19 +2359,20 @@ index b135a66..9435eac 100644
    const joined = joinFlowParts(parts, exp.ok ? exp.text : "");
    const got = joined.text;
    row.body_band = { floor: +floor.toFixed(2), bodyTop: +bodyTop.toFixed(2) };
-@@ -1209,10 +1804,9 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
+@@ -1209,10 +1816,9 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
      failures.push({ code: "expected_text_uncomputable", pageIndex: i, id: exp.id, reason: exp.reason });
    } else {
      row.text_equal = exp.text === got;
 -    const sourceWords = new Set([...bandText(s, lo, flowHi).matchAll(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu)].map((m) => m[1] + m[2]));
-+    const sourceWords = new Set([...flowText(s, flowHi).matchAll(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu)].map((m) => m[1] + m[2]));
-     const expectedTypography = exp.text.replace(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu, (raw, left, right) => sourceWords.has(left + right) ? left + right : raw);
+-    const expectedTypography = exp.text.replace(/([\p{L}]+)\u0002\s*([\p{L}]+)/gu, (raw, left, right) => sourceWords.has(left + right) ? left + right : raw);
++    const sourceWords = sourceDiscretionaryWords(flowText(s, flowHi));
++    const expectedTypography = stripDiscretionary(exp.text, sourceWords);
      if (!row.text_equal) {
 -      const selected = (g, top) => g.chars.filter((c) => c.cy === null || c.cy >= lo && c.cy <= top);
        const actual = [selected(o, flowHi), ...conts.map((g) => selected(g, hi))]
          .flatMap((part, k) => k ? [{ u: 32, generated: true }, ...part] : part);
        // Remove an actual U+0002 and its line separator only for the exact
-@@ -1237,11 +1831,15 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
+@@ -1237,11 +1843,15 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
    if (parts.slice(1).some((p) => !p)) failures.push({ code: "continuation_page_empty", pageIndex: i });
    const es = outsideBand(s, lo, hi), eo = outsideBand(o, lo, hi);
    row.edge_glyphs = es.length;
@@ -2368,7 +2390,7 @@ index b135a66..9435eac 100644
      const edge = outsideBand(g, lo, hi);
      const c = {
        outputPageIndex: m.continuationPageIndices[k],
-@@ -1259,7 +1857,7 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
+@@ -1259,7 +1869,7 @@ function inspectContinued(s, o, out, m, pageEdits, row, failures, warnings, incl
      if (c.offpage) failures.push({ code: "glyphs_off_page", pageIndex: i, outputPageIndex: c.outputPageIndex, count: c.offpage });
      if (c.overlap > overlaps(s, true)) failures.push({ code: "glyph_overlap_increased", pageIndex: i, outputPageIndex: c.outputPageIndex });
      if (m.continuationStyle) {

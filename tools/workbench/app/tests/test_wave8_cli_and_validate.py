@@ -390,7 +390,7 @@ class RedGateCliTests(unittest.TestCase):
                 "kind": "text-span",
                 "pageIndex": 1,
                 "before": "stable",
-                "after": "steady",
+                "after": "intact",
                 "family": "D3",
                 "difficulty": "L4",
             }]

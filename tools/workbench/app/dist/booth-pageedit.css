@@ -20,12 +20,13 @@ html[data-booth-step] .paper-text-layer span[data-i]{
 /* Store-driven overlay preview: above the page canvas, below the text layer; never takes taps. */
 .booth-patch{
   position:absolute;z-index:0;box-sizing:border-box;margin:0;padding:0;
-  background:#fff;overflow:visible;pointer-events:none;user-select:none;contain:layout style
+  background:#fff;overflow:visible;pointer-events:none;user-select:none;contain:layout style;
+  font-size:0;line-height:0
 }
 .booth-patch-text{
   display:inline-block;margin:0;padding:0;color:#000;white-space:pre;
   font-style:normal;font-weight:400;letter-spacing:0;word-spacing:0;text-align:left;
-  transform-origin:0 50%;pointer-events:none
+  transform-origin:0 50%;pointer-events:none;vertical-align:top
 }
 .booth-patch-text.is-multi{display:block;white-space:pre-wrap;background:#fff}
 

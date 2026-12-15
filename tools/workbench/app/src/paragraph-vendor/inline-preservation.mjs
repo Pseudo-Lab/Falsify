@@ -235,6 +235,8 @@ export function commitNumericMarker(engine, para, before, after, scope=null) {
 // at the end of its physical line. Keep every object, baseline and style;
 // translate the following text objects together, including separately modeled
 // superscripts. Never rebuild the whole mixed-style paragraph for this case.
+const invalidWordHost=(full,old)=>full.indexOf(old)!==full.lastIndexOf(old)||/[\r\n]/.test(full)||full.split(/\s+/).filter(t=>t===old).length!==1;
+
 export function commitSourceWord(engine, para, before, after) {
   let first=0,last=0;
   while(first<Math.min(before.length,after.length)&&before[first]===after[first])first++;
@@ -263,7 +265,7 @@ export function commitSourceWord(engine, para, before, after) {
   }
   if(hits.length!==1)return null;
   const {h}=hits[0],full=chars.filter(c=>c.h===h).map(c=>c.ch).join('');
-  if(full.indexOf(old)!==full.lastIndexOf(old)||/[\r\n]/.test(full))return null;
+  if(invalidWordHost(full,old))return null;
   const bounds=engine.objectBounds(h);
   if(!bounds||![bounds.x,bounds.y,bounds.w,bounds.h].every(Number.isFinite)||bounds.h<=0)return null;
   const objects=[];

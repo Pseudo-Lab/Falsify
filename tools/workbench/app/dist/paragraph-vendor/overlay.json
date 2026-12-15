@@ -5,5 +5,5 @@
   "branch": "main",
   "repository": "https://github.com/Shinick-Han/falsify-pdf-editor",
   "patch": "patches/paragraph-flow-overlay.patch",
-  "patchSha256": "0f170f578391e868b39f54cf02fc4e313325cefc1adb8ec84a7a9b9faf95b845"
+  "patchSha256": "51538ff98075854928536815fae206ef075d3cb924c0921e735252acbced3d9b"
 }
