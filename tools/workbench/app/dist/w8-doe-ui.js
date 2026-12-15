@@ -8,7 +8,8 @@
 })(typeof globalThis === 'object' ? globalThis : this, function (root) {
   'use strict';
 
-  const DEFAULT_MODELS = ['claude-fable-5-2', 'gemini-4-neon-high'];
+  const DEFAULT_MODELS = ['claude-fable-5-2', 'gemini-4-neon'];
+  const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
   const OPTION_FACTORS = [['twoPass', '2단계 자체 검증'], ['useVisual', '그림·수식 시각 첨부'], ['externalOracle', '외부 오라클']];
   const LEVELS = { off: [false], on: [true], both: [false, true] };
   const LEVEL_LABELS = [['off', 'OFF'], ['on', 'ON'], ['both', '둘 다(A/B)']];
@@ -52,9 +53,15 @@
   function isGeminiModel(model, caps) {
     return /^(?:gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
   }
+  function isFixedGeminiModel(model) { return model === 'gemini-4-neon-high'; }
+  function modelEfforts(model, caps) {
+    const efforts = Array.isArray(caps?.efforts) ? caps.efforts : [];
+    if (isFixedGeminiModel(model)) return ['high'];
+    return isGeminiModel(model, caps) ? efforts.filter(e => GEMINI_FLEX_EFFORTS.includes(e)) : efforts;
+  }
   function effortFor(model, caps) {
-    const efforts = caps.efforts || [];
-    if (isGeminiModel(model, caps)) return 'high';
+    const efforts = modelEfforts(model, caps);
+    if (isGeminiModel(model, caps)) return efforts.includes('high') ? 'high' : efforts[0] || '';
     if (efforts.includes(caps.blueDefaultEffort)) return caps.blueDefaultEffort;
     return efforts.includes('high') ? 'high' : efforts[0] || '';
   }
@@ -225,10 +232,10 @@
       st.models = new Set([...st.models].filter(m => models.includes(m)));
       if (!st.models.size) st.models = new Set(DEFAULT_MODELS.filter(m => models.includes(m)));
       if (!st.models.size && models.length) st.models.add(models[0]);
-      const efforts = Array.isArray(st.caps.efforts) ? st.caps.efforts : [];
       st.effortByModel = Object.fromEntries(models.map(model => {
         const prev = st.effortByModel[model];
-        return [model, isGeminiModel(model, st.caps) ? 'high' : (efforts.includes(prev) ? prev : effortFor(model, st.caps))];
+        const allowed = modelEfforts(model, st.caps);
+        return [model, isFixedGeminiModel(model) ? 'high' : (allowed.includes(prev) ? prev : effortFor(model, st.caps))];
       }));
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
       n.concurrency.max = cap;
@@ -281,15 +288,15 @@
     }
     function effortSelect(model) {
       const caps = st.caps || {};
-      const efforts = Array.isArray(caps.efforts) ? caps.efforts : [];
-      const gemini = isGeminiModel(model, caps);
-      const opts = gemini ? [el(doc, 'option', { value: 'high', text: 'high (고정)' })]
+      const fixed = isFixedGeminiModel(model);
+      const efforts = modelEfforts(model, caps);
+      const opts = fixed ? [el(doc, 'option', { value: 'high', text: 'high (고정)' })]
         : efforts.map(value => el(doc, 'option', { value, text: value }));
       const select = el(doc, 'select', {
         className: 'w8-doe-effort', 'aria-label': model + ' 추론 강도',
-        disabled: gemini || !st.models.has(model) || !efforts.length,
+        disabled: fixed || !st.models.has(model) || !efforts.length,
       }, ...opts);
-      select.value = gemini ? 'high' : (st.effortByModel[model] || effortFor(model, caps));
+      select.value = fixed ? 'high' : (st.effortByModel[model] || effortFor(model, caps));
       on(select, 'change', () => { st.effortByModel[model] = select.value; paintPreview(); });
       return select;
     }
@@ -297,7 +304,7 @@
       const select = effortSelect(model);
       const box = checkbox(model, st.models.has(model), checked => {
         if (checked) st.models.add(model); else st.models.delete(model);
-        select.disabled = isGeminiModel(model, st.caps) || !checked || !(st.caps?.efforts?.length);
+        select.disabled = isFixedGeminiModel(model) || !checked || !modelEfforts(model, st.caps).length;
         paintPreview();
       });
       return el(doc, 'div', { className: 'w8-doe-model' }, box, select);

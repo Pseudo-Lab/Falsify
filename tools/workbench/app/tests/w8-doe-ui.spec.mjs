@@ -23,7 +23,7 @@ const PDF_A = enc('%PDF-1.7\n% local A\n%%EOF\n');
 const PDF_B = enc('%PDF-1.7\n% local B\n%%EOF\n');
 const CAPS = {
   enabled: true,
-  models: ['claude-fable-5-2', 'gemini-4-neon-high', 'gpt-6.3-astra'],
+  models: ['claude-fable-5-2', 'gemini-4-neon', 'gpt-6.3-astra'],
   efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
   blueDefaultEffort: 'medium',
   limits: { activeJobsPerOwner: 3, jobsPerOwnerHour: 120, maxPromptChars: 32000 },
@@ -211,22 +211,26 @@ test('local PDFs run publicly with server limits, BLUE presets only and no RED t
   assert.equal(t.byId('w8-doe-concurrency').max, 3);
   assert.equal(t.byId('w8-doe-concurrency').value, '3');
   const fableEffort = t.host.all().find(node => node.getAttribute('aria-label') === 'claude-fable-5-2 추론 강도');
-  const geminiEffort = t.host.all().find(node => node.getAttribute('aria-label') === 'gemini-4-neon-high 추론 강도');
+  const geminiEffort = t.host.all().find(node => node.getAttribute('aria-label') === 'gemini-4-neon 추론 강도');
   const gptEffort = t.host.all().find(node => node.getAttribute('aria-label') === 'gpt-6.3-astra 추론 강도');
   assert.equal(fableEffort.value, 'medium');
   assert.equal(fableEffort.disabled, false);
-  assert.equal(geminiEffort.disabled, true);
+  assert.equal(geminiEffort.disabled, false);
+  assert.equal(geminiEffort.value, 'high');
+  assert.deepEqual(geminiEffort.children.map(o => o.value), ['low', 'medium', 'high', 'xhigh']);
   assert.equal(gptEffort.disabled, true);
   fableEffort.value = 'xhigh';
   fableEffort.dispatchEvent(new Event('change'));
+  geminiEffort.value = 'low';
+  geminiEffort.dispatchEvent(new Event('change'));
   t.byId('w8-doe-start').click();
   const runner = t.rec.runners.at(-1);
   const spec = t.rec.specs.at(-1);
   assert.equal(t.rec.runners[0].calls.at(-1)[0], 'destroy', 'the idle mount runner is replaced');
   assert.equal(runner.deps.authMode, 'public');
   assert.deepEqual(runner.calls[0], ['start', { concurrency: 3, autoGrade: true }]);
-  assert.deepEqual(spec.models, ['claude-fable-5-2', 'gemini-4-neon-high']);
-  assert.deepEqual(spec.effortByModel, { 'claude-fable-5-2': 'xhigh', 'gemini-4-neon-high': 'high' });
+  assert.deepEqual(spec.models, ['claude-fable-5-2', 'gemini-4-neon']);
+  assert.deepEqual(spec.effortByModel, { 'claude-fable-5-2': 'xhigh', 'gemini-4-neon': 'low' });
   assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.1)', text: 'BLUE P0 BODY', privatePrompt: false }]);
   assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.repeats], [[false], [false], [false], 2]);
   assert.doesNotMatch(JSON.stringify(t.rec.specs), /RED_SECRET_PROMPT/);

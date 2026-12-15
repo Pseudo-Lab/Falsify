@@ -63,6 +63,7 @@
   };
   const PHASE_LABELS = { reviewing: '1차 원문 검토 중', reread: '심층 재독 중', verifying: '2차 자체 검증 중' };
   const GEMINI_BLUE_EFFORT = 'high';
+  const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
   const ALLOWED_PROVIDERS = new Set(['agy-cli', 'anthropic', 'openai']);
   const PROVIDER_LABELS = { 'agy-cli': '로컬 Gemini', anthropic: 'Claude', openai: 'OpenAI' };
   const PROVIDER_GROUP_ORDER = ['agy-cli', 'anthropic', 'openai'];
@@ -624,6 +625,14 @@
   function isLocalGeminiModel(model, caps){
     if(!model) return false;
     return /^(gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
+  }
+  function isFixedGeminiModel(model){
+    return model === 'gemini-4-neon-high';
+  }
+  function effortsForModel(model, caps){
+    const efforts = Array.isArray(caps?.efforts) ? caps.efforts : [];
+    if(isFixedGeminiModel(model)) return [GEMINI_BLUE_EFFORT];
+    return isLocalGeminiModel(model, caps) ? efforts.filter(e => GEMINI_FLEX_EFFORTS.includes(e)) : efforts;
   }
   function supportsVisual(model, caps){
     if(isLocalGeminiModel(model, caps)) return false;
@@ -1302,9 +1311,10 @@
       st.capabilities = caps;
       st.hostedGate = 'ready';
       st.model = caps.models.includes(st.model) ? st.model : defaultBlueModel(caps);
-      st.effort = isLocalGeminiModel(st.model, caps)
+      const allowed = effortsForModel(st.model, caps);
+      st.effort = isFixedGeminiModel(st.model)
         ? GEMINI_BLUE_EFFORT
-        : (caps.efforts.includes(st.effort) ? st.effort : defaultBlueEffort(caps, st.model));
+        : (allowed.includes(st.effort) ? st.effort : defaultBlueEffort(caps, st.model));
       fillHostedSelects();
       nodes.hostedMaxCalls.max = caps.maxCallsPerJob;
       nodes.hostedBudgetLabel.textContent = '최대 호출 수 (1–' + caps.maxCallsPerJob + ')';
@@ -1649,7 +1659,7 @@
       return '';
     }
     function effectiveHostedEffort(){
-      return isLocalGeminiModel(st.model, st.capabilities) ? GEMINI_BLUE_EFFORT : st.effort;
+      return isFixedGeminiModel(st.model) ? GEMINI_BLUE_EFFORT : st.effort;
     }
     function buildHostedJobBody(){
       // Strict RED/BLUE separation: only allowlisted BLUE fields enter /v1/ai/jobs.
@@ -2095,17 +2105,18 @@
     function syncHostedEffortSelect(){
       if(!nodes.hostedEffort || !st.capabilities) return;
       clearNode(nodes.hostedEffort);
-      if(isLocalGeminiModel(st.model, st.capabilities)){
+      if(isFixedGeminiModel(st.model)){
         st.effort = GEMINI_BLUE_EFFORT;
         nodes.hostedEffort.append(createEl(d.doc, 'option', { value: GEMINI_BLUE_EFFORT, textContent: GEMINI_BLUE_EFFORT + ' (고정)' }));
         nodes.hostedEffort.value = GEMINI_BLUE_EFFORT;
         nodes.hostedEffort.disabled = true;
         return;
       }
-      fillFlatOptions(nodes.hostedEffort, st.capabilities.efforts, '서버 기본 강도');
-      if(!st.capabilities.efforts.includes(st.effort)) st.effort = defaultBlueEffort(st.capabilities, st.model);
+      const allowed = effortsForModel(st.model, st.capabilities);
+      fillFlatOptions(nodes.hostedEffort, allowed, '서버 기본 강도');
+      if(!allowed.includes(st.effort)) st.effort = defaultBlueEffort(st.capabilities, st.model);
       nodes.hostedEffort.value = st.effort || '';
-      nodes.hostedEffort.disabled = !st.capabilities.efforts.length;
+      nodes.hostedEffort.disabled = !allowed.length;
     }
     function fillHostedSelects(){
       if(!nodes.hostedModel || !nodes.hostedEffort || !st.capabilities) return;
@@ -2230,7 +2241,7 @@
       nodes.hostedModel = createEl(d.doc, 'select', { id: 'w8-blue-hosted-model', 'aria-label': '내장 BLUE 모델' });
       nodes.hostedModel.addEventListener('change', () => { st.model = nodes.hostedModel.value; syncHostedEffortSelect(); syncHostedOptions(); });
       nodes.hostedEffort = createEl(d.doc, 'select', { id: 'w8-blue-hosted-effort', 'aria-label': '추론 강도' });
-      nodes.hostedEffort.addEventListener('change', () => { st.effort = isLocalGeminiModel(st.model, st.capabilities) ? GEMINI_BLUE_EFFORT : nodes.hostedEffort.value; });
+      nodes.hostedEffort.addEventListener('change', () => { st.effort = isFixedGeminiModel(st.model) ? GEMINI_BLUE_EFFORT : nodes.hostedEffort.value; });
       nodes.hostedMaxCalls = createEl(d.doc, 'input', { id: 'w8-blue-hosted-budget', type: 'number', min: 1, max: 32, step: 1, placeholder: '서버 기본값', 'aria-label': '최대 모델 호출 수' });
       nodes.hostedMaxCalls.addEventListener('input', () => { st.maxCalls = nodes.hostedMaxCalls.value.trim(); });
       nodes.hostedBudgetLabel = createEl(d.doc, 'span', { textContent: '최대 호출 수 (1–32)' });
