@@ -449,19 +449,36 @@ async function confine(fetchImpl, accessToken, cloudId, parent) {
   const discovered = await accessibleCloud(fetchImpl, accessToken);
   if (discovered !== cloudId) fail(403, 'site_not_allowed');
   const base = cloudBase(cloudId);
-  const spaceResponse = await callUpstream(fetchImpl, `${base}/wiki/api/v2/spaces/${SPACE_ID}`, {
-    headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-  });
-  if (spaceResponse.status === 403 || spaceResponse.status === 404) fail(403, 'space_not_allowed');
-  const space = await readUpstreamJson(spaceResponse);
+  const headers = authHeaders(accessToken);
+  // Read-only checks run together once the site is verified; failures surface in the original order.
+  const [space, page, open, ancestors] = await Promise.allSettled([
+    callUpstream(fetchImpl, `${base}/wiki/api/v2/spaces/${SPACE_ID}`, { headers }),
+    callUpstream(fetchImpl, `${base}/wiki/api/v2/pages/${parent}`, { headers }),
+    assertReadOpen(fetchImpl, base, accessToken, parent),
+    callUpstream(fetchImpl, `${base}/wiki/api/v2/pages/${parent}/ancestors?limit=25`, { headers }),
+  ]);
+  await verifySpace(unwrapSettled(space));
+  const verified = await verifyPage(unwrapSettled(page), parent);
+  unwrapSettled(open);
+  await assertParentReadable(fetchImpl, base, accessToken, parent, cloudId, unwrapSettled(ancestors));
+  return verified;
+}
+
+function unwrapSettled(result) {
+  if (result.status === 'rejected') throw result.reason;
+  return result.value;
+}
+
+async function verifySpace(response) {
+  if (response.status === 403 || response.status === 404) fail(403, 'space_not_allowed');
+  const space = await readUpstreamJson(response);
   if (!space || String(space.id) !== SPACE_ID || space.key !== SPACE_KEY) fail(403, 'space_not_allowed');
-  const pageResponse = await callUpstream(fetchImpl, `${base}/wiki/api/v2/pages/${parent}`, {
-    headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-  });
-  if (pageResponse.status === 403 || pageResponse.status === 404) fail(403, 'parent_not_allowed');
-  const page = await readUpstreamJson(pageResponse);
+}
+
+async function verifyPage(response, parent) {
+  if (response.status === 403 || response.status === 404) fail(403, 'parent_not_allowed');
+  const page = await readUpstreamJson(response);
   if (!page || String(page.id) !== parent || String(page.spaceId) !== SPACE_ID) fail(403, 'parent_not_allowed');
-  await assertParentReadable(fetchImpl, base, accessToken, parent, cloudId);
   return page;
 }
 
@@ -474,12 +491,11 @@ async function assertReadOpen(fetchImpl, base, token, pageId) {
   if (!body || (body.state !== 'OPEN' && body.state !== 'EDIT_RESTRICTED')) fail(403, 'parent_not_allowed');
 }
 
-async function assertParentReadable(fetchImpl, base, token, parent, cloudId) {
-  await assertReadOpen(fetchImpl, base, token, parent);
+async function assertParentReadable(fetchImpl, base, token, parent, cloudId, firstResponse) {
   const seen = new Set([parent]);
   let current = parent;
   for (let hop = 0; hop < 8; hop++) {
-    const response = await callUpstream(fetchImpl, `${base}/wiki/api/v2/pages/${current}/ancestors?limit=25`, {
+    const response = hop === 0 ? firstResponse : await callUpstream(fetchImpl, `${base}/wiki/api/v2/pages/${current}/ancestors?limit=25`, {
       headers: authHeaders(token),
     });
     if (response.status !== 200) fail(403, 'parent_not_allowed');
@@ -508,15 +524,19 @@ function readableAncestorIds(results) {
 }
 
 async function readUnseenAncestors(fetchImpl, base, token, seen, ids) {
-  let added = false;
+  const unseen = [];
   for (const id of ids) {
     if (seen.has(id)) continue;
     if (seen.size >= MAX_ANCESTORS) fail(403, 'parent_not_allowed');
     seen.add(id);
-    added = true;
-    await assertReadOpen(fetchImpl, base, token, id);
+    unseen.push(id);
   }
-  return added;
+  let nextIndex = 0;
+  async function readNext() {
+    while (nextIndex < unseen.length) await assertReadOpen(fetchImpl, base, token, unseen[nextIndex++]);
+  }
+  await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, unseen.length) }, readNext));
+  return unseen.length > 0;
 }
 
 function ancestorCursorPage(next, cloudId, seen) {

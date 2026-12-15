@@ -137,6 +137,97 @@ describe('GET /v1/w8/answer-keys', () => {
   });
 });
 
+describe('GET /v1/w8/answer-keys?list=1', () => {
+  const hashN = n => n.toString(16).padStart(2, '0').repeat(32);
+
+  test('lists published key metadata by lowercase hash without defects', async () => {
+    const mock = mockConfluence([keyAttachment('att2', ' SHA256:' + HASH.toUpperCase() + ' ')], { att2: ledger() });
+    const res = await call('/v1/w8/answer-keys?list=1', { fetchImpl: mock.fetchImpl });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('Cache-Control'), 'no-store');
+    const body = await res.json();
+    assert.deepEqual(body, { ok: true, items: { [HASH]: { week: 'W8', defectCount: 2 } } });
+    assert.equal(JSON.stringify(body).includes('D1'), false);
+  });
+
+  test('follows the cursor and keeps the first key per hash', async () => {
+    const next = '/wiki/api/v2/pages/' + ROOT + '/attachments?cursor=page2';
+    const mock = mockConfluence(cursor => (cursor === 'page2'
+      ? { results: [keyAttachment('att3', 'sha256:' + HASH), keyAttachment('att4', 'sha256:' + OTHER)] }
+      : { results: [keyAttachment('att1', 'sha256:' + HASH)], _links: { next } }),
+    { att1: ledger(), att3: { ...ledger(), week: 'W9' }, att4: ledger(OTHER) });
+    const res = await call('/v1/w8/answer-keys?list=1', { fetchImpl: mock.fetchImpl });
+    assert.deepEqual((await res.json()).items, {
+      [HASH]: { week: 'W8', defectCount: 2 },
+      [OTHER]: { week: 'W8', defectCount: 2 },
+    });
+    assert.equal(mock.calls.some(c => c.includes('/att3/download')), false);
+  });
+
+  test('skips non-keys, broken JSON, mismatched hashes, missing and oversized keys', async () => {
+    const h = [1, 2, 3, 4, 5, 6, 7].map(hashN);
+    const attachments = [
+      keyAttachment('att1', 'sha256:' + h[0], { title: 'state.json' }),
+      keyAttachment('att2', 'sha256:' + h[1], { status: undefined }),
+      keyAttachment('att3', 'sha256:' + h[2]),
+      keyAttachment('att4', 'sha256:' + h[3]),
+      keyAttachment('att5', 'sha256:' + h[4]),
+      keyAttachment('att6', 'sha256:' + h[5], { fileSize: 600 * 1024 }),
+      keyAttachment('att7', 'sha256:' + h[6]),
+      keyAttachment('att8', 'sha256:' + HASH),
+      keyAttachment('att9', 'note: ' + OTHER),
+    ];
+    const files = {
+      att1: ledger(h[0]), att2: ledger(h[1]), att3: ledger(h[2]), att4: ledger(OTHER),
+      att6: ledger(h[5]), att7: { ...ledger(h[6]), pad: 'x'.repeat(600 * 1024) }, att8: ledger(), att9: ledger(OTHER),
+    };
+    const mock = mockConfluence(attachments, files);
+    const fetchImpl = async (url, init) => (url.includes('/att3/download') ? new Response('{"schema":', { status: 200 }) : mock.fetchImpl(url, init));
+    const res = await call('/v1/w8/answer-keys?list=1', { fetchImpl });
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).items, { [HASH]: { week: 'W8', defectCount: 2 } });
+    for (const id of ['att1', 'att2', 'att6', 'att9']) assert.equal(mock.calls.some(c => c.includes('/' + id + '/download')), false, id);
+    for (const id of ['att4', 'att5', 'att7']) assert.equal(mock.calls.some(c => c.includes('/' + id + '/download')), true, id);
+  });
+
+  test('propagates an upstream rate limit from a key download', async () => {
+    const mock = mockConfluence([keyAttachment('att1', 'sha256:' + HASH)]);
+    const fetchImpl = async (url, init) => (url.includes('/download') ? new Response('slow down', { status: 429 }) : mock.fetchImpl(url, init));
+    const res = await call('/v1/w8/answer-keys?list=1', { fetchImpl });
+    assert.equal(res.status, 429);
+    assert.equal((await res.json()).error.code, 'rate_limited');
+  });
+
+  test('downloads keys with bounded concurrency', async () => {
+    const attachments = Array.from({ length: 7 }, (_, i) => keyAttachment('att' + (i + 1), 'sha256:' + hashN(i + 1)));
+    const files = Object.fromEntries(attachments.map((a, i) => [a.id, ledger(hashN(i + 1))]));
+    const mock = mockConfluence(attachments, files);
+    let active = 0, peak = 0;
+    const fetchImpl = async (url, init) => {
+      if (!url.includes('/download')) return mock.fetchImpl(url, init);
+      active++; peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      active--;
+      return mock.fetchImpl(url, init);
+    };
+    const res = await call('/v1/w8/answer-keys?list=1', { fetchImpl });
+    assert.equal(Object.keys((await res.json()).items).length, 7);
+    assert.ok(peak > 1 && peak <= 5, `peak ${peak}`);
+  });
+
+  test('rejects list with fileHash, list=0, and an unauthenticated caller', async () => {
+    const mock = mockConfluence([]);
+    for (const path of ['/v1/w8/answer-keys?list=1&fileHash=' + HASH, '/v1/w8/answer-keys?list=0']) {
+      const res = await call(path, { fetchImpl: mock.fetchImpl });
+      assert.equal(res.status, 400, path);
+      assert.equal((await res.json()).error.code, 'invalid_request');
+    }
+    const noAuth = await call('/v1/w8/answer-keys?list=1', { auth: false, fetchImpl: mock.fetchImpl });
+    assert.equal(noAuth.status, 401);
+    assert.equal(mock.calls.length, 0);
+  });
+});
+
 describe('POST /v1/w8/grade', () => {
   const published = () => mockConfluence([keyAttachment('att1', 'sha256:' + HASH)], { att1: ledger() });
   const findings = [{ id: 'F1', text: 'finding' }];

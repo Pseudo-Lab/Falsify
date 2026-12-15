@@ -30,6 +30,8 @@ const ANSWER_KEY_TITLE = /^answer-key-[A-Za-z0-9_-]+\.json$/i;
 const FILE_HASH_RE = /^[0-9a-f]{64}$/i;
 const MAX_ANSWER_KEY_BYTES = 512 * 1024;
 const MAX_ANSWER_KEY_PAGES = 4;
+const ANSWER_KEY_CONCURRENCY = 5;
+const ANSWER_KEY_COMMENT = /^sha256:([0-9a-f]{64})$/;
 const MAX_GRADE_BODY_BYTES = 256 * 1024;
 const GRADE_OWNER_ID = 'w8:grade';
 
@@ -333,9 +335,7 @@ async function downloadAttachmentBytes(ctx, base, session, pageId, metaId, maxBy
   if (dl.status === 401 || dl.status === 403) fail(403, 'permission_denied');
   if (dl.status === 404) fail(404, 'not_found');
   if (dl.status < 200 || dl.status >= 300) fail(502, 'upstream_unavailable');
-  const bytes = await confluenceInternal.readBounded(dl, maxBytes);
-  if (!bytes) fail(413, 'payload_too_large');
-  return bytes;
+  return new Uint8Array(await dl.arrayBuffer());
 }
 
 async function downloadPdfBytes(ctx, base, session, pageId, metaId, maxBytes) {
@@ -425,6 +425,27 @@ function isValidAnswerKey(parsed, fileHash) {
     Array.isArray(parsed.defects) && parsed.defects.length > 0);
 }
 
+async function readAnswerKeyPage(ctx, session, base, parentPageId, cursor) {
+  const response = await confluenceInternal.callUpstream(
+    ctx.fetchImpl,
+    `${base}/wiki/api/v2/pages/${parentPageId}/attachments?limit=${PAGE_LIMIT}&status=current&mediaType=application%2Fjson` +
+      (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''),
+    { headers: confluenceInternal.authHeaders(session.accessToken) },
+  );
+  if (response.status === 404) fail(403, 'parent_not_allowed');
+  const payload = await confluenceInternal.readUpstreamJson(response);
+  if (!Array.isArray(payload?.results)) fail(502, 'upstream_invalid');
+  return { results: payload.results, cursor: cursorFromNext(payload?._links?.next, session.cloudId, parentPageId) };
+}
+
+async function loadVerifiedAnswerKey(ctx, base, session, parentPageId, item, fileHash) {
+  assertAttachmentSize(item, MAX_ANSWER_KEY_BYTES);
+  const bytes = await downloadAttachmentBytes(ctx, base, session, parentPageId, String(item.id), MAX_ANSWER_KEY_BYTES);
+  let parsed;
+  try { parsed = JSON.parse(decoder.decode(bytes)); } catch { return null; }
+  return isValidAnswerKey(parsed, fileHash) ? parsed : null;
+}
+
 // A published answer key is a JSON attachment on the library root whose comment is
 // "sha256:<paper file hash>". Returns the parsed ledger, or null when none is published.
 async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
@@ -434,29 +455,73 @@ async function findPublishedAnswerKey(ctx, session, cfg, fileHash) {
   let item;
   let cursor = null;
   for (let page = 0; page < MAX_ANSWER_KEY_PAGES; page++) {
-    const response = await confluenceInternal.callUpstream(
-      ctx.fetchImpl,
-      `${base}/wiki/api/v2/pages/${cfg.parentPageId}/attachments?limit=${PAGE_LIMIT}&status=current&mediaType=application%2Fjson` +
-        (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''),
-      { headers: confluenceInternal.authHeaders(session.accessToken) },
-    );
-    if (response.status === 404) fail(403, 'parent_not_allowed');
-    const payload = await confluenceInternal.readUpstreamJson(response);
-    if (!Array.isArray(payload?.results)) fail(502, 'upstream_invalid');
-    item = payload.results.find(entry => isAnswerKeyAttachment(entry, cfg.parentPageId, wanted));
-    cursor = cursorFromNext(payload?._links?.next, session.cloudId, cfg.parentPageId);
+    const listed = await readAnswerKeyPage(ctx, session, base, cfg.parentPageId, cursor);
+    item = listed.results.find(entry => isAnswerKeyAttachment(entry, cfg.parentPageId, wanted));
+    cursor = listed.cursor;
     if (item || !cursor) break;
   }
   if (!item) return null;
-  assertAttachmentSize(item, MAX_ANSWER_KEY_BYTES);
-  const bytes = await downloadAttachmentBytes(ctx, base, session, cfg.parentPageId, String(item.id), MAX_ANSWER_KEY_BYTES);
-  let parsed;
-  try { parsed = JSON.parse(decoder.decode(bytes)); } catch { return null; }
-  return isValidAnswerKey(parsed, fileHash) ? parsed : null;
+  return loadVerifiedAnswerKey(ctx, base, session, cfg.parentPageId, item, fileHash);
+}
+
+function listedAnswerKeyHash(entry, parentPageId) {
+  if (!entry || typeof entry !== 'object' || entry.status !== 'current') return null;
+  if (typeof entry.title !== 'string' || !ANSWER_KEY_TITLE.test(entry.title)) return null;
+  if (!isDirectRootContainer(entry, parentPageId, false)) return null;
+  if (baseMediaType(entry.mediaType) !== 'application/json' || typeof entry.comment !== 'string') return null;
+  return ANSWER_KEY_COMMENT.exec(entry.comment.trim().toLowerCase())?.[1] ?? null;
+}
+
+// One unreadable or missing key must not hide the others; upstream outages still fail the list.
+async function loadListedAnswerKey(ctx, base, session, parentPageId, item, fileHash) {
+  try {
+    return await loadVerifiedAnswerKey(ctx, base, session, parentPageId, item, fileHash);
+  } catch (error) {
+    if (error instanceof GatewayError && (error.status === 404 || error.status === 413)) return null;
+    throw error;
+  }
+}
+
+async function listPublishedAnswerKeys(ctx, session, cfg) {
+  await confluenceInternal.confine(ctx.fetchImpl, session.accessToken, session.cloudId, cfg.parentPageId);
+  const base = confluenceInternal.cloudBase(session.cloudId);
+  const found = new Map();
+  let cursor = null;
+  for (let page = 0; page < MAX_ANSWER_KEY_PAGES; page++) {
+    const listed = await readAnswerKeyPage(ctx, session, base, cfg.parentPageId, cursor);
+    for (const entry of listed.results) {
+      const hash = listedAnswerKeyHash(entry, cfg.parentPageId);
+      if (hash && !found.has(hash)) found.set(hash, entry);
+    }
+    cursor = listed.cursor;
+    if (!cursor) break;
+  }
+  const entries = [...found];
+  const keys = new Array(entries.length);
+  let nextIndex = 0;
+  async function loadNext() {
+    while (nextIndex < entries.length) {
+      const index = nextIndex++;
+      const [hash, item] = entries[index];
+      keys[index] = await loadListedAnswerKey(ctx, base, session, cfg.parentPageId, item, hash);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(ANSWER_KEY_CONCURRENCY, entries.length) }, loadNext));
+  const items = {};
+  entries.forEach(([hash], index) => {
+    if (keys[index]) items[hash] = { week: keys[index].week, defectCount: keys[index].defects.length };
+  });
+  return json(200, { ok: true, items });
 }
 
 export async function handleW8AnswerKeys(ctx, session) {
-  const rawHash = new URL(ctx.request.url).searchParams.get('fileHash') || '';
+  const params = new URL(ctx.request.url).searchParams;
+  if (params.has('list') && params.has('fileHash')) fail(400, 'invalid_request');
+  if (params.get('list') === '1') {
+    const { cfg } = await requireAttachmentsContext(ctx, session, false);
+    return listPublishedAnswerKeys(ctx, session, cfg);
+  }
+  const rawHash = params.get('fileHash') || '';
   if (!FILE_HASH_RE.test(rawHash)) fail(400, 'invalid_request');
   const { cfg } = await requireAttachmentsContext(ctx, session, false);
   const key = await findPublishedAnswerKey(ctx, session, cfg, rawHash.toLowerCase());

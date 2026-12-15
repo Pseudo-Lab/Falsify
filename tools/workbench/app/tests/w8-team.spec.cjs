@@ -706,6 +706,22 @@ test('team library reads use the current session for lists, details, and PDF byt
   await assert.rejects(t.api.getBluePrompt('att999'), e => e.code === 'auth_required');
 });
 
+test('listAnswerKeyMetas reads the answer-key index with the session bearer', async () => {
+  const items = { ['a'.repeat(64)]: { week: 'W3', defectCount: 5 } };
+  const t = setup({ routes(method, path, init, defaults) {
+    if (method === 'GET' && path === '/v1/w8/answer-keys?list=1') {
+      assert.match(init.headers.authorization, /^Bearer /);
+      return { status: 200, body: { items } };
+    }
+    return defaults(method, path, init);
+  } });
+  await assert.rejects(t.api.listAnswerKeyMetas(), e => e.code === 'auth_required');
+  await t.api.connect();
+  assert.equal(JSON.stringify((await t.api.listAnswerKeyMetas()).items), JSON.stringify(items));
+  assert.equal(t.calls.at(-1).path, '/v1/w8/answer-keys?list=1');
+  assert.equal(t.calls.at(-1).method, 'GET');
+});
+
 const AI_BASE = 'https://ai.test';
 const JOB_ID = '0123abcd-4567-89ab-cdef-0123456789ab';
 function aiSetup(handler, config = { apiBase: BASE, provider: 'confluence', hostedAi: { apiBase: AI_BASE } }) {

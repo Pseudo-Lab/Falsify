@@ -78,7 +78,8 @@
   }
   function answerKeyBadge(paper) {
     if (paper.error) return paper.error;
-    if (!paper.hash || paper.answerKey === undefined) return '확인 중…';
+    if (!paper.hash) return paper.source === 'team' ? 'PDF 불러오는 중…' : '파일 확인 중…';
+    if (paper.answerKey === undefined) return '정답지 확인 중…';
     if (!paper.answerKey) return '미채점 (Confluence 미연결)';
     return paper.answerKey.available ? '공개 정답지 ✓ (' + paper.answerKey.week + ' · ' + paper.answerKey.defectCount + '결함)' : '정답지 없음';
   }
@@ -148,8 +149,11 @@
         { id: 'p2', label: '교차 검증 BLUE (P2 v8.1)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
       models: new Set(), effortByModel: {}, levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
-      consent: false, authMode: '', runner: null, clock: 0, shown: false, destroyed: false,
+      consent: false, authMode: '', runner: null, clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
     };
+    // Session memory only: a new connection generation empties each cache on its next use, and a failed load is forgotten.
+    const answerKeyCache = { gen: null, pending: null };
+    const paperCache = { gen: null, entries: new Map() };
     const n = {};
     const td = value => el(doc, 'td', { text: String(value ?? '') });
     const thead = labels => el(doc, 'thead', {}, el(doc, 'tr', {}, ...labels.map(text => el(doc, 'th', { scope: 'col', text }))));
@@ -167,30 +171,83 @@
     const needsTeam = () => st.papers.some(p => p.source === 'team') || st.prompts.some(p => p.selected && p.id.startsWith('team:'));
 
     /* ---------- papers ---------- */
-    async function fillPaper(paper, bytes) {
+    function loadAnswerKeyIndex() {
+      if (!team.isConnected()) return Promise.resolve(null);
+      const gen = team.connectionGeneration();
+      if (answerKeyCache.gen !== gen) Object.assign(answerKeyCache, { gen, pending: null });
+      if (!answerKeyCache.pending) {
+        const pending = team.listAnswerKeyMetas().then(res => (res && typeof res.items === 'object' && res.items ? res.items : {}));
+        answerKeyCache.pending = pending;
+        pending.catch(() => { if (answerKeyCache.pending === pending) answerKeyCache.pending = null; });
+      }
+      return answerKeyCache.pending;
+    }
+    async function lookupAnswerKey(hash) {
+      let index;
+      try { index = await loadAnswerKeyIndex(); }
+      catch { return team.isConnected() ? team.getAnswerKeyMeta(hash).catch(() => ({ available: false })) : null; }
+      if (!index) return null;
+      const hit = index[hash];
+      return hit ? { available: true, week: hit.week, defectCount: hit.defectCount } : { available: false };
+    }
+    function loadTeamPdf(attachmentId) {
+      const gen = team.connectionGeneration();
+      if (paperCache.gen !== gen) { paperCache.gen = gen; paperCache.entries.clear(); }
+      let pending = paperCache.entries.get(attachmentId);
+      if (!pending) {
+        pending = team.getPaperAttachment(attachmentId).then(blobBytes).then(async bytes => ({ bytes, hash: await sha256Hex(cryptoApi, bytes) }));
+        paperCache.entries.set(attachmentId, pending);
+        pending.catch(() => { if (paperCache.entries.get(attachmentId) === pending) paperCache.entries.delete(attachmentId); });
+      }
+      return pending;
+    }
+    function dropStaleTeamPapers() {
+      const before = st.papers.length;
+      st.papers = st.papers.filter(p => p.source !== 'team' || (team.isConnected() && p.gen === team.connectionGeneration()));
+      return st.papers.length !== before;
+    }
+    async function fillPaper(paper, bytes, hash) {
       paper.bytes = bytes;
-      paper.hash = await sha256Hex(cryptoApi, bytes);
-      paper.answerKey = team.isConnected() ? await team.getAnswerKeyMeta(paper.hash).catch(() => ({ available: false })) : null;
+      paper.hash = hash || await sha256Hex(cryptoApi, bytes);
+      const gen = team.connectionGeneration();
+      if (!team.isConnected()) { paper.answerKey = null; return; }
+      paintPapers();
+      const meta = await lookupAnswerKey(paper.hash);
+      if (team.connectionGeneration() !== gen) {
+        if (paper.source === 'local' && !team.isConnected()) paper.answerKey = null;
+        dropStaleTeamPapers();
+        return;
+      }
+      paper.answerKey = meta;
     }
     async function addTeamPaper(item) {
-      const paper = { key: 'att:' + item.attachmentId, source: 'team', label: item.title, hash: '', bytes: null };
+      const gen = team.connectionGeneration();
+      const paper = { key: 'att:' + item.attachmentId, source: 'team', label: item.title, hash: '', bytes: null, gen };
       st.papers.push(paper);
       paintPapers();
-      try { await fillPaper(paper, await blobBytes(await team.getPaperAttachment(item.attachmentId))); }
-      catch (err) { paper.error = err.message || 'PDF를 받지 못했어요.'; }
+      const loaded = await loadTeamPdf(item.attachmentId).catch(err => ({ error: err.message || 'PDF를 받지 못했어요.' }));
+      if (team.connectionGeneration() !== gen) { dropStaleTeamPapers(); paintPapers(); return; }
+      if (loaded.error) paper.error = loaded.error;
+      else await fillPaper(paper, loaded.bytes, loaded.hash);
       paintPapers();
     }
     async function addLocalFiles(files) {
       const added = files.map(file => ({ key: 'local:' + ++st.localSeq, source: 'local', label: file.name, file, hash: '', bytes: null }));
       st.papers.push(...added);
       paintPapers();
-      await Promise.all(added.map(async paper => fillPaper(paper, await blobBytes(paper.file))));
-      paintPapers();
+      await Promise.all(added.map(async paper => {
+        try { await fillPaper(paper, await blobBytes(paper.file)); } catch { paper.error = 'PDF를 읽지 못했어요.'; }
+        paintPapers();
+      }));
     }
     function removePaper(key) { st.papers = st.papers.filter(p => p.key !== key); paintPapers(); }
     async function refreshAnswerKeys() {
+      const gen = team.connectionGeneration();
       const unknown = st.papers.filter(p => p.hash && !p.answerKey);
-      await Promise.all(unknown.map(async p => { p.answerKey = team.isConnected() ? await team.getAnswerKeyMeta(p.hash).catch(() => ({ available: false })) : null; }));
+      await Promise.all(unknown.map(async p => {
+        const meta = await lookupAnswerKey(p.hash);
+        if (team.connectionGeneration() === gen) p.answerKey = meta;
+      }));
     }
     async function fetchPage(list, cursor, map) {
       const res = await list(cursor ? { cursor } : {});
@@ -199,6 +256,7 @@
     }
     async function loadAttachments(more) {
       if (!team.isConnected()) { st.attachments = []; st.attCursor = ''; n.attStatus.textContent = '팀 PDF는 Confluence에 연결하면 고를 수 있어요.'; return paintPapers(); }
+      if (!more) void loadAnswerKeyIndex().catch(() => {});
       n.attStatus.textContent = '팀 PDF 목록을 불러오는 중…';
       try {
         const page = await fetchPage(team.listPaperAttachments, more && st.attCursor, i => ({ attachmentId: String(i.attachmentId), title: String(i.title || '첨부 PDF') }));
@@ -378,13 +436,14 @@
     }
     function startProblem(plan) {
       if (!st.caps) return 'AI 서버 정보를 불러오지 못했어요. 잠시 후 다시 열어 주세요.';
-      if (st.papers.some(p => !p.hash && !p.error)) return 'PDF를 준비하는 중이에요. 잠시 후 다시 눌러 주세요.';
+      if (st.papers.some(p => (!p.hash || p.answerKey === undefined) && !p.error)) return 'PDF와 정답지 여부를 확인하는 중이에요. 잠시 후 다시 눌러 주세요.';
       if (!plan.totalCount) return '논문, 모델, 프롬프트를 하나 이상 골라 주세요.';
       if (needsTeam() && !team.isConnected()) return '팀 PDF·팀 프롬프트는 Confluence에 연결해야 실행할 수 있어요.';
       if (st.levels.externalOracle !== 'off' && !st.consent) return '외부 오라클 전송 범위에 동의해야 실행할 수 있어요.';
       return '';
     }
     function startBatch() {
+      if (dropStaleTeamPapers()) paintPapers();
       const problem = startProblem(paintPreview());
       n.queueStatus.textContent = problem;
       if (problem) return;
@@ -563,6 +622,12 @@
 
     /* ---------- lifecycle ---------- */
     async function refreshTeam() {
+      if (!team.isConnected() || team.connectionGeneration() !== st.sessionGen) {
+        dropStaleTeamPapers();
+        for (const p of st.papers) if (p.source === 'local') p.answerKey = team.isConnected() ? undefined : null;
+        st.sessionGen = team.connectionGeneration();
+        paintPapers();
+      }
       await loadCaps();
       await refreshAnswerKeys();
       paintModels();

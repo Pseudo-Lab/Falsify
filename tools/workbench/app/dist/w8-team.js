@@ -828,6 +828,10 @@
       return paperRequest('GET', '/v1/w8/answer-keys?fileHash=' + encodeURIComponent(answerKeyHash(fileHash)), { base });
     }
 
+    function listAnswerKeyMetas({ base } = {}) {
+      return paperRequest('GET', '/v1/w8/answer-keys?list=1', { base });
+    }
+
     function gradeWithPublishedKey(fileHash, findings, { base } = {}) {
       return paperRequest('POST', '/v1/w8/grade', { base, body: { fileHash: answerKeyHash(fileHash), findings } });
     }
@@ -1184,6 +1188,7 @@
       getBluePrompt,
       getPaper,
       getAnswerKeyMeta,
+      listAnswerKeyMetas,
       gradeWithPublishedKey,
       paperSync,
       checkRemote,
@@ -1235,6 +1240,7 @@
     getBluePrompt: (id, opts) => instance().getBluePrompt(id, opts),
     getPaper: (id, opts) => instance().getPaper(id, opts),
     getAnswerKeyMeta: (fileHash, opts) => instance().getAnswerKeyMeta(fileHash, opts),
+    listAnswerKeyMetas: opts => instance().listAnswerKeyMetas(opts),
     gradeWithPublishedKey: (fileHash, findings, opts) => instance().gradeWithPublishedKey(fileHash, findings, opts),
     paperSync: (payload, opts) => instance().paperSync(payload, opts),
     checkRemote: args => instance().checkRemote(args),

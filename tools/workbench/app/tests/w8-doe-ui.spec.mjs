@@ -59,7 +59,7 @@ function makeDoc() {
 }
 
 function makeTeam({ connected = true, attachments = [], keys = {} } = {}) {
-  const calls = { aiRequest: [], getPaperAttachment: [], getAnswerKeyMeta: [] };
+  const calls = { aiRequest: [], getPaperAttachment: [], getAnswerKeyMeta: [], listAnswerKeyMetas: 0 };
   const team = {
     connected, gen: 3,
     isConnected: () => team.connected,
@@ -68,6 +68,8 @@ function makeTeam({ connected = true, attachments = [], keys = {} } = {}) {
     listPaperAttachments: async () => ({ items: attachments, nextCursor: '' }),
     async getPaperAttachment(id) { calls.getPaperAttachment.push(id); return new Blob([PDF_TEAM]); },
     async getAnswerKeyMeta(hash) { calls.getAnswerKeyMeta.push(hash); return keys[hash] || { available: false }; },
+    listAnswerKeyMetas() { calls.listAnswerKeyMetas++; return team.answerKeyIndex(); },
+    answerKeyIndex: async () => ({ items: keys }),
     listBluePrompts: async () => ({ items: [], nextCursor: '' }),
     getBluePrompt: async id => ({ text: 'TEAM ' + id }),
     gradeWithPublishedKey: async () => ({}),
@@ -182,7 +184,7 @@ test('static hygiene: safe DOM only, no inline style, dialogs, run events, beare
   assert.match(WORKBENCH, /doeView \|\|= Promise\.resolve\(paperSync\?\.ready\)/);
 });
 
-test('team PDFs are downloaded and hashed only when selected, then show the answer-key badge', async () => {
+test('team PDFs are downloaded and hashed only when selected, then show the answer-key badge from one index read', async () => {
   const hash = sha(PDF_TEAM);
   const t = await mountView({ team: {
     attachments: [{ attachmentId: 'a1', title: '[W3] one.pdf' }, { attachmentId: 'a2', title: '[W5] two.pdf' }],
@@ -193,11 +195,13 @@ test('team PDFs are downloaded and hashed only when selected, then show the answ
   await until(() => t.byId('w8-doe-att-list').children.length === 2, 'attachments listed');
   assert.deepEqual(t.calls.getPaperAttachment, [], 'listing never downloads PDFs');
   toggle(t.inputIn('w8-doe-att-list')[0]);
-  await until(() => t.byId('w8-doe-att-list').textContent.includes('공개 정답지 ✓ (W3 · 5결함)'), 'badge shown');
-  assert.deepEqual(t.calls.getPaperAttachment, ['a1']);
-  assert.deepEqual(t.calls.getAnswerKeyMeta, [hash]);
+  toggle(t.inputIn('w8-doe-att-list')[1]);
+  await until(() => t.byId('w8-doe-att-list').textContent.split('공개 정답지 ✓ (W3 · 5결함)').length - 1 === 2, 'badges shown');
+  assert.deepEqual(t.calls.getPaperAttachment, ['a1', 'a2']);
+  assert.equal(t.calls.listAnswerKeyMetas, 1);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, [], 'the index answers every selected PDF');
   assert.match(t.host.textContent, /Confluence 인증으로만 실행해요/);
-  assert.equal(t.byId('w8-doe-preview').textContent, '총 4건 (= 논문 1 × 조건 2 × 반복 2) · 업로드 1회(중복 제거)');
+  assert.equal(t.byId('w8-doe-preview').textContent, '총 8건 (= 논문 2 × 조건 2 × 반복 2) · 업로드 1회(중복 제거)');
   assert.equal(t.rec.specs.at(-1).papers[0].hasAnswerKey, true);
   t.view.destroy();
 });
@@ -382,6 +386,7 @@ test('real core + ui integration: single dedup upload, unstringified job body, a
       listPaperAttachments: async () => ({ items: [] }),
       listBluePrompts: async () => ({ items: [] }),
       getAnswerKeyMeta: async () => ({ available: true, week: 'W9', defectCount: 2 }),
+      listAnswerKeyMetas: async () => ({ items: { [hash]: { week: 'W9', defectCount: 2 } } }),
       aiRequest: async (base, path, opts) => {
         if (path === '/v1/ai/capabilities') {
           return { enabled: true, models: ['claude-fable-5-2'], efforts: ['low', 'high', 'max'], modelProviders: { 'claude-fable-5-2': 'anthropic' }, limits: { maxUploadBytes: 33554432, maxPromptChars: 32000, maxCallsPerJob: 24, activeJobsPerOwner: 15, jobsPerOwnerHour: 120 } };
@@ -457,4 +462,166 @@ test('disconnected views share one public capabilities request per AI base; conn
   const c = await mountView({ team: { connected: true } });
   assert.deepEqual(capCalls(c).map(x => x.opts), [{ auth: true }], 'a connected view never reads the public cache');
   for (const t of [a, b, c]) t.view.destroy();
+});
+
+const settle = () => new Promise(r => setTimeout(r, 20));
+const gate = () => { let open; const promise = new Promise(r => { open = r; }); return { promise, open }; };
+const sync = (t, status) => t.doc.dispatchEvent(new CustomEvent('falsify:w8-paper-sync', { detail: { status } }));
+const ONE_ATT = [{ attachmentId: 'a1', title: 'one.pdf' }];
+function pickLocal(t, files) {
+  const picker = t.byId('w8-doe-files');
+  picker.files = files;
+  picker.dispatchEvent(new Event('change'));
+}
+
+test('within one session a team PDF is downloaded once across uncheck, recheck and mid-download toggles', async () => {
+  const t = await mountView({ team: { attachments: ONE_ATT } });
+  const pdf = gate();
+  const download = t.team.getPaperAttachment;
+  t.team.getPaperAttachment = async id => { const blob = await download.call(t.team, id); await pdf.promise; return blob; };
+  t.view.show();
+  await until(() => t.byId('w8-doe-att-list').children.length === 1, 'attachments listed');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  toggle(t.inputIn('w8-doe-att-list')[0], false);
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  pdf.open();
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('정답지 없음'), 'badge shown');
+  toggle(t.inputIn('w8-doe-att-list')[0], false);
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('정답지 없음'), 'badge shown again');
+  assert.deepEqual(t.calls.getPaperAttachment, ['a1']);
+  assert.equal(t.view.state().papers, 1);
+  t.view.destroy();
+});
+
+test('session generation: same-gen connect keeps caches; disconnect or a new gen drops team PDFs and refetches', async () => {
+  const hash = sha(PDF_TEAM);
+  const t = await mountView({ team: { attachments: ONE_ATT, keys: { [hash]: { available: true, week: 'W3', defectCount: 5 } } } });
+  t.view.show();
+  await until(() => t.byId('w8-doe-att-list').children.length === 1, 'attachments listed');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('공개 정답지 ✓'), 'badge shown');
+  sync(t, 'connected');
+  await settle();
+  assert.equal(t.calls.listAnswerKeyMetas, 1, 'same generation reuses the index');
+  assert.deepEqual(t.calls.getPaperAttachment, ['a1']);
+  assert.equal(t.view.state().papers, 1);
+
+  t.team.connected = false;
+  t.team.gen++;
+  sync(t, 'disconnected');
+  assert.equal(t.view.state().papers, 0, 'team PDFs of the old session leave at once');
+  t.team.connected = true;
+  t.team.gen++;
+  sync(t, 'connected');
+  await settle();
+  assert.equal(t.calls.listAnswerKeyMetas, 2, 'a new generation reads the index again');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('공개 정답지 ✓'), 'badge shown in the new session');
+  assert.deepEqual(t.calls.getPaperAttachment, ['a1', 'a1'], 'a new generation downloads again');
+
+  const index = gate();
+  t.team.answerKeyIndex = async () => { await index.promise; return { items: { [sha(PDF_A)]: { week: 'OLD', defectCount: 9 } } }; };
+  t.team.gen++;
+  pickLocal(t, [new File([PDF_A], 'a.pdf')]);
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('정답지 확인 중…'), 'local waits for the index');
+  t.team.gen++;
+  index.open();
+  await settle();
+  assert.match(t.byId('w8-doe-local-list').textContent, /정답지 확인 중…/, 'a stale index never fills the badge');
+  t.byId('w8-doe-start').click();
+  assert.equal(t.view.state().papers, 1, 'start drops the team PDF whose generation changed without an event');
+  assert.equal(t.byId('w8-doe-att-list').textContent.includes('공개 정답지'), false);
+
+  const expired = gate();
+  t.team.answerKeyIndex = async () => { await expired.promise; t.team.connected = false; t.team.gen++; throw Object.assign(new Error('expired'), { status: 401 }); };
+  pickLocal(t, [new File([PDF_B], 'b.pdf')]);
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('b.pdf'), 'second local added');
+  expired.open();
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('미채점 (Confluence 미연결)'), 'disconnect mid-lookup clears local gate without sync event');
+  t.view.destroy();
+});
+
+test('while a reconnect is loading capabilities, local PDFs show the answer-key check and cannot start', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.match(t.byId('w8-doe-local-list').textContent, /미채점/);
+  const caps = gate();
+  const ai = t.team.aiRequest;
+  t.team.aiRequest = async (base, path, opts) => { if (path === '/v1/ai/capabilities') await caps.promise; return ai.call(t.team, base, path, opts); };
+  t.team.connected = true;
+  t.team.gen++;
+  sync(t, 'connected');
+  assert.match(t.byId('w8-doe-local-list').textContent, /정답지 확인 중…/);
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, 'PDF와 정답지 여부를 확인하는 중이에요. 잠시 후 다시 눌러 주세요.');
+  assert.equal(t.rec.runners.length, 1);
+  caps.open();
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('정답지 없음'), 'answer key resolved');
+  t.byId('w8-doe-start').click();
+  assert.equal(t.rec.runners.length, 2);
+  t.view.destroy();
+});
+
+test('a failed index read falls back to the single lookup and is retried on the next selection', async () => {
+  const hashA = sha(PDF_A);
+  const t = await mountView({ team: { keys: { [hashA]: { available: true, week: 'W4', defectCount: 3 } } } });
+  t.team.answerKeyIndex = async () => { throw Object.assign(new Error('rate limited'), { status: 429 }); };
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.match(t.byId('w8-doe-local-list').textContent, /공개 정답지 ✓ \(W4 · 3결함\)/);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, [hashA]);
+  t.team.answerKeyIndex = async () => ({ items: { [sha(PDF_B)]: { week: 'W5', defectCount: 1 } } });
+  pickLocal(t, [new File([PDF_B], 'b.pdf')]);
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('W5 · 1결함'), 'second badge from the index');
+  assert.equal(t.calls.listAnswerKeyMetas, 2);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, [hashA]);
+  t.view.destroy();
+});
+
+test('an index miss means no answer key without a single lookup', async () => {
+  const t = await mountView();
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.match(t.byId('w8-doe-local-list').textContent, /정답지 없음/);
+  assert.equal(t.calls.listAnswerKeyMetas, 1);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, []);
+  t.view.destroy();
+});
+
+test('team PDF badge steps from download to answer-key check, and start waits for both', async () => {
+  const t = await mountView({ team: { attachments: ONE_ATT } });
+  const pdf = gate();
+  const index = gate();
+  const download = t.team.getPaperAttachment;
+  t.team.getPaperAttachment = async id => { const blob = await download.call(t.team, id); await pdf.promise; return blob; };
+  t.team.answerKeyIndex = async () => { await index.promise; return { items: {} }; };
+  t.view.show();
+  await until(() => t.byId('w8-doe-att-list').children.length === 1, 'attachments listed');
+  assert.equal(t.calls.listAnswerKeyMetas, 1, 'opening the view reads the index ahead');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  assert.match(t.byId('w8-doe-att-list').textContent, /PDF 불러오는 중…/);
+  const blocked = 'PDF와 정답지 여부를 확인하는 중이에요. 잠시 후 다시 눌러 주세요.';
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, blocked);
+  pdf.open();
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('정답지 확인 중…'), 'answer-key step');
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, blocked);
+  index.open();
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('정답지 없음'), 'answer key resolved');
+  assert.equal(t.calls.listAnswerKeyMetas, 1);
+  assert.deepEqual(t.calls.getAnswerKeyMeta, []);
+  assert.equal(t.rec.runners.length, 1);
+  t.view.destroy();
+});
+
+test('local PDFs appear one by one and an unreadable file shows its own badge', async () => {
+  const t = await mountView({ team: { connected: false } });
+  const read = gate();
+  const bad = { name: 'bad.pdf', arrayBuffer: async () => { await read.promise; throw new Error('read failed'); } };
+  pickLocal(t, [bad, new File([PDF_A], 'a.pdf')]);
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('미채점 (Confluence 미연결)'), 'readable file shown first');
+  assert.match(t.byId('w8-doe-local-list').textContent, /파일 확인 중…/);
+  read.open();
+  await until(() => t.byId('w8-doe-local-list').textContent.includes('PDF를 읽지 못했어요.'), 'failed file badge');
+  t.view.destroy();
 });

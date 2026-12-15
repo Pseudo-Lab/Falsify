@@ -1203,9 +1203,66 @@ describe('confluence gateway', { concurrency: false }, () => {
     }));
     assert.equal(result.json.error.code, 'upstream_unavailable');
     assert.ok(Date.now() - start < 500);
+    // accessible-resources, then space, page, restriction-state and ancestors in parallel.
+    const expired = calls;
+    assert.equal(expired, 5);
     await new Promise(resolve => setTimeout(resolve, 130));
-    assert.equal(calls, 3);
     assert.equal(cancelled, true);
+    assert.equal(calls, expired, 'no upstream call after expiry');
+  });
+
+  test('confine reads ancestor restrictions with bounded concurrency', async () => {
+    const minted = await mint();
+    const ancestors = Array.from({ length: 7 }, (_, i) => ({ id: String(2000 + i), type: 'page' }));
+    const mock = mockUpstream({ ancestors, children: [] });
+    let active = 0, peak = 0, reads = 0;
+    const fetchImpl = async (url, init) => {
+      if (!/\/pages\/20\d\d\/restriction-state$/.test(new URL(url).pathname)) return mock.fetchImpl(url, init);
+      active++; peak = Math.max(peak, active); reads++;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      active--;
+      return mock.fetchImpl(url, init);
+    };
+    const listed = await read(await gateway('/v1/confluence/archives', { headers: { Authorization: `Bearer ${minted.session}` }, fetchImpl }));
+    assert.equal(listed.status, 200);
+    assert.equal(reads, 7);
+    assert.ok(peak > 1 && peak <= 5, `peak ${peak}`);
+  });
+
+  test('confine keeps space before parent, caps ancestors, and checks the site before any wiki call', async () => {
+    const minted = await mint();
+    const list = async mock => read(await gateway('/v1/confluence/archives', {
+      headers: { Authorization: `Bearer ${minted.session}` }, fetchImpl: mock.fetchImpl,
+    }));
+    const bothDenied = await list(mockUpstream({ spaceStatus: 403, parentStatus: 403 }));
+    assert.equal(bothDenied.status, 403);
+    assert.equal(bothDenied.json.error.code, 'space_not_allowed');
+
+    const base = mockUpstream({ children: [] });
+    const ancestorPages = [];
+    const chain = start => Array.from({ length: 25 }, (_, i) => ({ id: String(start + i), type: 'page' }));
+    const next = id => `https://api.atlassian.com/ex/confluence/${CLOUD}/wiki/api/v2/pages/${id}/ancestors`;
+    const deep = {
+      calls: base.calls,
+      fetchImpl: async (url, init) => {
+        const match = /\/pages\/([0-9]+)\/ancestors$/.exec(new URL(url).pathname);
+        if (match) ancestorPages.push(match[1]);
+        if (match?.[1] === PARENT) return jsonResponse(200, { results: chain(2000), _links: { next: next('2000') } });
+        if (match?.[1] === '2000') return jsonResponse(200, { results: chain(3000), _links: { next: next('3000') } });
+        return base.fetchImpl(url, init);
+      },
+    };
+    const tooDeep = await list(deep);
+    assert.equal(tooDeep.status, 403);
+    assert.equal(tooDeep.json.error.code, 'parent_not_allowed');
+    assert.deepEqual(ancestorPages, [PARENT, '2000']);
+    assert.equal(base.calls.some(call => /\/pages\/30\d\d\/restriction-state$/.test(call.path)), false);
+
+    const foreign = mockUpstream({ resources: [{ id: '22222222-2222-2222-2222-222222222222', url: SITE }] });
+    const wrongSite = await list(foreign);
+    assert.equal(wrongSite.status, 403);
+    assert.equal(wrongSite.json.error.code, 'site_not_allowed');
+    assert.equal(foreign.calls.some(call => call.path.includes('/wiki/')), false);
   });
 
   test('global expiry after page creation reports readBack and starts no later writes', async () => {
