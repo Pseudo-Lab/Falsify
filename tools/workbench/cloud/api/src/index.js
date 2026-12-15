@@ -11,9 +11,6 @@ import { handleW8, matchW8 } from './w8-team.mjs';
 import { hostingEnabled } from './ai-identity.mjs';
 import { aiFetch } from './ai-runtime-client.mjs';
 import { handleAiRequest, isAiPreviewOriginAllowed, matchAi } from './ai-gateway.mjs';
-import { boothEnabled, handleBoothRequest, matchBooth } from './booth.mjs';
-import { createRecipe, handleBoothRecipeRequest, matchBoothRecipes, missionText, missionsList } from './booth-recipes.mjs';
-import { handleAgentMcp } from './agent-mcp.mjs';
 import { handlePaperSearchRequest, matchPaperSearch } from './paper-search.mjs';
 
 const SCHEMA = 'falsify.cloud.v1';
@@ -724,14 +721,9 @@ async function dispatchApiRequest(request, env, url, matched, config) {
   return methods[request.method]({ request, env, url, id: matched.id, settings: config });
 }
 
-// Booth, paper search, AI, W8 paper links, W8 team, Confluence and legacy records routes stay distinct; none of them fall through.
+// Paper search, AI, W8 paper links, W8 team, Confluence and legacy records routes stay distinct; none of them fall through.
 function matchRequest(pathname, teamEnabled) {
-  const none = { recipes: null, mcp: null, booth: null, papers: null, ai: null, paperLinks: null, w8: null, confluence: null, matched: null };
-  const recipes = matchBoothRecipes(pathname);
-  if (recipes) return { ...none, recipes };
-  if (pathname === '/mcp') return { ...none, mcp: { template: '/mcp' } };
-  const booth = matchBooth(pathname);
-  if (booth) return { ...none, booth };
+  const none = { papers: null, ai: null, paperLinks: null, w8: null, confluence: null, matched: null };
   const papers = matchPaperSearch(pathname);
   if (papers) return { ...none, papers };
   const ai = matchAi(pathname);
@@ -745,14 +737,13 @@ function matchRequest(pathname, teamEnabled) {
   return { ...none, matched: route(pathname) };
 }
 
-function logRouteFor({ recipes, mcp, booth, papers, ai, paperLinks, w8, confluence, matched }) {
-  return recipes?.template ?? mcp?.template ?? booth?.template ?? papers?.template ?? ai?.template ?? paperLinks?.template ?? w8?.template ?? confluence?.template ?? matched?.template ?? 'unmatched';
+function logRouteFor({ papers, ai, paperLinks, w8, confluence, matched }) {
+  return papers?.template ?? ai?.template ?? paperLinks?.template ?? w8?.template ?? confluence?.template ?? matched?.template ?? 'unmatched';
 }
 
 // The OAuth callback is a top-level navigation from Atlassian, not a frontend XHR.
-// Recipe, mission-text and public W8 paper-link reads are public CORS "*" routes without credentials.
+// Public W8 paper-link reads are public CORS "*" routes without credentials.
 function originGateOpen(matched, origin, allowed, request) {
-  if (matched.recipes || matched.mcp) return true;
   if (matched.confluence?.template === '/v1/confluence/auth/callback') return true;
   if (matched.paperLinks && isPublicPaperLinkRead(matched.paperLinks, request, allowed)) return true;
   return origin === null || allowed;
@@ -768,28 +759,10 @@ function aiDependencies(request, env) {
   };
 }
 
-// /mcp is open to any Origin (no credentials; recipe creation has its own rate limits). OPTIONS is answered
-// here so the preflight works whatever the MCP module does. GET and DELETE (no SSE, no session) are 405.
-const MCP_PREFLIGHT = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Authorization',
-  'Access-Control-Max-Age': '600',
-  'Cache-Control': 'no-store',
-};
-
-function dispatchMcp(request, env) {
-  if (!boothEnabled(env)) throw fail(404, 'not_found');
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: MCP_PREFLIGHT });
-  if (request.method !== 'POST') throw fail(405, 'method_not_allowed', { Allow: 'POST, OPTIONS' });
-  return handleAgentMcp(request, env, { createRecipe, missionsList, missionText: paperId => missionText(paperId, env) });
-}
-
-// Recipe routes already carry Access-Control-Allow-Origin "*". /mcp and anonymous W8 paper-link reads
-// answer "*" without credentials. Everything else (including W8 paper-link writes) echoes an allowed Origin only.
+// Anonymous W8 paper-link reads answer "*" without credentials. Everything else (including W8 paper-link
+// writes) echoes an allowed Origin only.
 function finishCors(response, matched, origin, allowed, request) {
-  if (matched.recipes) return response;
-  const publicCors = Boolean(matched.mcp) || Boolean(matched.paperLinks && isPublicPaperLinkRead(matched.paperLinks, request, allowed));
+  const publicCors = Boolean(matched.paperLinks && isPublicPaperLinkRead(matched.paperLinks, request, allowed));
   if (!publicCors) return withCors(response, origin, allowed);
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', '*');
@@ -798,21 +771,6 @@ function finishCors(response, matched, origin, allowed, request) {
 }
 
 async function dispatchRequest(request, env, url, matched, config, allowed) {
-  if (matched.recipes) {
-    return handleBoothRecipeRequest({ request, env, url, match: matched.recipes, clientIp: clientIp(request) });
-  }
-  if (matched.mcp) return dispatchMcp(request, env);
-  if (matched.booth) {
-    const fetchImpl = budgetedFetch(aiFetch(env), 15000);
-    return handleBoothRequest({
-      request,
-      env,
-      url,
-      match: matched.booth,
-      fetchImpl,
-      deps: { ...aiDependencies(request, env), fetchImpl },
-    });
-  }
   if (matched.papers) {
     // Paper search reaches OpenAlex and arXiv on the public internet, never the runtime binding.
     const fetchImpl = budgetedFetch((target, init) => globalThis.fetch(target, init), 25000);

@@ -153,7 +153,7 @@ class RuntimeConfigTests(unittest.TestCase):
                     RuntimeConfig(state_dir=Path(directory), service_token=TOKEN,
                                   max_prompt_chars=value)
 
-    def test_agy_socket_config_optional_and_nonconfigured_defaults_unchanged(self):
+    def test_cli_socket_config_and_gemini_allowlist(self):
         with tempfile.TemporaryDirectory() as directory:
             default_cfg = RuntimeConfig.from_env({
                 'HOSTED_AI_STATE_DIR': directory,
@@ -162,25 +162,28 @@ class RuntimeConfigTests(unittest.TestCase):
             self.assertEqual(default_cfg.models, DEFAULT_MODELS)
             self.assertEqual(default_cfg.default_model, 'claude-opus-5-5')
             self.assertEqual(default_cfg.provider, 'anthropic')
-            self.assertIsNone(default_cfg.agy_socket)
+            self.assertIsNone(default_cfg.cli_socket)
             self.assertEqual(default_cfg.public_health(True)['providers'], ['anthropic'])
 
-            sock_path = os.path.join(directory, 'agy-broker.sock')
+            sock_path = os.path.join(directory, 'broker.sock')
             configured = RuntimeConfig.from_env({
                 'HOSTED_AI_STATE_DIR': directory,
                 'HOSTED_AI_SERVICE_TOKEN': TOKEN,
-                'HOSTED_AI_MODELS': 'claude-opus-5-5,gemini-4-neon-high',
-                'HOSTED_AI_AGY_SOCKET': sock_path,
+                'HOSTED_AI_MODELS': 'claude-opus-5-5,gemini-4-neon',
+                'HOSTED_AI_CLI_SOCKET': sock_path,
             })
-            self.assertEqual(configured.agy_socket, sock_path)
+            self.assertEqual(configured.cli_socket, sock_path)
             self.assertEqual(configured.default_model, 'claude-opus-5-5')
             self.assertEqual(configured.provider, 'anthropic')
             self.assertEqual(configured.public_health(True)['providers'], ['agy-cli', 'anthropic'])
 
+            with self.assertRaises(ConfigError):
+                RuntimeConfig(state_dir=Path(directory), service_token=TOKEN,
+                              models=('gemini-4-neon-high',), default_model='gemini-4-neon-high')
             for bad_socket in ('relative.sock', '/tmp/bad\npath.sock', '/' + 'a' * 120):
                 with self.subTest(bad_socket=bad_socket), self.assertRaises(ConfigError):
                     RuntimeConfig(state_dir=Path(directory), service_token=TOKEN,
-                                  agy_socket=bad_socket)
+                                  cli_socket=bad_socket)
 
 
 class BaseRuntimeTest(unittest.TestCase):
@@ -413,7 +416,7 @@ class DurableJobTests(BaseRuntimeTest):
         data = b'{"findings":[]}'
         artifact = original.add_artifact(OWNER, existing['id'], 'review.json', 'application/json', data)
         reopened = Store(self.state_dir)
-        new = create(reopened, 'local-review', 'gemini-4-neon-high', 'agy-cli')
+        new = create(reopened, 'local-review', 'gemini-4-neon', 'agy-cli')
         self.assertEqual(new['provider'], 'agy-cli')
         self.assertEqual(reopened.get_job(OWNER, existing['id'])['provider'], 'anthropic')
         self.assertEqual(reopened.get_artifact(OWNER, existing['id'], artifact['id'])[1], data)
@@ -913,18 +916,19 @@ class HttpTests(BaseRuntimeTest):
 
 
 class ProviderRoutingTests(BaseRuntimeTest):
-    def test_local_gemini_blue_uses_cli_without_provider_keys(self):
-        model = 'gemini-4-neon-high'
+    def test_local_gemini_blue_uses_cli_broker_without_provider_keys(self):
+        model = 'gemini-4-neon'
         reply = {'status': 'ok', 'response': {'status': 'ok', 'findings': []},
                  'provider_model': model, 'usage': {'input_tokens': 11, 'output_tokens': 4}}
         with patch.dict(os.environ, {'HOSTED_AI_MODELS': model}, clear=True), \
-                patch('agy_backend.AgyBackend') as adapter:
+                patch('cli_broker.CliBrokerBackend') as adapter:
             adapter.return_value.infer.return_value = reply
-            service = RuntimeService(self.config(models=(model,), default_model=model))
+            sock = str(self.state_dir / 'broker.sock')
+            service = RuntimeService(self.config(models=(model,), default_model=model, cli_socket=sock))
             self.addCleanup(service.close)
             upload = self.upload(service)
             body = self.body(upload, role='blue', model=model, useEvidence=False)
-            for changes in ({'role': 'red'}, {'effort': 'low'}):
+            for changes in ({'role': 'red'}, {'effort': 'max'}):
                 with self.assertRaises(ServiceError):
                     service.submit_job({**body, **changes})
             snapshot, _ = service.submit_job(body)
@@ -936,12 +940,14 @@ class ProviderRoutingTests(BaseRuntimeTest):
             self.assertEqual(done['result']['hostedSelection'],
                              {'provider': 'agy-cli', 'model': model, 'effort': 'high'})
             adapter.return_value.infer.assert_called_once()
+            self.assertEqual(adapter.call_args.kwargs['provider'], 'agy-cli')
+            self.assertEqual(adapter.call_args.kwargs['socket_path'], sock)
 
     def test_mixed_allowlist_preserves_red_defaults_and_explicit_other_models(self):
         runner = FakeRunner()
         service = RuntimeService(self.config(
-            models=('claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-5', 'gemini-4-neon-high'),
-            default_model='claude-opus-5-5', blue_default_model='gemini-4-neon-high',
+            models=('claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-5', 'gemini-4-neon'),
+            default_model='claude-opus-5-5', blue_default_model='gemini-4-neon',
         ), review_runner=runner)
         self.addCleanup(service.close)
         upload = self.upload(service)
@@ -961,7 +967,7 @@ class ProviderRoutingTests(BaseRuntimeTest):
         blue_snap, _ = service.submit_job(blue_body)
         blue_done = wait_state(service, OWNER, blue_snap['id'])
         self.assertEqual((blue_done['state'], blue_done['model'], blue_done['provider']),
-                         ('completed', 'gemini-4-neon-high', 'agy-cli'))
+                         ('completed', 'gemini-4-neon', 'agy-cli'))
 
         # Explicitly selected other model on BLUE (e.g. gpt-5) still routes to openai.
         blue_openai, _ = service.submit_job(self.body(
@@ -1012,7 +1018,7 @@ class ProviderRoutingTests(BaseRuntimeTest):
             kwargs['openai_factory'] = FakeOpenAI
             return real_backend(*args, **kwargs)
 
-        env = {'HOSTED_AI_MODELS': 'claude-opus-5-5,gpt-5,o3', 'OPENAI_API_KEY': 'test-only-key'}
+        env = {'HOSTED_AI_MODELS': 'claude-opus-5-5,gpt-5,o3'}
         with patch.dict(os.environ, env), patch('red_service.backend', routed):
             service = RuntimeService(self.config(
                 models=('claude-opus-5-5', 'gpt-5', 'o3'), default_model='claude-opus-5-5',
@@ -1034,40 +1040,22 @@ class ProviderRoutingTests(BaseRuntimeTest):
         self.assertEqual(created[0]['effort'], 'high')
         self.assertEqual(len(created), 1)
 
-    def test_missing_openai_key_fails_before_the_factory(self):
-        import red_service
-        created = []
-
-        class FakeOpenAI:
-            def __init__(self, *args, **kwargs):
-                created.append(kwargs)
-
-            def infer(self, prompt, schema):
-                created.append('infer')
-                return {'status': 'ok', 'response': {'status': 'abstain', 'candidates': []}, 'usage': {}}
-
-        real_backend = red_service.backend
-
-        def routed(*args, **kwargs):
-            kwargs['openai_factory'] = FakeOpenAI
-            return real_backend(*args, **kwargs)
-
-        env = {'HOSTED_AI_MODELS': 'claude-opus-5-5,gpt-5', 'OPENAI_API_KEY': '   ',
+    def test_hosted_job_without_cli_socket_fails_without_a_backend(self):
+        env = {'HOSTED_AI_MODELS': 'claude-opus-5-5,gpt-5', 'OPENAI_API_KEY': 'test-only-key',
                'ANTHROPIC_API_KEY': 'test-only-key'}
-        with patch.dict(os.environ, env), patch('red_service.backend', routed):
+        with patch.dict(os.environ, env), patch('cli_broker.CliBrokerBackend') as broker:
             service = RuntimeService(self.config(
                 models=(MODEL, 'gpt-5'), default_model=MODEL, max_calls=2))
             self.addCleanup(service.close)
             upload = self.upload(service)
             snapshot, _ = service.submit_job(self.body(
-                upload, model='gpt-5', useEvidence=False, job_id='job-openai-nokey',
-                key='idem-openai-nokey', request_hash='hash-openai-nokey'))
+                upload, model='gpt-5', useEvidence=False, job_id='job-openai-nosock',
+                key='idem-openai-nosock', request_hash='hash-openai-nosock'))
             done = wait_state(service, OWNER, snapshot['id'], timeout=20)
         self.assertEqual(done['state'], 'failed', done)
-        self.assertEqual(done['failure']['code'], 'provider_not_configured')
         self.assertEqual(done['provider'], 'openai')
         self.assertNotIn('test-only-key', json.dumps(done))
-        self.assertEqual(created, [])
+        broker.assert_not_called()
 
 
 if __name__ == '__main__':

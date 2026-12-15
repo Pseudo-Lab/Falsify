@@ -11,7 +11,7 @@ const sourceBuild=JSON.parse(fs.readFileSync(path.join(dist,'latex-workbench-bui
 const digest=b=>require('node:crypto').createHash('sha256').update(b).digest('hex');
 check('source bundle matches its recorded output',sourceBuild.output.path==='latex-workbench.mjs'&&digest(fs.readFileSync(path.join(dist,sourceBuild.output.path)))===sourceBuild.output.sha256);
 const consumed=new Set(sourceBuild.inputs.filter(i=>i.path.startsWith('dist/')&&digest(fs.readFileSync(path.join(dist,i.path.slice(5))))===i.sha256).map(i=>i.path.slice(5)));
-const otherEntries=['event.html','workbench.html'].flatMap(name =>
+const otherEntries=['workbench.html'].flatMap(name =>
   [...fs.readFileSync(path.join(dist,name),'utf8').matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map(m=>m[1].split('?')[0]));
 check('all authored browser modules are reachable',authored.every(f=>scripts.includes(f)||otherEntries.includes(f)||consumed.has(f)));
 const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);check('static IDs are unique',ids.length===new Set(ids).size);

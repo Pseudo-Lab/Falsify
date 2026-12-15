@@ -53,10 +53,8 @@
   function isGeminiModel(model, caps) {
     return /^(?:gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
   }
-  function isFixedGeminiModel(model) { return model === 'gemini-4-neon-high'; }
   function modelEfforts(model, caps) {
     const efforts = Array.isArray(caps?.efforts) ? caps.efforts : [];
-    if (isFixedGeminiModel(model)) return ['high'];
     return isGeminiModel(model, caps) ? efforts.filter(e => GEMINI_FLEX_EFFORTS.includes(e)) : efforts;
   }
   function effortFor(model, caps) {
@@ -235,7 +233,7 @@
       st.effortByModel = Object.fromEntries(models.map(model => {
         const prev = st.effortByModel[model];
         const allowed = modelEfforts(model, st.caps);
-        return [model, isFixedGeminiModel(model) ? 'high' : (allowed.includes(prev) ? prev : effortFor(model, st.caps))];
+        return [model, allowed.includes(prev) ? prev : effortFor(model, st.caps)];
       }));
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
       n.concurrency.max = cap;
@@ -288,15 +286,13 @@
     }
     function effortSelect(model) {
       const caps = st.caps || {};
-      const fixed = isFixedGeminiModel(model);
       const efforts = modelEfforts(model, caps);
-      const opts = fixed ? [el(doc, 'option', { value: 'high', text: 'high (고정)' })]
-        : efforts.map(value => el(doc, 'option', { value, text: value }));
+      const opts = efforts.map(value => el(doc, 'option', { value, text: value }));
       const select = el(doc, 'select', {
         className: 'w8-doe-effort', 'aria-label': model + ' 추론 강도',
-        disabled: fixed || !st.models.has(model) || !efforts.length,
+        disabled: !st.models.has(model) || !efforts.length,
       }, ...opts);
-      select.value = fixed ? 'high' : (st.effortByModel[model] || effortFor(model, caps));
+      select.value = st.effortByModel[model] || effortFor(model, caps);
       on(select, 'change', () => { st.effortByModel[model] = select.value; paintPreview(); });
       return select;
     }
@@ -304,7 +300,7 @@
       const select = effortSelect(model);
       const box = checkbox(model, st.models.has(model), checked => {
         if (checked) st.models.add(model); else st.models.delete(model);
-        select.disabled = isFixedGeminiModel(model) || !checked || !modelEfforts(model, st.caps).length;
+        select.disabled = !checked || !modelEfforts(model, st.caps).length;
         paintPreview();
       });
       return el(doc, 'div', { className: 'w8-doe-model' }, box, select);

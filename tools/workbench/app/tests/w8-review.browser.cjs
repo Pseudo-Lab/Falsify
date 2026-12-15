@@ -54,7 +54,7 @@ async function check() {
     assert.equal(uploadHash, await page.evaluate(async () => (await FalsifyW8Paper.artifact()).sha256));
     assert.equal(calls.length, 1);
     assert.equal(calls[0].role, 'blue');
-    assert.ok(Object.keys(calls[0]).every(k => ['role','prompt','uploadId','idempotencyKey','model','effort','useEvidence','budget','harness'].includes(k)));
+    assert.ok(Object.keys(calls[0]).every(k => ['role','prompt','uploadId','idempotencyKey','model','effort','useEvidence','twoPass','useVisual','externalOracle','budget','harness'].includes(k)));
     assert.equal(await page.locator('[data-w8-field="participant"]').isVisible(),false);
     await page.locator('[data-w8-csv-summary]').click();
     await page.locator('[data-w8-field="participant"]').fill('테스트');

@@ -89,7 +89,7 @@ function makeCore() {
             promptLabel: spec.prompts[0].promptLabel, twoPass: false, useVisual: false, externalOracle: false, repeatIndex, state: 'pending', gradeState: 'none', metrics: null, durationSec: null, startedAt: 0, completedAt: 0 });
         }
       });
-      return { runs, skippedNotes: ['gemini-4-neon-high: 시각 첨부 미지원'], cellCount, paperCount: spec.papers.length, totalCount: runs.length };
+      return { runs, skippedNotes: ['gemini-4-neon: 시각 첨부 미지원'], cellCount, paperCount: spec.papers.length, totalCount: runs.length };
     },
     summarizeBatch(runs) {
       const counts = { total: runs.length, pending: 0, running: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 };

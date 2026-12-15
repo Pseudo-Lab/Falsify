@@ -1,8 +1,7 @@
 """Server-only configuration for the hosted AI runtime.
 
 The service token is held in a non-rendering field: configuration and errors must never
-print it.  Provider API keys are deliberately not part of this object; only the provider
-backend reads them from the process environment.
+print it.  Model calls go through the local CLI broker socket (``HOSTED_AI_CLI_SOCKET``).
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+AGY_FLEX_MODEL = 'gemini-4-neon'
+AGY_FLEX_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 DEFAULT_MODELS = ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5')
 DEFAULT_MAX_UPLOAD_BYTES = 33554432
 DEFAULT_MAX_CONCURRENCY = 2
@@ -35,13 +36,18 @@ def provider_for_model(model):
     """Identify the provider for a supported model family."""
     if not isinstance(model, str) or not model:
         return None
-    if model == 'gemini-4-neon-high':
+    if model == AGY_FLEX_MODEL:
         return 'agy-cli'
     if model.startswith('claude-'):
         return 'anthropic'
     if model.startswith('gpt-') or (len(model) > 1 and model[0] == 'o' and model[1].isdigit()):
         return 'openai'
     return None
+
+
+def valid_agy_effort(model, effort):
+    """``gemini-4-neon`` accepts low..xhigh."""
+    return effort in AGY_FLEX_EFFORTS
 
 
 def _allowlist_providers(models):
@@ -152,7 +158,7 @@ def _check_bind(bind_host, bind_port):
     return int(bind_port)
 
 
-def _check_agy_socket(value):
+def _check_socket(value, env_name):
     if value is None or value == '':
         return None
     if isinstance(value, Path):
@@ -160,13 +166,13 @@ def _check_agy_socket(value):
     elif isinstance(value, str):
         raw = value.strip()
     else:
-        raise ConfigError('HOSTED_AI_AGY_SOCKET must be an absolute Unix socket path')
+        raise ConfigError(f'{env_name} must be an absolute Unix socket path')
     if not raw:
         return None
     if any(ord(ch) < 32 for ch in raw) or not Path(raw).is_absolute():
-        raise ConfigError('HOSTED_AI_AGY_SOCKET must be an absolute Unix socket path')
+        raise ConfigError(f'{env_name} must be an absolute Unix socket path')
     if len(raw.encode('utf-8')) > 107:
-        raise ConfigError('HOSTED_AI_AGY_SOCKET path is too long')
+        raise ConfigError(f'{env_name} path is too long')
     return raw
 
 
@@ -193,7 +199,7 @@ class RuntimeConfig:
     paper_max_owners: int = 32
     paper_max_concurrency: int = 2
     paper_max_analysis: int = 1
-    agy_socket: str | None = None
+    cli_socket: str | None = None
     blue_default_model: str | None = None
 
     def __post_init__(self):
@@ -210,7 +216,7 @@ class RuntimeConfig:
         enabled, owners, paper_concurrency, paper_analysis = _check_paper(
             self.paper_tools, self.paper_max_owners, self.paper_max_concurrency,
             self.paper_max_analysis)
-        agy_socket = _check_agy_socket(self.agy_socket)
+        cli_socket = _check_socket(self.cli_socket, 'HOSTED_AI_CLI_SOCKET')
         object.__setattr__(self, 'state_dir', state_dir)
         object.__setattr__(self, 'models', models)
         object.__setattr__(self, 'provider', provider_for_model(models[0]))
@@ -225,7 +231,7 @@ class RuntimeConfig:
         object.__setattr__(self, 'paper_max_owners', owners)
         object.__setattr__(self, 'paper_max_concurrency', paper_concurrency)
         object.__setattr__(self, 'paper_max_analysis', paper_analysis)
-        object.__setattr__(self, 'agy_socket', agy_socket)
+        object.__setattr__(self, 'cli_socket', cli_socket)
 
     @classmethod
     def from_env(cls, env=None):
@@ -259,7 +265,7 @@ class RuntimeConfig:
             paper_max_owners=_env_int(values, 'HOSTED_PAPER_MAX_OWNERS', 32, 1, 1024),
             paper_max_concurrency=_env_int(values, 'HOSTED_PAPER_MAX_CONCURRENCY', 2, 1, 32),
             paper_max_analysis=_env_int(values, 'HOSTED_PAPER_MAX_ANALYSIS', 1, 1, 32),
-            agy_socket=values.get('HOSTED_AI_AGY_SOCKET') or None,
+            cli_socket=values.get('HOSTED_AI_CLI_SOCKET') or None,
             blue_default_model=values.get('HOSTED_AI_BLUE_DEFAULT_MODEL') or None,
         )
 

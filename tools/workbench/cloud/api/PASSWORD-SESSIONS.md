@@ -59,7 +59,7 @@ Sets `revoked_at` on every unrevoked session of that author only. Password, reco
 
 ## Workbench panel
 
-`app/dist/cloud-records.js` adds the controls to the existing account panel. Nothing in `index.html` changes.
+The retired legacy browser panel (`cloud-records.js`) has been removed from the repository. The password-session API contract above remains supported for hosted AI authentication.
 
 - Password change has current, new, and confirmation fields. The confirmation is checked in the browser and is not sent.
 - Fields are cleared before the request. Passwords are not written to `localStorage`.

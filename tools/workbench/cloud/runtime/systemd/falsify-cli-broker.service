@@ -1,0 +1,33 @@
+# Falsify local CLI inference broker (Claude Code / Codex / agy) on a Unix socket behind
+# falsify-production.service. Install to /etc/systemd/system/falsify-cli-broker.service and replace
+# <release-id> and <operator-user> (the local account holding the operator's CLI logins) before
+# reloading systemd. Requires the tmpfs unit from falsify-cli-tmp.mount in this directory.
+# Secrets and local credentials stay outside this repository.
+[Unit]
+Description=Falsify local CLI inference broker
+After=network-online.target run-falsify\x2dcli\x2dtmp.mount
+Wants=network-online.target
+Requires=run-falsify\x2dcli\x2dtmp.mount
+
+[Service]
+Type=simple
+User=<operator-user>
+Group=falsify-production
+WorkingDirectory=/opt/falsify/releases/<release-id>/app/local
+Environment=PATH=/home/<operator-user>/.local/bin:/home/<operator-user>/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/home/<operator-user>
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=FALSIFY_CLI_TMP_ROOT=/run/falsify-cli-tmp
+# 20 slots = up to 15 concurrent review jobs plus headroom for concurrent Haiku auto-grades.
+ExecStart=/opt/falsify/venv/bin/python -m cli_broker --socket /run/falsify-cli/broker.sock --socket-group falsify-production --socket-mode 0660 --max-concurrency 20
+RuntimeDirectory=falsify-cli
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

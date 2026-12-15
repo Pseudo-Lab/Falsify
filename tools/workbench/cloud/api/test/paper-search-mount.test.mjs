@@ -37,13 +37,8 @@ const harnessPath = path.join(repoRoot, 'app/dist/harness-core.js');
 const ORIGIN = 'https://shinick-han.github.io';
 const USER_AGENT = 'falsify-workbench-booth/1.0 (+https://github.com/Shinick-Han/falsify-workbench)';
 const QUERY = 'synthetic-mount-query';
-const EVENT_QUERY = 'synthetic-event-query';
 const SEARCH_ID = '2503.10497';
-const MISMATCH_ID = '2503.10498';
-const OVERSIZED_ID = '2503.10499';
-const MISSING_PDF_ID = '2503.10500';
 const PDF_ID = '2503.00072';
-const CC_BY_NC = 'http://creativecommons.org/licenses/by-nc/4.0/';
 
 let script;
 let statements;
@@ -99,42 +94,11 @@ function openAlexWork(id, title, license = 'cc-by') {
   };
 }
 
-function openAlexBody(search) {
-  if (search === EVENT_QUERY) {
-    return JSON.stringify({
-      meta: { count: 4, page: 1, per_page: 10 },
-      results: [
-        openAlexWork(SEARCH_ID, 'Synthetic Mount Paper', 'cc-by'),
-        openAlexWork(MISMATCH_ID, 'Mismatched License Paper', 'public-domain'),
-        openAlexWork(OVERSIZED_ID, 'Oversized PDF Paper', 'cc-by'),
-        openAlexWork(MISSING_PDF_ID, 'Missing PDF Paper', 'cc-by'),
-      ],
-    });
-  }
+function openAlexBody() {
   return JSON.stringify({
     meta: { count: 25, page: 1, per_page: 10 },
     results: [openAlexWork(SEARCH_ID, 'Synthetic Mount Paper', 'cc-by')],
   });
-}
-
-function oaiByNc(id = PDF_ID) {
-  return `<?xml version="1.0"?>
-<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
-  <GetRecord><record>
-    <header><identifier>oai:arXiv.org:${id}</identifier></header>
-    <metadata><arXiv><id>${id}</id><license>${CC_BY_NC}</license></arXiv></metadata>
-  </record></GetRecord>
-</OAI-PMH>`;
-}
-
-function oaiCcBy(id = SEARCH_ID) {
-  return `<?xml version="1.0"?>
-<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
-  <GetRecord><record>
-    <header><identifier>oai:arXiv.org:${id}</identifier></header>
-    <metadata><arXiv><id>${id}</id><license>http://creativecommons.org/licenses/by/4.0/</license></arXiv></metadata>
-  </record></GetRecord>
-</OAI-PMH>`;
 }
 
 function outbound(request, calls) {
@@ -145,37 +109,16 @@ function outbound(request, calls) {
     path: url.pathname,
     method: request.method,
     authorization: request.headers.get('authorization'),
-    range: request.headers.get('range'),
     ua: request.headers.get('user-agent'),
     filter: url.searchParams.get('filter'),
     search: url.searchParams.get('search'),
     apiKey: url.searchParams.get('api_key'),
   });
   if (url.hostname === 'api.openalex.org') {
-    return new Response(openAlexBody(url.searchParams.get('search')), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }
-  if (url.hostname === 'oaipmh.arxiv.org') {
-    const id = (url.searchParams.get('identifier') || '').replace(/^oai:arXiv\.org:/, '');
-    const allowed = id === SEARCH_ID || id === OVERSIZED_ID || id === MISSING_PDF_ID;
-    return new Response(allowed ? oaiCcBy(id) : oaiByNc(id), { status: 200, headers: { 'Content-Type': 'text/xml' } });
+    return new Response(openAlexBody(), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   if (url.hostname === 'arxiv.org' && url.pathname === `/pdf/${SEARCH_ID}`) {
-    if (request.headers.get('range') === 'bytes=0-4') {
-      return new Response('%PDF-', {
-        status: 206,
-        headers: { 'Content-Type': 'application/pdf', 'Content-Range': 'bytes 0-4/730780' },
-      });
-    }
     return new Response('%PDF-1.7 synthetic mount pdf\n%%EOF\n', { status: 200, headers: { 'Content-Type': 'application/pdf' } });
-  }
-  if (url.hostname === 'arxiv.org' && url.pathname === `/pdf/${OVERSIZED_ID}` && request.headers.get('range') === 'bytes=0-4') {
-    return new Response('%PDF-', {
-      status: 206,
-      headers: { 'Content-Type': 'application/pdf', 'Content-Range': 'bytes 0-4/40842586' },
-    });
-  }
-  if (url.hostname === 'arxiv.org' && url.pathname === `/pdf/${MISSING_PDF_ID}` && request.headers.get('range') === 'bytes=0-4') {
-    return new Response('<html>not found</html>', { status: 404, headers: { 'Content-Type': 'text/html' } });
   }
   // A PDF byte fetch or an Atom fallback must fail closed inside the test.
   if (url.hostname === 'arxiv.org' || url.hostname === 'export.arxiv.org') {
@@ -322,7 +265,7 @@ describe('mounted paper search', { concurrency: false }, () => {
       assert.equal(found.headers.get('content-type'), 'application/json; charset=utf-8');
       assert.equal(found.headers.get('cache-control'), 'public, max-age=3600');
       assert.equal(found.headers.get('access-control-allow-origin'), ORIGIN);
-      assert.equal(found.headers.get('access-control-expose-headers'), 'X-Falsify-Confluence-Session, Retry-After, X-Falsify-Paper-License');
+      assert.equal(found.headers.get('access-control-expose-headers'), 'X-Falsify-Confluence-Session, Retry-After');
       assert.equal(found.body.source, 'arxiv');
       assert.equal(found.body.page, 1);
       assert.equal(found.body.hasMore, true);
@@ -341,7 +284,7 @@ describe('mounted paper search', { concurrency: false }, () => {
       assert.equal(openAlex[0].path, '/works');
       assert.equal(openAlex[0].search, QUERY);
       assert.equal(openAlex[0].filter.includes('S4306400194'), true);
-      assert.equal(openAlex[0].filter.includes('cc-by'), false, 'outside the booth the search is not limited to CC licenses');
+      assert.equal(openAlex[0].filter.includes('cc-by'), false, 'the search is not limited to CC licenses');
       assert.equal(openAlex[0].apiKey, null);
       assert.equal(openAlex[0].href.includes('api_key'), false);
       assert.equal(openAlex[0].href.includes('mailto'), false);
@@ -356,7 +299,7 @@ describe('mounted paper search', { concurrency: false }, () => {
     });
   });
 
-  test('with no bearer an open non-booth Worker searches past page 5 and opens a PDF without a license check', async () => {
+  test('with no bearer an open Worker searches past page 5 and opens a PDF without a license check', async () => {
     await withApp({ PAPER_SEARCH_ENABLED: 'true' }, async ({ call, calls }) => {
       const found = await call('GET', `/v1/papers/search?q=${QUERY}&page=6`);
       assert.equal(found.status, 200, found.text);
@@ -372,77 +315,17 @@ describe('mounted paper search', { concurrency: false }, () => {
       assert.deepEqual(calls.map(item => item.host), ['arxiv.org']);
       assert.equal(calls[0].authorization, null);
     });
-    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call, calls }) => {
-      const denied = await call('GET', `/v1/papers/search?q=${QUERY}`);
-      assert.equal(denied.status, 401);
-      assert.equal(calls.length, 0);
-    });
   });
 
-  test('event search filters mismatched OAI license, oversized PDF, and 404 PDF before listing', async () => {
-    await withApp({
-      PAPER_SEARCH_ENABLED: 'true',
-      BOOTH_ENABLED: 'true',
-      BOOTH_MAX_PDF_BYTES: '16777216',
-    }, async ({ call, calls }) => {
-      const token = await mintGuest(call);
-      const found = await call('GET', `/v1/papers/search?q=${EVENT_QUERY}&page=1`, { token });
-      assert.equal(found.status, 200, found.text);
-      assert.equal(found.headers.get('cache-control'), 'public, max-age=3600');
-      assert.equal(found.headers.get('access-control-allow-origin'), ORIGIN);
-      assert.equal(found.body.hasMore, false);
-      assert.deepEqual(found.body.results, [{
-        source: 'arxiv',
-        id: SEARCH_ID,
-        title: 'Synthetic Mount Paper',
-        authors: ['Ada Example', 'Bo Example'],
-        year: 2024,
-        abstract: 'Synthetic mount abstract',
-        license: { id: 'cc-by-4.0', url: 'https://creativecommons.org/licenses/by/4.0/' },
-        licenseVerified: true,
-        landingUrl: `https://arxiv.org/abs/${SEARCH_ID}`,
-      }]);
-      const pdfProbes = calls.filter(item => item.host === 'arxiv.org');
-      assert.deepEqual(
-        pdfProbes.map(item => item.path).sort(),
-        [`/pdf/${SEARCH_ID}`, `/pdf/${OVERSIZED_ID}`, `/pdf/${MISSING_PDF_ID}`].sort(),
-        'mismatched license paper never hits arxiv.org; oversized and 404 papers are range-probed and excluded',
-      );
-      for (const probe of pdfProbes) {
-        assert.equal(probe.range, 'bytes=0-4');
-        assert.equal(probe.authorization, null);
-        assert.equal(probe.ua, USER_AGENT);
-      }
-    });
-  });
-
-  test('a non-CC PDF id is 403 license_not_allowed and never fetches arxiv.org', async () => {
-    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call, calls }) => {
-      const token = await mintGuest(call);
-      const denied = await call('GET', `/v1/papers/pdf?id=${PDF_ID}`, { token });
-      assert.equal(denied.status, 403, denied.text);
-      assert.equal(denied.headers.get('access-control-expose-headers'), 'X-Falsify-Confluence-Session, Retry-After, X-Falsify-Paper-License');
-      assert.equal(denied.body.error.code, 'license_not_allowed');
-      assert.equal(denied.body.error.retryable, false);
-      assert.match(denied.body.error.requestId, /^req_[0-9a-f]{32}$/);
-      assert.deepEqual(calls.map(item => item.host), ['oaipmh.arxiv.org']);
-      assert.equal(calls[0].href.includes('verb=GetRecord'), true);
-      assert.equal(calls[0].href.includes(`oai%3AarXiv.org%3A${PDF_ID}`) || calls[0].href.includes(`oai:arXiv.org:${PDF_ID}`), true);
-      assert.equal(calls.some(item => item.host === 'arxiv.org'), false);
-      assert.equal(calls.some(item => item.host === 'export.arxiv.org'), false);
-      assert.equal(calls.some(item => item.host === 'api.openalex.org'), false);
-    });
-  });
-
-  test('an allowed PDF exposes X-Falsify-Paper-License without exposing Content-Disposition', async () => {
-    await withApp({ PAPER_SEARCH_ENABLED: 'true', BOOTH_ENABLED: 'true' }, async ({ call }) => {
+  test('an opened PDF exposes Retry-After without exposing Content-Disposition', async () => {
+    await withApp({ PAPER_SEARCH_ENABLED: 'true' }, async ({ call }) => {
       const token = await mintGuest(call);
       const opened = await call('GET', `/v1/papers/pdf?id=${SEARCH_ID}`, { token });
       assert.equal(opened.status, 200, opened.text);
       assert.equal(opened.headers.get('access-control-allow-origin'), ORIGIN);
-      assert.equal(opened.headers.get('x-falsify-paper-license'), 'cc-by-4.0');
+      assert.equal(opened.headers.get('x-falsify-paper-license'), null);
       const exposed = opened.headers.get('access-control-expose-headers').split(',').map(name => name.trim().toLowerCase());
-      assert.equal(exposed.includes('x-falsify-paper-license'), true);
+      assert.equal(exposed.includes('x-falsify-paper-license'), false);
       assert.equal(exposed.includes('retry-after'), true);
       assert.equal(exposed.includes('content-disposition'), false);
     });

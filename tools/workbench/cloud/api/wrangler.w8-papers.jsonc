@@ -27,7 +27,6 @@
     "AI_PAPER_TOOLS_ENABLED": "false",
     "AI_GUEST_BLUE": "false",
     "AI_GUEST_MODEL_JOBS": "false",
-    "AI_MODEL_JOBS_OPERATOR_ONLY": "true",
     "AI_GUEST_SESSION_SECONDS": "21600",
     "AI_GUESTS_PER_IP_HOUR": "120",
     "AI_GUESTS_PER_HOUR": "600",

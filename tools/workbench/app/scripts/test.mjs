@@ -11,21 +11,8 @@ const exemptions = new Map(Object.entries({
   'independent-runs.spec.cjs': 'manual browser harness',
   'ledger-import.spec.cjs': 'manual browser harness',
   'paper-navigation.spec.cjs': 'manual browser harness',
-  'booth-event-browser.spec.cjs': 'manual browser harness',
-  'booth-recipe-browser.spec.cjs': 'manual browser harness',
-  'event-theme-browser.spec.cjs': 'manual browser harness',
   'booth-myai-browser.spec.cjs': 'manual browser harness',
   'paper-hidpi-browser.spec.cjs': 'manual browser harness',
-  'booth-runtime-browser.spec.cjs': 'manual browser harness',
-  'booth-pageedit-browser.spec.cjs': 'manual browser harness',
-  'booth-textlayer-accuracy-browser.spec.cjs': 'manual browser harness',
-  'booth-r1r2-browser.spec.cjs': 'manual browser harness',
-  'booth-i18n-browser.spec.cjs': 'manual browser harness',
-  'booth-excluded-browser.spec.cjs': 'Pages browser suite',
-  'booth-perdefect-browser.spec.cjs': 'manual browser harness',
-  'booth-tries-browser.spec.cjs': 'manual browser harness',
-  'booth-search-open-browser.spec.cjs': 'manual browser harness',
-  'booth-v2-leaderboard-browser.spec.cjs': 'manual browser harness',
   'browser-fonts.spec.mjs': 'Pages font contracts',
   'browser-pdf-fonts.spec.mjs': 'Pages font contracts',
   'bundled-fonts.spec.mjs': 'Pages font contracts',
@@ -42,7 +29,7 @@ const stale = [...exemptions.keys()].filter(f => !discovered.includes(f) || regi
 if (missing.length || stale.length) throw new Error(`Test registration mismatch: missing=${missing.join(', ')} stale exemptions=${stale.join(', ')}`);
 if (process.argv.includes('--check-registration')) { console.log(`Test registration: ${discovered.length} discovered, ${exemptions.size} explicit exemptions`); process.exit(0); }
 // BEGIN REGISTERED TESTS
-const w8 = spawnSync(process.execPath, ['--test', 'tests/w8-csv.spec.mjs', 'tests/w8-red-key.spec.mjs', 'tests/w8-event-design.spec.mjs', 'tests/w8-blue.spec.mjs', 'tests/w8-published-grading.spec.mjs', 'tests/w8-team.spec.cjs', 'tests/w8-paper-sync.spec.mjs', 'tests/w8-library.spec.mjs', 'tests/w8-history.spec.mjs', 'tests/w8-doe-core.spec.mjs', 'tests/w8-doe-ui.spec.mjs', 'tests/w8-paper.unit.mjs'], {stdio:'inherit'});
+const w8 = spawnSync(process.execPath, ['--test', 'tests/w8-csv.spec.mjs', 'tests/w8-matcher.spec.mjs', 'tests/w8-red-key.spec.mjs', 'tests/w8-event-design.spec.mjs', 'tests/w8-blue.spec.mjs', 'tests/w8-published-grading.spec.mjs', 'tests/w8-team.spec.cjs', 'tests/w8-paper-sync.spec.mjs', 'tests/w8-library.spec.mjs', 'tests/w8-history.spec.mjs', 'tests/w8-doe-core.spec.mjs', 'tests/w8-doe-ui.spec.mjs', 'tests/w8-paper.unit.mjs'], {stdio:'inherit'});
 if (w8.error || w8.status !== 0) process.exit(w8.status || 1);
 if (ccn15Tests.length) {
   const result = spawnSync(process.execPath, ['--test', ...ccn15Tests.map(file => 'tests/' + file)], {stdio: 'inherit'});
@@ -62,7 +49,7 @@ const latex = spawnSync(process.execPath, ['--test','tests/latex-source-project.
 if(latex.error || latex.status!==0)process.exit(latex.status||1);
 const runtime = spawnSync(process.execPath, ['--test','tests/latex-runtime-catalog.spec.mjs'], {stdio:'inherit'});
 if(runtime.error || runtime.status!==0)process.exit(runtime.status||1);
-const hostedAi = spawnSync(process.execPath, ['--test','tests/hosted-ai.spec.mjs','tests/open-access.spec.mjs','tests/hosted-paper-session.spec.mjs','tests/hosted-paper-panels.spec.mjs','tests/ux-phase1.spec.mjs','tests/ux-phase2.spec.mjs','tests/booth.spec.mjs','tests/booth-edits.spec.mjs','tests/booth-i18n.spec.mjs','tests/booth-myai.spec.mjs','tests/booth-recipe.spec.mjs','tests/booth-runtime.spec.mjs','tests/booth-pageedit.spec.mjs','tests/pdf-oracle.spec.cjs'], {stdio:'inherit'});
+const hostedAi = spawnSync(process.execPath, ['--test','tests/hosted-ai.spec.mjs','tests/open-access.spec.mjs','tests/hosted-paper-session.spec.mjs','tests/hosted-paper-panels.spec.mjs','tests/ux-phase1.spec.mjs','tests/ux-phase2.spec.mjs','tests/booth-edits.spec.mjs','tests/booth-myai.spec.mjs','tests/booth-recipe.spec.mjs','tests/booth-pageedit.spec.mjs','tests/pdf-oracle.spec.cjs'], {stdio:'inherit'});
 if(hostedAi.error || hostedAi.status!==0)process.exit(hostedAi.status||1);
 const layoutAudit = spawnSync(process.execPath, ['--test','tests/latex-layout-audit.spec.mjs'], {stdio:'inherit'});
 if(layoutAudit.error || layoutAudit.status!==0)process.exit(layoutAudit.status||1);
@@ -86,7 +73,7 @@ for (const file of ['paper-academic-flow.spec.mjs', 'paper-layout-quality.spec.m
   if (result.error || result.status !== 0) process.exit(result.status || 1);
 }
 
-for (const file of ['booth-result-evidence-browser.spec.cjs', 'recomposition-worker-startup.spec.mjs', 'attempt-ledger.spec.cjs', 'paper-compose.spec.mjs', 'paper-document-layout.spec.mjs', 'paper-document.spec.mjs', 'paper-flow.spec.mjs', 'paper-fonts.spec.mjs', 'paper-furniture.spec.mjs', 'paper-link-plan.spec.mjs', 'paper-recompose-runtime.spec.mjs', 'paper-recompose.spec.mjs', 'paper-source-assets.spec.mjs', 'paper-source-glyphs.spec.mjs', 'paper-source-links.spec.mjs', 'paper-source-spacing.spec.mjs', 'recomposition-check.spec.mjs', 'paragraph-object-lifecycle.spec.mjs', 'paragraph-matching.spec.mjs', 'quote-integrity.spec.mjs', 'paragraph-pdf-binding.spec.mjs', 'blind-pdf.spec.mjs', 'blind-pdf-trust.spec.mjs', 'red-direct-batch.spec.cjs', 'red-direct-click.spec.cjs', 'document-odt-export.spec.cjs', 'document-html-export.spec.cjs', 'document-docx-export.spec.cjs', 'harness-comparison.spec.cjs', 'blue-visual-input.spec.mjs', 'blue-visual-reference.spec.cjs', 'document-red.spec.cjs', 'document-blue.spec.cjs', 'harness-core.spec.cjs', 'harness-wrapper.spec.cjs', 'harness-profile.spec.cjs', 'cleanup-static.spec.cjs', 'local-bridge.spec.cjs', 'red-binding.spec.cjs', 'cli-selection.spec.cjs', 'ledger-provenance.spec.cjs', 'cloud-records-core.spec.mjs', 'review-bundle.spec.mjs', 'confluence-store.spec.cjs', 'cloud-ledger-hooks.spec.cjs', 'cloud-records-ui.spec.cjs', 'account-password.spec.cjs', 'pending-job-recovery.spec.cjs', 'editor-export.spec.cjs', 'quality-reread.spec.cjs', 'pdf-preview.spec.cjs', 'paper-analysis.spec.cjs', 'image-editor.spec.cjs', 'paper-edits.spec.cjs', 'external-red.spec.cjs', 'external-red-ui.spec.cjs', 'paper-manual-records.spec.cjs', 'auto-pair.spec.cjs', 'paper-workspace.spec.cjs', 'paper-text-select.spec.cjs', 'browser-pdf.spec.mjs', 'browser-pdf-rewrite.spec.mjs', 'paragraph-pdf.spec.mjs', 'paragraph-figure-text.spec.mjs', 'annotation-transport.spec.mjs', 'table-adapter.spec.mjs', 'table-worker.spec.mjs', 'pdf-edit-pipeline.spec.mjs', 'guide.spec.cjs']) {
+for (const file of ['recomposition-worker-startup.spec.mjs', 'attempt-ledger.spec.cjs', 'paper-compose.spec.mjs', 'paper-document.spec.mjs', 'paper-flow.spec.mjs', 'paper-fonts.spec.mjs', 'paper-furniture.spec.mjs', 'paper-link-plan.spec.mjs', 'paper-recompose-runtime.spec.mjs', 'paper-recompose.spec.mjs', 'paper-source-assets.spec.mjs', 'paper-source-glyphs.spec.mjs', 'paper-source-links.spec.mjs', 'paper-source-spacing.spec.mjs', 'recomposition-check.spec.mjs', 'paragraph-object-lifecycle.spec.mjs', 'paragraph-matching.spec.mjs', 'quote-integrity.spec.mjs', 'paragraph-pdf-binding.spec.mjs', 'blind-pdf.spec.mjs', 'blind-pdf-trust.spec.mjs', 'red-direct-batch.spec.cjs', 'red-direct-click.spec.cjs', 'document-odt-export.spec.cjs', 'document-html-export.spec.cjs', 'document-docx-export.spec.cjs', 'harness-comparison.spec.cjs', 'blue-visual-input.spec.mjs', 'blue-visual-reference.spec.cjs', 'document-red.spec.cjs', 'document-blue.spec.cjs', 'harness-core.spec.cjs', 'harness-wrapper.spec.cjs', 'harness-profile.spec.cjs', 'cleanup-static.spec.cjs', 'local-bridge.spec.cjs', 'red-binding.spec.cjs', 'cli-selection.spec.cjs', 'ledger-provenance.spec.cjs', 'cloud-records-core.spec.mjs', 'review-bundle.spec.mjs', 'confluence-store.spec.cjs', 'cloud-ledger-hooks.spec.cjs', 'pending-job-recovery.spec.cjs', 'editor-export.spec.cjs', 'quality-reread.spec.cjs', 'pdf-preview.spec.cjs', 'paper-analysis.spec.cjs', 'image-editor.spec.cjs', 'paper-edits.spec.cjs', 'external-red.spec.cjs', 'external-red-ui.spec.cjs', 'paper-manual-records.spec.cjs', 'auto-pair.spec.cjs', 'paper-workspace.spec.cjs', 'paper-text-select.spec.cjs', 'browser-pdf.spec.mjs', 'browser-pdf-rewrite.spec.mjs', 'paragraph-pdf.spec.mjs', 'paragraph-figure-text.spec.mjs', 'annotation-transport.spec.mjs', 'table-adapter.spec.mjs', 'table-worker.spec.mjs', 'pdf-edit-pipeline.spec.mjs']) {
   const result = spawnSync(process.execPath, ['tests/' + file], {stdio: 'inherit'});
   if (result.error || result.status !== 0) process.exit(result.status || 1);
 }

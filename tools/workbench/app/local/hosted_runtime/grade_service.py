@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 from .service import ServiceError
 
@@ -32,10 +33,14 @@ RULES = """당신은 논문 결함 찾기 과제의 채점자입니다. 공식 �
 """
 
 
-def _default_backend():
-    from anthropic_backend import AnthropicBackend
-    return AnthropicBackend(model=GRADE_MODEL, effort=GRADE_EFFORT,
-                            timeout_seconds=GRADE_TIMEOUT_SECONDS)
+def _default_backend(cli_socket=None):
+    sock = cli_socket or os.environ.get('HOSTED_AI_CLI_SOCKET') or None
+    if not sock:
+        raise ServiceError('ai_unavailable', 503)
+    from cli_broker import CliBrokerBackend
+    return CliBrokerBackend(provider='claude-cli', model=GRADE_MODEL,
+                            effort=GRADE_EFFORT, timeout_seconds=GRADE_TIMEOUT_SECONDS,
+                            max_prompt_chars=400000, socket_path=sock)
 
 
 def _pick(item, fields):
@@ -106,14 +111,15 @@ def _format_output(output, defect_ids, findings, excluded):
     return {'model': GRADE_MODEL, 'items': items, 'excludedMatches': excluded_matches}
 
 
-def grade_findings(answer_key, findings, *, backend_factory=None):
+def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=None):
     defects, defect_ids, excluded = _validate_inputs(answer_key, findings)
     if not findings:
         return {'model': GRADE_MODEL, 'excludedMatches': [], 'items': [
             {'defectId': d_id, 'verdict': 'missed', 'matchedFindingIds': [],
              'reason': 'BLUE 지적이 없습니다.'} for d_id in defect_ids]}
     prompt = _build_prompt(defects, defect_ids, excluded, findings)
-    result = (backend_factory or _default_backend)().infer(prompt, _schema(defect_ids))
+    backend = backend_factory() if backend_factory is not None else _default_backend(cli_socket)
+    result = backend.infer(prompt, _schema(defect_ids))
     if result.get('status') != 'ok':
         if result.get('error_code') == 'rate_limited':
             raise ServiceError('rate_limited', 429, retryable=True)

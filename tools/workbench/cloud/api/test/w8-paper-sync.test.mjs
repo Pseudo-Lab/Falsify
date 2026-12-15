@@ -1207,7 +1207,7 @@ describe('W8 team paper library reads (GET /v1/w8/papers)', { concurrency: false
           sourceDriveId: 'DriveOriginalFile01',
           revisionSha256: REV_1,
           revisionDriveId: 'DriveRevisionFile02',
-          runs: [{ id: 'run-secret', model: 'gemini-4-neon-high', findings: [{ quote: 'PRIVATE_FINDING_QUOTE', rationale: 'Check table', severity: 'major', verdict: '확인필요' }] }],
+          runs: [{ id: 'run-secret', model: 'gemini-4-neon', findings: [{ quote: 'PRIVATE_FINDING_QUOTE', rationale: 'Check table', severity: 'major', verdict: '확인필요' }] }],
         },
       }));
       assert.equal(synced.status, 201);

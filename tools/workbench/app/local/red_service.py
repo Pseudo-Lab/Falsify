@@ -431,12 +431,15 @@ def _run_hosted_red(data, batches, policy, invoke, harness, harness_hash, limits
                               limits, harness, harness_hash, usage_totals, provider_state)
 
 
-def _red_engine(data, required, limits, backend_factory, claude_factory, hosted_factory):
+def _red_engine(data, required, limits, backend_factory, claude_factory, hosted_factory,
+                cancelled=None, cli_socket=None):
     backend_limits = {'max_prompt_chars': limits['prompt_chars'], 'timeout_seconds': limits['timeout_seconds']}
     if limits['hosted']:
         backend_limits.update(max_tokens=limits['provider_max_tokens'], max_images=limits['image_capacity'])
+        if cli_socket is not None:
+            backend_limits['cancelled'] = cancelled.is_set
     return backend(data, 'red', required, backend_factory, claude_factory,
-                   limits=backend_limits, hosted_factory=hosted_factory)
+                   limits=backend_limits, hosted_factory=hosted_factory, cli_socket=cli_socket)
 
 
 def _accumulate(result, usage_totals, provider_state):
@@ -449,12 +452,14 @@ def _accumulate(result, usage_totals, provider_state):
         provider_state['models'].add(result['provider_model'])
 
 
-def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend, hosted_factory=None):
+def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend, hosted_factory=None,
+               cli_socket=None):
     chunks, required = validate_request(data)
     limits = review_limits.for_data(data)
     harness, harness_hash = resolve(data, 'red')
     structured = _red_structured(data)
-    engine = _red_engine(data, required, limits, backend_factory, claude_factory, hosted_factory)
+    engine = _red_engine(data, required, limits, backend_factory, claude_factory, hosted_factory,
+                         cancelled, cli_socket)
     policy = _build_red_policy(data, harness, structured)
     calls = {'n': 0}
     usage_totals = {}

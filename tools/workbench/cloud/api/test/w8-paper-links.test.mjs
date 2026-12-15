@@ -364,8 +364,8 @@ describe('W8 paper-links unauthorized writes and CORS boundaries', () => {
     setW8PaperLinksFetchForTests(store.fn);
     const env = makeEnv();
 
-    // A missing header is 401 only where pub:open does not exist: the booth, or open access off.
-    for (const closed of [makeEnv({ BOOTH_ENABLED: 'true' }), makeEnv({ AI_OPEN_ACCESS: 'false' })]) {
+    // A missing header is 401 only where pub:open does not exist: open access off.
+    for (const closed of [makeEnv({ AI_OPEN_ACCESS: 'false' })]) {
       const putRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${SAMPLE_SHA}`, { token: null }), closed);
       assert.equal(putRes.status, 401);
       const delRes = await worker.fetch(pdfReq(`/v1/w8/paper-links/${LINK_TOKEN}.pdf`, { method: 'DELETE', token: null }), closed);

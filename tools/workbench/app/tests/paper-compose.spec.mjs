@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {createHash, webcrypto} from 'node:crypto';
 import {File} from 'node:buffer';
 import {composeDocument,typstString} from '../src/paper-compose.mjs';
-import {compileInWorker} from '../src/paper-compose-worker.mjs';
 globalThis.crypto ||= webcrypto; globalThis.File ||= File;
 const src=new TextEncoder().encode('source'); const sha=b=>createHash('sha256').update(b).digest('hex');
 const make=()=>({schema:'falsify.paper-document.v1',sourceSha256:sha(src),pages:[{sourcePageIndex:0,width:400,height:600}],blocks:[{id:'a',text:'repeat hard-repeat −12 [1]',source:{pageIndex:0,range:{start:0,end:26},lines:[{range:{start:0,end:12}},{range:{start:12,end:26}}]}},{id:'b',text:'repeat',source:{pageIndex:0,range:{start:26,end:32},lines:[]}}],assets:[]});
@@ -39,7 +38,6 @@ test('literal source, unique edits, line boundaries and immutable model',async()
 test('rejects mismatched, duplicate and overlapping edit targets',async()=>{const d=make(),compile=async()=>pdf;for(const edits of [[{...edit,before:'wrong'}],[edit,edit],[{...edit,blockId:'missing'}]])await assert.rejects(composeDocument({document:d,sourceBytes:src,edits},{compile}));d.blocks.push({...d.blocks[1]});await assert.rejects(composeDocument({document:d,sourceBytes:src,edits:[edit]},{compile}));});
 test('checks source hash and cancellation after async compile',async()=>{const d=make();await assert.rejects(composeDocument({document:d,sourceBytes:new Uint8Array([1])},{compile:async()=>pdf}),/hash/);const c=new AbortController();await assert.rejects(composeDocument({document:d,sourceBytes:src,signal:c.signal},{compile:async()=>{c.abort();return pdf;}}),{name:'AbortError'});});
 test('coverage reports Omega and unsupported character without claiming preservation',async()=>{const d=make();d.blocks[1].text='Ω'+String.fromCodePoint(0x10ffff);d.blocks[1].source.range.end=29;const result=await composeDocument({document:d,sourceBytes:src},{compile:async()=>pdf,fonts:{hasGlyph:cp=>cp!==0x10ffff}});assert.deepEqual(result.verification.coverage.missing,[0x10ffff]);assert.equal(result.verification.contentVerified,false);});
-test('worker abort terminates owned worker',async()=>{const c=new AbortController();let terminated=0;const w={postMessage(){c.abort();},terminate(){terminated++;}};await assert.rejects(compileInWorker(w,{},c.signal),{name:'AbortError'});assert.equal(terminated,1);});
 test('figure with no source range is reported as unsupported rather than silently preserved',async()=>{const d=make();d.blocks.push({id:'fig',kind:'figure',text:'',source:{pageIndex:0},assetIds:['asset']});d.assets=[{id:'asset'}];const out=await composeDocument({document:d,sourceBytes:src},{compile:async()=>pdf});assert.match(out.warnings.join(' '),/not placed/);assert.equal(out.verification.contentVerified,false);});
 
  test('snapshots inputs and compiler bytes across awaits',async()=>{
@@ -93,16 +91,6 @@ test('Buffer snapshots own source, compiler result and checker bytes',async()=>{
  assert.deepEqual(checkedSnapshot,new Uint8Array(bytesOriginal)); assert.equal(out.verification.sourceSha256,sha(inputOriginal)); assert.equal(out.sha256,sha(bytesOriginal));
  const fileBytes=new Uint8Array(await out.file.arrayBuffer());assert.deepEqual(fileBytes,new Uint8Array(bytesOriginal));assert.equal(sha(fileBytes),out.sha256);
  assert.deepEqual(input,Buffer.alloc(input.length,3));assert.deepEqual(bytes,Buffer.alloc(bytes.length,2));
-});
-
-test('worker settles and cleans handlers on each completion path',async()=>{
- for(const mode of ['throw','messageerror','error','success','abort']){
-  const c=new AbortController();let terminated=0, removes=0;const originalRemove=c.signal.removeEventListener.bind(c.signal);c.signal.removeEventListener=(...args)=>{removes++;return originalRemove(...args)};
-  const w={terminate(){terminated++},postMessage(){if(mode==='throw')throw new DOMException('clone error','DataCloneError');if(mode==='messageerror')this.onmessageerror({});if(mode==='error')this.onerror({message:'failed'});if(mode==='success')this.onmessage({data:{bytes:pdf}});if(mode==='abort')c.abort()}};
-  const pending=compileInWorker(w,{},c.signal);
-  if(mode==='success') assert.equal(await pending,pdf);else await assert.rejects(pending);
-  c.abort();assert.equal(terminated,1,mode);assert.equal(removes,1,mode);assert.equal(w.onmessage,null);assert.equal(w.onerror,null);assert.equal(w.onmessageerror,null);
- }
 });
 
 test('ambiguous line break cannot claim content verification from a guessed separator',async()=>{

@@ -37,11 +37,8 @@ jobs:
         run: |
           test -f tools/workbench/app/dist/workbench.html
           test -f tools/workbench/app/dist/index.html
-          test -f tools/workbench/app/dist/event.html
-          test -f tools/workbench/app/dist/guide.html
           test -f tools/workbench/app/dist/cloud-config.js
           node tools/workbench/scripts/build-workbench-page.mjs --check
-          node tools/workbench/scripts/build-event-page.mjs --check
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

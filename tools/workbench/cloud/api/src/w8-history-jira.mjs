@@ -10,8 +10,6 @@ import {
 } from './confluence.mjs';
 import { jiraBase, downloadJiraAttachmentBytes } from './w8-jira-files.mjs';
 
-export const JIRA_HISTORY_SOURCE = 'jira';
-export const JIRA_PROJECT_KEY = 'FLS';
 export const JIRA_HISTORY_JQL = 'project = FLS ORDER BY key DESC';
 export const JIRA_READ_SCOPE = 'read:jira-work';
 

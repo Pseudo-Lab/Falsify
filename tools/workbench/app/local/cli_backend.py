@@ -19,11 +19,27 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from experiments.selfplay_codex import bounded_transport, strict_json_object, macos_runtime_path
-from harness import CLI_AGENTS, EFFORTS, DEFAULT_EFFORT, MODEL_PATTERN
+from experiments.selfplay_codex import (bounded_transport, strict_json_object, macos_runtime_path,
+                                       validate_backend_limits, validate_png_images, _cli_hygiene)
+from harness import CLI_AGENTS, EFFORTS, DEFAULT_EFFORT, HOSTED_EFFORTS, MODEL_PATTERN
 
 MAX_OUTPUT_BYTES = 262144
 MAX_SCHEMA_BYTES = 16384  # Passed as one argv element; keeps the Windows command line bounded.
+# Isolated (broker) mode targets POSIX, where 64 KiB stays well under MAX_ARG_STRLEN (128 KiB).
+ISOLATED_SCHEMA_BYTES = 65536
+ISOLATED_OUTPUT_BYTES = 8 * 1024 * 1024
+_ISOLATED_SYSTEM_PROMPT = (
+    "Return only valid JSON matching the requested schema. "
+    "Evaluate the provided prompt directly without using external tools."
+)
+ISOLATED_EXTRA_FLAGS = (
+    "--disable-slash-commands", "--no-chrome", "--exclude-dynamic-system-prompt-sections",
+    "--system-prompt", _ISOLATED_SYSTEM_PROMPT,
+)
+_RATE_LIMIT_PHRASES = ("rate limit", "hit your limit", "5-hour", "weekly limit", "429", "overloaded",
+                       "too many requests")
+_AUTH_PHRASES = ("not logged in", "please run /login", "invalid api key", "authentication_error",
+                 "oauth token", "401", "login required")
 STRUCTURED_OUTPUT_TOOL = "StructuredOutput"
 TOOL_BLOCK_TYPES = frozenset({"tool_use", "server_tool_use", "mcp_tool_use"})
 SUBSCRIPTION_AUTH = "claude.ai"
@@ -156,15 +172,21 @@ _FIXED_ERROR_CODES = frozenset({
     "prompt_limit", "schema_limit", "output_limit", "subscription_login_required",
     "api_auth_observed", "mcp_observed", "incomplete_response", "protocol_violation",
     "response_not_object", "duplicate_json_key", "nonfinite_response", "visual_images_invalid",
+    "rate_limited", "cancelled",
 })
 
 
-def _validate_visual_images(images):
-    if type(images) is not list or not 1 <= len(images) <= 6:
-        raise ValueError("visual_images_invalid")
-    for raw in images:
-        if type(raw) is not bytes or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise ValueError("visual_images_invalid")
+def _classify_failure_text(final, stderr):
+    """Fixed label for quota or login failures reported in the final event or stderr."""
+    parts = [stderr if type(stderr) is str else ""]
+    if type(final) is dict:
+        parts += [value for value in (final.get("result"), final.get("error")) if type(value) is str]
+    text = "\n".join(parts)[:65536].lower()
+    if any(phrase in text for phrase in _RATE_LIMIT_PHRASES):
+        return "rate_limited"
+    if any(phrase in text for phrase in _AUTH_PHRASES):
+        return "subscription_login_required"
+    return None
 
 
 def _visual_stream_stdin(prompt, images):
@@ -185,20 +207,25 @@ def _error_code(error):
 
 class ClaudeBackend:
     def __init__(self, max_calls=3, timeout_seconds=90, max_prompt_chars=30000,
-                 *, transport=None, executable=None, model=None, effort=None):
-        if type(max_calls) is not int or not 1 <= max_calls <= 100:
-            raise ValueError("invalid_call_budget")
-        if not 0 < timeout_seconds <= 600 or not 1 <= max_prompt_chars <= 100000:
-            raise ValueError("invalid_limits")
+                 *, transport=None, executable=None, model=None, effort=None,
+                 max_tokens=32000, max_images=64, cancelled=None, allow_extended_effort=False,
+                 isolate_home=False, tmp_root=None, source_home=None):
+        extended = bool(isolate_home or allow_extended_effort)
+        validate_backend_limits(max_calls, timeout_seconds, max_prompt_chars, extended)
         model = CLI_AGENTS["claude"]["defaultModel"] if model is None else model
         effort = DEFAULT_EFFORT if effort is None else effort
         if type(model) is not str or not MODEL_PATTERN.fullmatch(model):
             raise ValueError("invalid_model")
-        if effort not in EFFORTS:
+        if effort not in (HOSTED_EFFORTS if extended else EFFORTS):
             raise ValueError("invalid_effort")
         self.model, self.effort = model, effort
         self.max_calls, self.timeout_seconds = max_calls, timeout_seconds
         self.max_prompt_chars = max_prompt_chars
+        self.max_tokens, self.max_images, self.cancelled = max_tokens, max_images, cancelled
+        self.isolate_home, self.tmp_root, self.source_home = bool(isolate_home), tmp_root, source_home
+        self.schema_limit = ISOLATED_SCHEMA_BYTES if isolate_home else MAX_SCHEMA_BYTES
+        self.output_limit = ISOLATED_OUTPUT_BYTES if isolate_home else MAX_OUTPUT_BYTES
+        self.max_visual_images = 8 if isolate_home else 6
         self.calls = 0
         self._lock = threading.Lock()
         self.transport = transport or bounded_transport
@@ -207,7 +234,8 @@ class ClaudeBackend:
                                   "auth": "claude.ai subscription required; API key/provider environment removed",
                                   "tools": "none", "mcp": "strict empty config", "setting_sources": "none",
                                   "safe_mode": True, "bare_mode": False, "session_persistence": False,
-                                  "retries": 0, "max_output_bytes": MAX_OUTPUT_BYTES,
+                                  "retries": 0, "max_output_bytes": self.output_limit,
+                                  "isolated_home": self.isolate_home,
                                   "boundary": "prompt-only; not OS read isolation",
                                   "tool_boundary": "observed tool events rejected"}
 
@@ -216,7 +244,11 @@ class ClaudeBackend:
                              "--json-schema", encoded_schema,
                              "--model", self.model, "--effort", self.effort,
                              "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-                             "--setting-sources", "", "--safe-mode", "--no-session-persistence"]
+                             "--setting-sources", "", "--safe-mode", "--no-session-persistence"] + (
+                                 list(ISOLATED_EXTRA_FLAGS) if self.isolate_home else [])
+
+    def _cancelled(self):
+        return callable(self.cancelled) and bool(self.cancelled())
 
     def _empty_result(self):
         return {"status": "error", "response": None, "usage": {}, "elapsed_seconds": 0.,
@@ -227,7 +259,7 @@ class ClaudeBackend:
         if type(prompt) is not str or not 1 <= len(prompt) <= self.max_prompt_chars:
             raise ValueError("prompt_limit")
         encoded = json.dumps(schema, allow_nan=False, separators=(",", ":"))
-        if type(schema) is not dict or len(encoded.encode()) > MAX_SCHEMA_BYTES:
+        if type(schema) is not dict or len(encoded.encode()) > self.schema_limit:
             raise ValueError("schema_limit")
         from jsonschema import Draft202012Validator
         Draft202012Validator.check_schema(schema)
@@ -238,8 +270,40 @@ class ClaudeBackend:
             self.calls += 1
         return encoded, Draft202012Validator
 
+    def _transport_call(self, command, **options):
+        if self.transport is bounded_transport:
+            # Default transport: the cancel-aware variant that also keeps stderr for classification.
+            from agy_backend import bounded_cli_transport
+            return bounded_cli_transport(command, cancelled=self.cancelled, **options)
+        return self.transport(command, **options)
+
+    def _refresh_fn(self, executable):
+        def refresh(home, env):
+            self._transport_call(executable + ["auth", "status", "--json"], cwd=str(home), env=env, stdin="",
+                                 timeout_seconds=min(10, self.timeout_seconds), max_output_bytes=8192)
+        return refresh
+
+    def _execute_isolated(self, executable, command, stdin_text, schema, result, validator, start):
+        hygiene = _cli_hygiene()
+        try:
+            with hygiene.isolated_cli_env("claude", tmp_root=self.tmp_root, source_home=self.source_home,
+                                          refresh_fn=self._refresh_fn(executable)) as ctx:
+                run = self._transport_call(command(executable), cwd=str(ctx.cwd), env=ctx.env, stdin=stdin_text,
+                                           timeout_seconds=max(.001, self.timeout_seconds - (time.monotonic() - start)),
+                                           max_output_bytes=self.output_limit)
+        except hygiene.AuthRequiredError:
+            raise ValueError("subscription_login_required") from None
+        if len(run.get("stdout", "").encode()) > self.output_limit:
+            raise ValueError("output_limit")
+        final = self._interpret(run, schema, result, validator)
+        if result["error_code"] == "cli_error_result":
+            result["error_code"] = _classify_failure_text(final, run.get("stderr")) or "cli_error_result"
+
     def _execute_cli(self, command, stdin_text, schema, result, validator, start):
         executable = self.executable or discover_claude()
+        if self.isolate_home:
+            # Fresh HOME per call; the init event still proves apiKeySource == "none".
+            return self._execute_isolated(executable, command, stdin_text, schema, result, validator, start)
         env = clean_environment()
         with tempfile.TemporaryDirectory(prefix="falsify-claude-") as directory:
             status = self.transport(executable + ["auth", "status", "--json"], cwd=directory, env=env,
@@ -270,14 +334,19 @@ class ClaudeBackend:
             result.update(status="error", error_code=_error_code(error))
         finally:
             result["elapsed_seconds"] = round(time.monotonic() - start, 4)
+        return self._mark_cancelled(result)
+
+    def _mark_cancelled(self, result):
+        if self._cancelled():
+            result.update(status="cancelled", error_code="cancelled", response=None)
         return result
 
     def infer_visual(self, prompt, schema, images):
-        """Infer structured JSON with 1..6 PNG images via stream-json stdin; zero tools."""
+        """Infer structured JSON with 1..6 (1..8 isolated) PNG images via stream-json stdin; zero tools."""
         start = time.monotonic()
         result = self._empty_result()
         try:
-            _validate_visual_images(images)
+            validate_png_images(images, self.max_visual_images)
             prepared = self._prepare_infer(prompt, schema, result)
             if prepared is None:
                 return result
@@ -291,7 +360,7 @@ class ClaudeBackend:
             result.update(status="error", error_code=_error_code(error))
         finally:
             result["elapsed_seconds"] = round(time.monotonic() - start, 4)
-        return result
+        return self._mark_cancelled(result)
 
     def _interpret(self, run, schema, result, validator):
         final, refused, errored = None, False, False
@@ -322,3 +391,4 @@ class ClaudeBackend:
         if final is not None:
             refused = _interpret_claude_final(final, result) or refused
         _finish_claude_result(run, schema, result, validator, final, refused, errored)
+        return final

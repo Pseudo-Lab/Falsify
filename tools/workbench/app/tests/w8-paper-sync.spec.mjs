@@ -18,7 +18,7 @@ const BLUE_SRC = readFileSync(bluePath, 'utf8');
 const WORKBENCH_JS_SRC = readFileSync(workbenchJsPath, 'utf8');
 const WORKBENCH_HTML_SRC = readFileSync(workbenchHtmlPath, 'utf8');
 
-const PREVIEW_BASE = 'https://falsify-cloud-api-event.ai-gongbu.workers.dev';
+const PREVIEW_BASE = 'https://falsify-w8-papers.ai-gongbu.workers.dev';
 const PROD_BASE = 'https://falsify-cloud-api.ai-gongbu.workers.dev';
 const PAGE_ORIGIN = 'https://shinick-han.github.io';
 const SITE = 'https://falsify.atlassian.net';

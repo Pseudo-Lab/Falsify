@@ -21,8 +21,8 @@ const PAPER_B = { hash: sha('%PDF synthetic doe B'), label: 'SECRET_FILENAME_B.p
 const PROMPT_1 = { id: 'page-777001', label: '기본 지시', text: 'SECRET_PROMPT_BODY_ONE', privatePrompt: false };
 const PROMPT_2 = { id: 'page-777002', label: '팀 지시', text: 'SECRET_PROMPT_BODY_TWO', privatePrompt: true };
 const CAPS = {
-  models: ['claude-opus-5-5', 'gemini-4-neon-high'],
-  modelProviders: { 'claude-opus-5-5': 'anthropic', 'gemini-4-neon-high': 'agy-cli' },
+  models: ['claude-opus-5-5', 'gemini-4-neon'],
+  modelProviders: { 'claude-opus-5-5': 'anthropic', 'gemini-4-neon': 'agy-cli' },
   limits: { activeJobsPerOwner: 3 },
 };
 const baseSpec = over => ({
@@ -41,26 +41,26 @@ test('w8-blue exposes the shared grading projection, normaliser and visual check
   assert.deepEqual(projected.map(f => f.id), ['F1', 'F4']);
   assert.deepEqual(Object.keys(projected[0]).sort(),
     ['evidence', 'findingType', 'id', 'locationLabel', 'page', 'pageIndex', 'quote', 'rationale', 'verdictLabel']);
-  assert.equal(W8Blue.supportsVisual('gemini-4-neon-high', CAPS), false);
+  assert.equal(W8Blue.supportsVisual('gemini-4-neon', CAPS), false);
   assert.equal(W8Blue.supportsVisual('claude-opus-5-5', CAPS), true);
   assert.equal(W8Blue.normalizeHostedFinding({ id: 'X1', pageIndex: 0, verdict: '아님' }, 0).verdictLabel, '아님');
 });
 
 test('expandMatrix keeps repeats, drops accidental duplicates and limits visual input to models that take it', () => {
-  const both = Doe.expandMatrix(baseSpec({ papers: [PAPER_A, PAPER_A], models: ['claude-opus-5-5', 'gemini-4-neon-high'],
+  const both = Doe.expandMatrix(baseSpec({ papers: [PAPER_A, PAPER_A], models: ['claude-opus-5-5', 'gemini-4-neon'],
     prompts: [PROMPT_1, PROMPT_1, PROMPT_2], useVisualLevels: [false, true], repeats: 7 }), CAPS);
   // Claude: 2 prompts x 2 visual levels; Gemini: 2 prompts x OFF only. One paper (the copy is a duplicate).
   assert.equal(both.cellCount, 6);
   assert.equal(both.paperCount, 1);
   assert.equal(both.totalCount, 42);
-  assert.equal(both.runs.filter(r => r.model === 'gemini-4-neon-high' && r.useVisual).length, 0);
+  assert.equal(both.runs.filter(r => r.model === 'gemini-4-neon' && r.useVisual).length, 0);
   assert.equal(both.skippedNotes.length, 1);
-  assert.match(both.skippedNotes[0], /gemini-4-neon-high/);
+  assert.match(both.skippedNotes[0], /gemini-4-neon/);
   assert.deepEqual([...new Set(both.runs.map(r => r.repeatIndex))], [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(new Set(both.runs.map(r => r.runKey)).size, 42);
   assert.deepEqual(both.runs.map(r => r.seq), both.runs.map((_, i) => i + 1));
 
-  const onOnly = Doe.expandMatrix(baseSpec({ models: ['claude-opus-5-5', 'gemini-4-neon-high'], useVisualLevels: [true] }), CAPS);
+  const onOnly = Doe.expandMatrix(baseSpec({ models: ['claude-opus-5-5', 'gemini-4-neon'], useVisualLevels: [true] }), CAPS);
   assert.deepEqual(onOnly.runs.map(r => r.model), ['claude-opus-5-5']);
   assert.match(onOnly.skippedNotes[0], /건너뜁니다/);
 

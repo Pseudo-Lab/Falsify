@@ -5,8 +5,6 @@
   const views={workbench:'논문 실험 / RED',blue:'논문 실험 / BLUE',review:'검수',results:'결과 기록',agents:'Harness'};
   const routes={workbench:'red',blue:'blue',review:'review',results:'results',agents:'harness'};
   const fromHash=hash=>Object.keys(routes).find(key=>'#'+routes[key]===hash)||null;
-  /* A handout QR returns to event.html#booth or #booth-result. Those are not app views. */
-  function keepBoothHash(hash){return hash==='#booth'||hash==='#booth-result'||/^#booth-leaderboard(?:\/|$)/.test(hash)||/^#recipe=[A-Za-z0-9-]{1,16}$/.test(hash);}
   let view=fromHash(location.hash)||'workbench',documentProgress=null,blueProgress=null,hostedProgress=null,flapTimer;
   let importEpoch=0,importController=null,importedDocument=null,importedFile=null;
 
@@ -19,7 +17,7 @@
     document.dispatchEvent(new CustomEvent('falsify:view-change',{detail:{view:next}}));
     if(changed){scrollTo(0,0);$('#main').focus({preventScroll:true});}
   }
-  function followLocation(){if(keepBoothHash(location.hash))return;const next=fromHash(location.hash);if(next&&next!==view)navigate(next,false);}
+  function followLocation(){const next=fromHash(location.hash);if(next&&next!==view)navigate(next,false);}
   function hostedBlueSign(){
     const h=hostedProgress;if(!h?.operate||h.role!=='blue')return null;
     const detail=h.fileName||blueProgress?.name||'';
@@ -42,11 +40,7 @@
     if(view==='blue')return blueSignSpec();
     return redSignSpec();
   }
-  /* FalsifyHostedAi.capabilities() is null until the panel announces. Only blueJobs === false leaves BLUE. */
   function editedPdfSign(detail){
-    const read=globalThis.FalsifyHostedAi&&globalThis.FalsifyHostedAi.capabilities;
-    const caps=typeof read==='function'?read():null;
-    if(caps&&caps.blueJobs===false)return {gate:'R1',title:'수정본 PDF가 준비됐습니다',detail,label:'부스에 제출하기',action:()=>focusTarget($('#booth'))};
     return {gate:'R1',title:'수정본 PDF가 준비됐습니다',detail,label:'BLUE로 검증하기',action:()=>focusTarget($('#hosted-ai-blue-handoff'))};
   }
   function hostedRedSign(){
@@ -132,13 +126,10 @@
     result.segments.forEach((s,i)=>select.add(new Option(s.label+' · '+s.text.slice(0,60),String(i))));
     select.value=result.format==='PDF'?'0':'all';showSegment();
   }
-  function boothActive(){
-    return !!(globalThis.FalsifyCloudConfig&&globalThis.FalsifyCloudConfig.booth&&globalThis.FalsifyCloudConfig.booth.enabled===true&&typeof document.getElementById==='function'&&document.getElementById('booth'));
-  }
   $('#paper-file').addEventListener('change',async event=>{
     const file=event.target.files[0];if(!file){if(importedFile)restoreChooser();return;}
     if(!confirmDocumentChange('replace')){restoreChooser();return;}
-    clearImport(true);importedFile=file;if(boothActive())return;const epoch=importEpoch;importController=new AbortController();$('#import-cancel').hidden=false;$('#import-status').classList.remove('error');
+    clearImport(true);importedFile=file;const epoch=importEpoch;importController=new AbortController();$('#import-cancel').hidden=false;$('#import-status').classList.remove('error');
     try{
       const result=await FalsifyImport.extract(file,{signal:importController.signal,onProgress:message=>{if(epoch===importEpoch)$('#import-status').textContent=message;}});
       if(epoch!==importEpoch)return;showImport(result);
@@ -168,6 +159,6 @@
   });
   $('.brand').addEventListener('click',event=>{event.preventDefault();navigate('workbench');});
   $('.skip-link').addEventListener('click',event=>{event.preventDefault();$('#main').focus();});
-  if(!fromHash(location.hash)&&!keepBoothHash(location.hash))history.replaceState({view},'','#'+routes[view]);
+  if(!fromHash(location.hash))history.replaceState({view},'','#'+routes[view]);
   render();
 })();

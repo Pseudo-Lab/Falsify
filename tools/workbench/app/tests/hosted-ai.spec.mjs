@@ -1643,7 +1643,7 @@ test('mixed modelProviders group Claude and OpenAI and label the job provider',a
 });
 
 test('local Gemini is BLUE-only with default selection and fixed high effort while RED keeps Claude/GPT',async()=>{
-  const models=['claude-opus-5-5','gpt-6.2-astra','gemini-4-neon-high'];
+  const models=['claude-opus-5-5','gpt-6.2-astra','gemini-4-neon'];
   const caps={
     ...CAPS,
     provider:'mixed',
@@ -1651,9 +1651,9 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
     modelProviders:{
       'claude-opus-5-5':'anthropic',
       'gpt-6.2-astra':'openai',
-      'gemini-4-neon-high':'agy-cli',
+      'gemini-4-neon':'agy-cli',
     },
-    blueDefaultModel:'gemini-4-neon-high',
+    blueDefaultModel:'gemini-4-neon',
     blueDefaultEffort:'high',
   };
   const posted=[];
@@ -1668,7 +1668,7 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
         state:'completed',
         model:body.model,
         effort:body.effort,
-        provider:body.model==='gemini-4-neon-high'?'agy-cli':'anthropic',
+        provider:body.model==='gemini-4-neon'?'agy-cli':'anthropic',
         progress:{completedCalls:1,requiredCalls:1,phase:'done'},
         result:body.role==='red'
           ?{candidates:[{id:'c1',segmentId:'p1-b1',before:'10',after:'11',occurrence:0}]}
@@ -1679,7 +1679,7 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
   await entry.app.ready;
   await signIn(entry);
 
-  // RED excludes BLUE-only gemini-4-neon-high and defaults to Claude with unlocked effort.
+  // RED excludes BLUE-only gemini-4-neon and defaults to Claude with unlocked effort.
   assert.deepEqual(selectShape(entry.$('hosted-ai-model')),{
     groups:[
       {label:'Claude',values:['claude-opus-5-5']},
@@ -1694,13 +1694,13 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
   entry.$('hosted-ai-role').change('blue');
   assert.deepEqual(selectShape(entry.$('hosted-ai-model')),{
     groups:[
-      {label:'로컬 Gemini',values:['gemini-4-neon-high']},
+      {label:'로컬 Gemini',values:['gemini-4-neon']},
       {label:'Claude',values:['claude-opus-5-5']},
       {label:'OpenAI',values:['gpt-6.2-astra']},
     ],
     flat:[],
   });
-  assert.equal(entry.$('hosted-ai-model').value,'gemini-4-neon-high');
+  assert.equal(entry.$('hosted-ai-model').value,'gemini-4-neon');
   assert.equal(entry.$('hosted-ai-effort').value,'high');
   assert.equal(entry.$('hosted-ai-effort').disabled,true);
 
@@ -1709,9 +1709,9 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
   entry.$('hosted-ai-run').click();
   await until(()=>posted.length===1,'BLUE job submits local Gemini default');
   assert.equal(posted[0].role,'blue');
-  assert.equal(posted[0].model,'gemini-4-neon-high');
+  assert.equal(posted[0].model,'gemini-4-neon');
   assert.equal(posted[0].effort,'high');
-  assert.match(entry.text('hosted-ai-job-model'),/모델: gemini-4-neon-high/);
+  assert.match(entry.text('hosted-ai-job-model'),/모델: gemini-4-neon/);
   assert.match(entry.text('hosted-ai-job-model'),/실행: 로컬 Gemini/);
 
   // Explicit GPT in BLUE unlocks effort.
@@ -1723,7 +1723,7 @@ test('local Gemini is BLUE-only with default selection and fixed high effort whi
   assert.equal(posted[1].model,'gpt-6.2-astra');
   assert.equal(posted[1].effort,'medium');
 
-  // Switch back to RED -> gemini-4-neon-high is hidden again and RED uses claude-opus-5-5.
+  // Switch back to RED -> gemini-4-neon is hidden again and RED uses claude-opus-5-5.
   entry.$('hosted-ai-role').change('red');
   assert.equal(entry.$('hosted-ai-model').value,'claude-opus-5-5');
   assert.equal(entry.$('hosted-ai-effort').disabled,false);

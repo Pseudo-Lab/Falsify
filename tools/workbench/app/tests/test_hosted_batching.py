@@ -1,18 +1,18 @@
 """Hosted coverage batching: more than 60 items, more than 20 images, and explicit partial coverage."""
 import hashlib
-import json
 import re
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 
-import anthropic_backend
 import blue_service
+import cli_broker
 import red_service
-from anthropic_backend import AnthropicBackend
+from unittest.mock import patch
 
 # Control characters JSON-escape to six characters each, so these two provider-sized segments exceed the
 # 400,000-char single-call prompt and keep exercising the multi-batch path.
@@ -121,25 +121,21 @@ class HostedBatchTests(unittest.TestCase):
         self.assertTrue(result['coverage']['complete'])
         self.assertEqual(result['coverage']['imageBatches'], 3)
 
-    def test_provider_backend_accepts_twenty_four_images_in_one_request(self):
-        calls = []
-
-        def transport(request, timeout):
-            calls.append(request)
-            return {'status': 200, 'headers': {}, 'body': json.dumps({
-                'model': 'claude-opus-5-5', 'stop_reason': 'end_turn',
-                'content': [{'type': 'text', 'text': '{"status":"ok"}'}],
-                'usage': {'input_tokens': 1, 'output_tokens': 1}}).encode()}
-
+    def test_cli_broker_backend_sends_one_provider_batch_of_images_per_request(self):
+        reply = {'status': 'ok', 'provider': 'claude-cli', 'model': 'claude-opus-5-5', 'effort': 'high',
+                 'response': {'status': 'ok'}, 'usage': {'input_tokens': 1, 'output_tokens': 1}}
         schema = {'type': 'object', 'properties': {'status': {'type': 'string'}}, 'required': ['status'],
                   'additionalProperties': False}
-        images = [b'\x89PNG\r\n\x1a\n' + bytes([i]) + b'x' * 30 for i in range(24)]
-        engine = AnthropicBackend(max_calls=1, key='test-key', workspace='ws', endpoint='https://api.anthropic.com',
-                                  transport=transport, max_images=64)
-        result = engine.infer_visual('Review the supplied images.', schema, images)
+        images = [b'\x89PNG\r\n\x1a\n' + bytes([i]) + b'x' * 30 for i in range(9)]
+        engine = cli_broker.CliBrokerBackend(provider='claude-cli', model='claude-opus-5-5',
+                                             socket_path=str(Path(tempfile.gettempdir()) / 'cli.sock'))
+        with patch.object(cli_broker, 'infer_over_cli_socket', return_value=reply) as sender:
+            result = engine.infer_visual('Review the supplied images.', schema, images[:8])
+            refused = engine.infer_visual('Review the supplied images.', schema, images)
         self.assertEqual(result['status'], 'ok')
-        blocks = calls[0]['body']['messages'][0]['content']
-        self.assertEqual(sum(1 for block in blocks if block['type'] == 'image'), 24)
+        self.assertEqual(len(sender.call_args.kwargs['images']), 8)
+        self.assertEqual(refused['error_code'], 'invalid_request')
+        sender.assert_called_once()
 
 
 if __name__ == '__main__':

@@ -12,10 +12,6 @@ streaming mode (``--input-format stream-json --output-format stream-json``):
 - observed token usage (including thinking and cache tokens when reported)
   without ever inferring counts from prompt length or leaking CLI diagnostics
 - ``infer_visual`` fails closed and never silently drops supplied images
-- optionally routes inference over a local Unix domain socket broker
-  (``HOSTED_AI_AGY_SOCKET`` or ``socket_path``) when the hosted runtime runs
-  under an isolated service account (e.g. ``ProtectHome=true``) without copying
-  operator credentials
 """
 
 from __future__ import annotations
@@ -42,10 +38,19 @@ from cli_backend import _search_path
 from experiments.selfplay_codex import strict_json_object
 
 PROVIDER = 'agy-cli'
-DEFAULT_MODEL = 'gemini-4-neon-high'
+BASE_MODEL = 'gemini-4-neon'
+DEFAULT_MODEL = BASE_MODEL
 DEFAULT_EFFORT = 'high'
-SOCKET_ENV = 'HOSTED_AI_AGY_SOCKET'
-MAX_UNIX_SOCKET_PATH_BYTES = 107
+NEON_EFFORTS = ('low', 'medium', 'high', 'xhigh')
+
+
+def resolve_cli_model(model, effort):
+    """Map a supported AGY model+effort pair to the concrete ``agy --model`` id."""
+    if model == BASE_MODEL and effort in NEON_EFFORTS:
+        return f'{BASE_MODEL}-{effort}'
+    raise ValueError('config_error')
+
+
 MAX_IMAGES = 64
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = 65536
@@ -278,26 +283,6 @@ def clean_environment():
     if sys.platform == 'darwin':
         env['PATH'] = os.pathsep.join(_search_path())
     return env
-
-
-def validate_socket_path(value):
-    """Validate an optional absolute Unix domain socket path; returns str or None."""
-    if value is None or value == '' or value is False:
-        return None
-    if isinstance(value, Path):
-        raw = str(value)
-    elif type(value) is str:
-        raw = value.strip()
-    else:
-        raise ValueError('config_error')
-    if not raw:
-        return None
-    if any(ord(ch) < 32 for ch in raw) or not Path(raw).is_absolute():
-        raise ValueError('config_error')
-    encoded = raw.encode('utf-8')
-    if len(encoded) > MAX_UNIX_SOCKET_PATH_BYTES:
-        raise ValueError('config_error')
-    return raw
 
 
 def _reject_nonfinite(_token):
@@ -660,6 +645,15 @@ def _prepare_schema(schema):
     return encoded, Draft202012Validator, None
 
 
+def _schema_arg(encoded_schema, directory):
+    """Inline schema when small; otherwise a private schema.json in ``directory``."""
+    if len(encoded_schema.encode('utf-8')) <= MAX_INLINE_SCHEMA_BYTES:
+        return encoded_schema
+    schema_path = Path(directory) / 'schema.json'
+    schema_path.write_text(encoded_schema, encoding='utf-8')
+    return str(schema_path)
+
+
 def _set_error(result, code):
     fixed = code if code in _FIXED_ERRORS else 'provider_error'
     status = ('timeout' if fixed == 'timeout'
@@ -679,18 +673,6 @@ def _sanitize_broker_usage(raw):
         if val is not None:
             usage[key] = val
     return usage
-
-
-def _resolve_socket_path(socket_path, transport, executable):
-    if socket_path is None:
-        if transport is not None or executable is not None:
-            return None
-        env_socket = os.environ.get(SOCKET_ENV, '').strip()
-        return validate_socket_path(env_socket) if env_socket else None
-    resolved = validate_socket_path(socket_path)
-    if resolved is not None and (transport is not None or executable is not None):
-        raise ValueError('config_error')
-    return resolved
 
 
 def _apply_broker_metadata(reply, result):
@@ -714,14 +696,6 @@ def _apply_broker_metadata(reply, result):
     retry_after = _valid_retry_after_str(reply.get('retry_after'))
     if retry_after is not None:
         result['retry_after'] = retry_after
-
-
-def _broker_error_code(reply):
-    code = reply.get('error_code')
-    if type(code) is str and code in _FIXED_ERRORS:
-        return code
-    status = reply.get('status')
-    return status if status in ('timeout', 'cancelled') else 'provider_error'
 
 
 def _populate_stream_metadata(stream, final, stderr, agy_status, finished_reason, result):
@@ -764,7 +738,7 @@ def _record_cli_failure(agy_status, finished_reason, returncode, diag_text, stre
 
 
 class AgyBackend:
-    """Drop-in ``infer``/``infer_visual`` BLUE backend over local ``agy`` CLI or Unix socket broker."""
+    """Drop-in ``infer``/``infer_visual`` BLUE backend over the local ``agy`` CLI."""
 
     def __init__(
         self,
@@ -779,16 +753,16 @@ class AgyBackend:
         transport=None,
         executable=None,
         cancelled=None,
-        socket_path=None,
+        isolate_home=False,
+        tmp_root=None,
+        source_home=None,
+        allow_extended_effort=False,
     ):
         _validate_bounds(max_calls, timeout_seconds, max_prompt_chars, max_tokens, max_images)
         self.model = DEFAULT_MODEL if model is None else model
         self.effort = DEFAULT_EFFORT if effort is None else effort
-        if self.model != DEFAULT_MODEL:
-            raise ValueError('config_error')
-        if self.effort != DEFAULT_EFFORT:
-            raise ValueError('config_error')
-        self.socket_path = _resolve_socket_path(socket_path, transport, executable)
+        self._cli_model = resolve_cli_model(self.model, self.effort)
+        self.isolate_home, self.tmp_root, self.source_home = bool(isolate_home), tmp_root, source_home
         self.max_calls = max_calls
         self.timeout_seconds = float(timeout_seconds)
         self.max_prompt_chars = max_prompt_chars
@@ -809,9 +783,7 @@ class AgyBackend:
             'provider': PROVIDER,
             'model': self.model,
             'effort': self.effort,
-            'auth': ('local operator AGY broker over Unix socket; no credentials in runtime'
-                     if self.socket_path else
-                     'persisted local AGY OAuth session; external API key/provider env removed'),
+            'auth': 'persisted local AGY OAuth session; external API key/provider env removed',
             'structured_output': '--json-schema plus local Draft 2020-12 jsonschema validation',
             'tools': 'none (strict settings deny all tools, commands, files, URLs, MCP)',
             'slash_commands': False,
@@ -820,8 +792,6 @@ class AgyBackend:
             'max_output_bytes': MAX_OUTPUT_BYTES,
             'multimodal_input': False,
         }
-        if self.socket_path:
-            self.capability_config['transport'] = 'unix_socket'
 
     def __repr__(self):
         return 'AgyBackend(model=%r, effort=%r, calls=%s)' % (self.model, self.effort, self.calls)
@@ -853,7 +823,7 @@ class AgyBackend:
         return list(executable) + [
             '--input-format', 'stream-json',
             '--output-format', 'stream-json',
-            '--model', self.model,
+            '--model', self._cli_model,
             '--effort', self.effort,
             '--disable-slash-commands',
             '--settings', _STRICT_SETTINGS_JSON,
@@ -890,64 +860,47 @@ class AgyBackend:
             kwargs['cancelled'] = self.cancelled
         return self.transport(cmd, **kwargs)
 
-    def _execute_socket(self, prompt, schema, validator_cls, result):
-        from agy_broker import infer_over_socket
-        reply = infer_over_socket(
-            self.socket_path,
-            prompt=prompt,
-            schema=schema,
-            timeout_seconds=self.timeout_seconds,
-            max_tokens=self.max_tokens,
-            cancelled=self.cancelled,
-        )
-        if not isinstance(reply, dict):
-            _set_error(result, 'protocol_violation')
+    def _guarded_transport(self, cmd, *, cwd, env, stdin_text, result):
+        """Run the CLI once; on failure record a fixed error code and return None."""
+        try:
+            return self._run_transport(cmd, cwd=cwd, env=env, stdin_text=stdin_text)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            _set_error(result, 'timeout')
+        except FileNotFoundError:
+            _set_error(result, 'config_error')
+        except ValueError as error:
+            code = str(error) if str(error) in ('output_limit', 'cancelled') else 'transport_error'
+            _set_error(result, code)
+        except OSError:
+            _set_error(result, 'transport_error')
+        return None
+
+    def _execute_isolated(self, executable, prompt, encoded_schema, schema, validator_cls, result):
+        from cli_hygiene import AuthRequiredError, isolated_cli_env
+        try:
+            with isolated_cli_env('agy', tmp_root=self.tmp_root, source_home=self.source_home) as ctx:
+                cmd = self.command(executable, _schema_arg(encoded_schema, ctx.tmp_dir)) + [
+                    '--new-project', '--log-file', str(ctx.tmp_dir / 'agy.log')]
+                run = self._guarded_transport(cmd, cwd=str(ctx.cwd), env=ctx.env,
+                                              stdin_text=self._stdin_payload(prompt), result=result)
+        except AuthRequiredError:
+            _set_error(result, 'auth_required')
             return
-        _apply_broker_metadata(reply, result)
-        if reply.get('status') != 'ok':
-            _set_error(result, _broker_error_code(reply))
-            return
-        if (reply.get('provider') != PROVIDER
-                or reply.get('model') != self.model
-                or reply.get('effort') != self.effort
-                or result['observed_models'] != [self.model]
-                or result['observed_tool_calls'] > 0):
-            _set_error(result, 'protocol_violation')
-            return
-        parsed, err = _validate_json_object(reply.get('response'), schema, validator_cls)
-        if err is not None:
-            _set_error(result, err)
-            return
-        result.update(status='ok', response=parsed, error_code=None, retryable=False)
+        if run is not None:
+            self._interpret(run, schema, validator_cls, result)
 
     def _execute_cli(self, executable, prompt, encoded_schema, schema, validator_cls, result):
+        if self.isolate_home:
+            self._execute_isolated(executable, prompt, encoded_schema, schema, validator_cls, result)
+            return
         env = clean_environment()
         stdin_text = self._stdin_payload(prompt)
         with tempfile.TemporaryDirectory(prefix='falsify-agy-cwd-') as empty_cwd, \
                 tempfile.TemporaryDirectory(prefix='falsify-agy-schema-') as schema_dir:
-            if len(encoded_schema.encode('utf-8')) <= MAX_INLINE_SCHEMA_BYTES:
-                schema_arg = encoded_schema
-            else:
-                schema_path = Path(schema_dir) / 'schema.json'
-                schema_path.write_text(encoded_schema, encoding='utf-8')
-                schema_arg = str(schema_path)
-            cmd = self.command(executable, schema_arg)
-            try:
-                run = self._run_transport(cmd, cwd=empty_cwd, env=env, stdin_text=stdin_text)
-            except (TimeoutError, subprocess.TimeoutExpired):
-                _set_error(result, 'timeout')
-                return
-            except FileNotFoundError:
-                _set_error(result, 'config_error')
-                return
-            except ValueError as error:
-                code = str(error) if str(error) in ('output_limit', 'cancelled') else 'transport_error'
-                _set_error(result, code)
-                return
-            except OSError:
-                _set_error(result, 'transport_error')
-                return
-        self._interpret(run, schema, validator_cls, result)
+            cmd = self.command(executable, _schema_arg(encoded_schema, schema_dir))
+            run = self._guarded_transport(cmd, cwd=empty_cwd, env=env, stdin_text=stdin_text, result=result)
+        if run is not None:
+            self._interpret(run, schema, validator_cls, result)
 
     def _execute(self, prompt, schema, result):
         if self._cancelled():
@@ -959,12 +912,6 @@ class AgyBackend:
         encoded_schema, validator_cls, schema_err = _prepare_schema(schema)
         if schema_err:
             _set_error(result, schema_err)
-            return
-        if self.socket_path is not None:
-            if not self._reserve_call():
-                _set_error(result, 'budget_exhausted')
-                return
-            self._execute_socket(prompt, schema, validator_cls, result)
             return
         try:
             executable = self.executable or discover_agy()
@@ -1008,7 +955,7 @@ class AgyBackend:
         if _looks_like_refusal(finished_reason, agy_status, diag_text.lower()):
             _set_error(result, 'invalid_request')
             return
-        if stream['protocol_error'] or observed_models != [self.model]:
+        if stream['protocol_error'] or observed_models != [self._cli_model]:
             _set_error(result, 'protocol_violation')
             return
 

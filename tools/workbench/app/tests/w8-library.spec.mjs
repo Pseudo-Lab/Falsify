@@ -7,20 +7,20 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 const libraryPath = fileURLToPath(new URL('../dist/w8-library.js', import.meta.url));
-const boothPath = fileURLToPath(new URL('../dist/booth.js', import.meta.url));
+const searchPath = fileURLToPath(new URL('../dist/w8-search.js', import.meta.url));
 const workbenchJsPath = fileURLToPath(new URL('../dist/w8-workbench.js', import.meta.url));
 const workbenchCssPath = fileURLToPath(new URL('../dist/w8-workbench.css', import.meta.url));
 const workbenchHtmlPath = fileURLToPath(new URL('../dist/workbench.html', import.meta.url));
 const shellHtmlPath = fileURLToPath(new URL('../../scripts/workbench-shell.html', import.meta.url));
 
 const LIBRARY_SRC = readFileSync(libraryPath, 'utf8');
-const BOOTH_SRC = readFileSync(boothPath, 'utf8');
+const W8_SEARCH_SRC = readFileSync(searchPath, 'utf8');
 const WORKBENCH_JS_SRC = readFileSync(workbenchJsPath, 'utf8');
 const WORKBENCH_CSS_SRC = readFileSync(workbenchCssPath, 'utf8');
 const WORKBENCH_HTML_SRC = readFileSync(workbenchHtmlPath, 'utf8');
 const SHELL_HTML_SRC = readFileSync(shellHtmlPath, 'utf8');
 
-const SEARCH_API_BASE = 'https://falsify-cloud-api-event.ai-gongbu.workers.dev';
+const SEARCH_API_BASE = 'https://falsify-w8-papers.ai-gongbu.workers.dev';
 const SYNC_API_BASE = 'https://falsify-cloud-api.ai-gongbu.workers.dev';
 const SITE = 'https://falsify.atlassian.net';
 
@@ -317,7 +317,7 @@ test('static hygiene, regenerated workbench.html, attachments section, and local
   assert.match(WORKBENCH_HTML_SRC, /src="w8-library\.js\?v=[0-9a-f]{12}"/);
   assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<script src="([\w-]+)\.js\?v=[0-9a-f]{12}" defer><\/script>/g)].map(m => m[1]), [
     'cloud-config', 'document-import', 'document-preview', 'paper-edits', 'blue-defect-sensor-core', 'external-proposals', 'blind-pdf', 'external-red', 'paper-anchors', 'external-exchange', 'browser-pdf', 'paragraph-pdf', 'paper-workspace', 'prompt-instructions',
-    'booth-edits', 'booth', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'
+    'booth-edits', 'w8-search', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'
   ]);
   assert.equal(WORKBENCH_HTML_SRC.match(/<script\b/g).length, 34);
   assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<link rel="stylesheet" href="([\w-]+\.css)\?v=[0-9a-f]{12}">/g)].map(m => m[1]), [
@@ -333,71 +333,143 @@ test('static hygiene, regenerated workbench.html, attachments section, and local
   assert.match(WORKBENCH_JS_SRC, /loadArxiv:\s*item\s*=>\s*search\.load\(item\)/);
 });
 
-test('booth.js mountWorkbenchSearch exports current arXiv load without guest session auth', async () => {
+function mountW8Search({ desktop = false, reply = async () => ({ ok: true, status: 200, json: async () => ({ results: [], hasMore: false }) }) } = {}) {
   const doc = new EventTarget();
   const container = new El('div', 'w8-search');
   container.ownerDocument = doc;
   container.dataset.apiBase = SEARCH_API_BASE;
-  const byIdMap = new Map();
   doc.createElement = tag => {
     const el = new El(tag);
     el.ownerDocument = doc;
     return el;
   };
-  doc.getElementById = id => {
-    if (byIdMap.has(id)) return byIdMap.get(id);
-    const hit = container.findAll(n => n.id === id)[0] || null;
-    if (hit) byIdMap.set(id, hit);
-    return hit;
-  };
+  doc.getElementById = id => container.findAll(n => n.id === id)[0] || null;
   const fetched = [];
+  const opened = [];
+  const queries = [];
+  const media = { matches: desktop, listeners: [], addEventListener(type, fn) { this.listeners.push(fn); }, removeEventListener() {} };
   let tokenCount = 0;
   const win = new EventTarget();
-  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  win.matchMedia = query => { queries.push(query); return media; };
   win.fetch = async (url, init) => {
     fetched.push({ url, auth: init.headers?.Authorization });
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/pdf' },
-      arrayBuffer: async () => PDF_A.buffer.slice(PDF_A.byteOffset, PDF_A.byteOffset + PDF_A.byteLength),
-    };
+    return reply(url);
   };
   win.FalsifyHostedSession = {
-    forBase: base => ({
-      token: async () => { tokenCount += 1; return 'guest-token-for-' + base; },
-      invalidate() {},
-    }),
+    forBase: () => ({ token: async () => { tokenCount += 1; return 'guest-token'; }, invalidate() {} }),
   };
-  const ctx = vm.createContext({
-    window: win,
-    document: doc,
-    location: { href: 'https://shinick-han.github.io/falsify-workbench/workbench.html', hash: '' },
-    fetch: win.fetch,
-    matchMedia: win.matchMedia,
-    FalsifyHostedSession: win.FalsifyHostedSession,
-    URL,
-    URLSearchParams,
-    AbortController,
-    Uint8Array,
-    ArrayBuffer,
-    File: FakeFile,
-    setTimeout,
-    clearTimeout,
-    console,
-  });
+  const ctx = vm.createContext({ window: win, URL, URLSearchParams, Uint8Array, File: FakeFile, console });
   ctx.globalThis = ctx;
-  vm.runInContext(BOOTH_SRC, ctx, { filename: 'booth.js' });
+  vm.runInContext(W8_SEARCH_SRC, ctx, { filename: 'w8-search.js' });
+  const mounted = win.FalsifyW8Search.mount(container, (load, item) => { opened.push({ load, item: plain(item) }); });
+  const byId = id => doc.getElementById(id);
+  const submit = async query => {
+    byId('booth-search-q').value = query;
+    byId('booth-search').dispatchEvent(new Event('submit'));
+    await flushMicrotasks();
+  };
+  return { mounted, fetched, opened, queries, media, byId, submit, tokens: () => tokenCount };
+}
 
-  const mounted = win.FalsifyBooth.mountWorkbenchSearch(container, () => {});
-  assert.equal(typeof mounted.load, 'function');
-  const file = await mounted.load({ id: '1706.03762' });
+const pdfReply = async () => ({
+  ok: true,
+  status: 200,
+  arrayBuffer: async () => PDF_A.buffer.slice(PDF_A.byteOffset, PDF_A.byteOffset + PDF_A.byteLength),
+});
+
+test('w8-search.js mount loads the current arXiv PDF without guest session auth', async () => {
+  const h = mountW8Search({ reply: pdfReply });
+  assert.equal(typeof h.mounted.load, 'function');
+  assert.equal(typeof h.mounted.bind, 'function');
+  assert.equal(typeof h.mounted.sourceLink, 'function');
+  assert.ok(h.mounted.element);
+  const file = await h.mounted.load({ id: '1706.03762' });
   assert.equal(file.name, 'arxiv-1706.03762.pdf');
-  assert.equal(tokenCount, 0);
-  assert.equal(fetched.length, 1);
-  assert.equal(fetched[0].url, SEARCH_API_BASE + '/v1/papers/pdf?id=1706.03762');
-  assert.equal(fetched[0].auth, undefined);
-  await assert.rejects(() => mounted.load({ id: '../bad' }));
+  assert.equal(h.tokens(), 0);
+  assert.equal(h.fetched.length, 1);
+  assert.equal(h.fetched[0].url, SEARCH_API_BASE + '/v1/papers/pdf?id=1706.03762');
+  assert.equal(h.fetched[0].auth, undefined);
+  await assert.rejects(() => h.mounted.load({ id: '../bad' }));
+});
+
+test('w8-search paths: query and page only, unbounded paging, arXiv ids and addresses open directly', async () => {
+  const h = mountW8Search({
+    reply: async () => ({ ok: true, status: 200, json: async () => ({ results: [], hasMore: true }) }),
+  });
+  await h.submit('통계');
+  assert.equal(h.fetched[0].url, SEARCH_API_BASE + '/v1/papers/search?q=' + encodeURIComponent('통계') + '&page=1');
+  assert.equal(h.fetched[0].url.includes('reason'), false);
+  for (let page = 2; page <= 6; page += 1) {
+    const next = h.byId('booth-search-pages').children.find(node => node.textContent === '다음');
+    next.click();
+    await flushMicrotasks();
+    assert.equal(h.fetched.at(-1).url, SEARCH_API_BASE + '/v1/papers/search?q=' + encodeURIComponent('통계') + '&page=' + page);
+  }
+  const before = h.fetched.length;
+  await h.submit('   ');
+  assert.equal(h.fetched.length, before);
+  assert.equal(h.byId('booth-search-status').textContent, '입력 내용을 확인해 주세요.');
+
+  const direct = [
+    ['2512.16066', '2512.16066'], [' arXiv:2512.16066 ', '2512.16066'], ['https://arxiv.org/abs/2512.16066', '2512.16066'],
+    ['https://arxiv.org/pdf/2512.16066.pdf', '2512.16066'], ['https://doi.org/10.48550/arXiv.2512.16066', '2512.16066'],
+    ['https://arxiv.org/abs/2512.16066v2', '2512.16066v2'], ['https://arxiv.org/abs/hep-th/9901001', 'hep-th/9901001'],
+  ];
+  for (const [text, id] of direct) {
+    await h.submit(text);
+    assert.equal(h.opened.at(-1).item.id, id, text);
+  }
+  assert.equal(h.fetched.length, before);
+  for (const text of ['medical imaging', 'https://example.com/abs/2512.16066', '2512']) {
+    await h.submit(text);
+    assert.equal(h.fetched.at(-1).url, SEARCH_API_BASE + '/v1/papers/search?' + new URLSearchParams({ q: text, page: '1' }), text);
+  }
+  assert.equal(h.opened.length, direct.length);
+
+  const p = mountW8Search({ reply: pdfReply });
+  await p.mounted.load({ id: '2503.10497' });
+  assert.equal(p.fetched[0].url, SEARCH_API_BASE + '/v1/papers/pdf?id=2503.10497');
+  await assert.rejects(() => p.mounted.load({ id: 'https://arxiv.org/pdf/2503.10497' }));
+  assert.equal(p.fetched.length, 1);
+});
+
+test('on desktop the w8 paper search is one open row; phones keep the closed disclosure', () => {
+  const h = mountW8Search({ desktop: true });
+  assert.deepEqual(h.queries, ['(min-width:1024px)']);
+  assert.equal(h.byId('booth-search-box').open, true);
+  assert.equal(h.byId('booth-search-go').textContent, '찾기');
+  assert.equal(h.byId('booth-search-q').getAttribute('placeholder'), 'arXiv 논문 찾기 · 영어 제목 또는 주제');
+  h.media.matches = false;
+  for (const fn of h.media.listeners) fn();
+  assert.equal(h.byId('booth-search-box').open, false);
+  assert.equal(h.byId('booth-search-go').textContent, '검색');
+  assert.equal(h.byId('booth-search-q').getAttribute('placeholder'), '영어 제목 또는 주제');
+});
+
+test('w8 search truncates >300-char titles cleanly and opens the paper with the same title', async () => {
+  const longTitle = 'A '.repeat(180) + 'Title\nWith\tControls ' + '\u{1D400}'.repeat(25);
+  const h = mountW8Search({
+    reply: async url => url.includes('/v1/papers/pdf') ? pdfReply() : {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        source: 'arxiv', page: 1, hasMore: false,
+        results: [{ id: '2503.10499', title: longTitle, authors: ['Ada'], year: 2026, licenseVerified: true, license: 'cc-by-4.0' }],
+      }),
+    },
+  });
+  await h.submit('long title');
+  const cardBtn = h.byId('booth-search-results').findAll(node => node.tagName === 'BUTTON')[0];
+  assert.ok(cardBtn, 'searchable >300-char result renders');
+  const titleNode = cardBtn.findAll(node => node.className === 'title')[0];
+  assert.ok(titleNode.textContent.length > 0 && titleNode.textContent.length <= 300);
+  assert.ok([...titleNode.textContent].length <= 300);
+  assert.equal(/[\u0000-\u001f\u007f]/.test(titleNode.textContent), false);
+  cardBtn.click();
+  assert.equal(h.opened.length, 1);
+  assert.deepEqual(h.opened[0].item, { id: '2503.10499', title: titleNode.textContent, license: 'cc-by-4.0' });
+  const file = await h.opened[0].load();
+  assert.equal(file.name, 'arxiv-2503.10499.pdf');
 });
 
 test('inline expand does not auto-connect; explicit connect loads both papers and attachments with independent load-more', async () => {

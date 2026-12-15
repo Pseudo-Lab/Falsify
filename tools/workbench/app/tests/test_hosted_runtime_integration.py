@@ -1,7 +1,7 @@
 """End-to-end runtime HTTP test: upload -> hosted RED job -> artifacts, without a live provider."""
 import hashlib
 import json
-import os
+import re
 import sys
 import tempfile
 import threading
@@ -14,11 +14,12 @@ from unittest.mock import patch
 import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import anthropic_backend
 from hosted_runtime.config import RuntimeConfig
 from hosted_runtime.http_api import create_server
 from hosted_runtime.service import RuntimeService
+from test_hosted_evidence_flow import broker_reply
 
 TOKEN = 'integration-service-token'
 OWNER = 'usr:integration-owner'
@@ -35,18 +36,19 @@ def make_pdf():
 
 
 class FakeProvider:
+    """Stands in for ``cli_broker.infer_over_cli_socket`` only."""
+
     def __init__(self):
         self.requests = []
         self.lock = threading.Lock()
 
-    def __call__(self, request, timeout):
+    def __call__(self, socket_path, *, provider, model, effort, prompt, schema, **kwargs):
         with self.lock:
-            self.requests.append(request)
-        import re
-        prompt = request['body']['messages'][0]['content'][-1]['text']
+            self.requests.append({'socket_path': socket_path, 'provider': provider, 'model': model,
+                                  'effort': effort, 'prompt': prompt})
         match = re.search(r'"id":\s*"([^"]+)"', prompt)
         segment_id = match.group(1) if match else 'p1-b0'
-        text = json.dumps({
+        response = {
             'status': 'ok',
             'candidates': [{
                 'id': 'candidate-1', 'segmentId': segment_id, 'attackTypes': ['numeric-drift'],
@@ -55,19 +57,17 @@ class FakeProvider:
                 'uncertainty': None,
                 'evidence': [{'segmentId': segment_id, 'quote': 'Group A had p = 0.04', 'relation': 'source'}],
             }],
-        })
-        return {'status': 200, 'headers': {'request-id': 'req_integration'},
-                'body': json.dumps({'model': request['body']['model'], 'stop_reason': 'end_turn',
-                                    'content': [{'type': 'text', 'text': text}],
-                                    'usage': {'input_tokens': 100, 'output_tokens': 20}}).encode()}
+        }
+        return broker_reply(provider, model, effort, response, {'input_tokens': 100, 'output_tokens': 20})
 
 
 class RuntimeHttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix='falsify-runtime-')
+        cls.socket = str(Path(cls.directory.name) / 'cli.sock')
         cls.config = RuntimeConfig(state_dir=Path(cls.directory.name), service_token=TOKEN,
-                                   max_calls=4, bind_port=0, max_concurrency=2)
+                                   max_calls=4, bind_port=0, max_concurrency=2, cli_socket=cls.socket)
         cls.service = RuntimeService(cls.config)
         cls.server = create_server(cls.service, host='127.0.0.1', port=0)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -101,10 +101,9 @@ class RuntimeHttpTests(unittest.TestCase):
         status, raw, headers = self.request(method, path, body, owner)
         return status, (json.loads(raw) if raw else None), headers
 
-    def test_hosted_red_job_end_to_end_with_workspace_header_and_usage(self):
+    def test_hosted_red_job_end_to_end_over_cli_broker_with_usage(self):
         provider = FakeProvider()
-        env = {'ANTHROPIC_API_KEY': 'test-only-key', 'ANTHROPIC_WORKSPACE_ID': 'ws-integration'}
-        with patch.dict(os.environ, env), patch.object(anthropic_backend, '_http_transport', provider):
+        with patch('cli_broker.infer_over_cli_socket', provider):
             raw_pdf = make_pdf()
             status, upload, _ = self.request(
                 'POST', '/internal/v1/uploads?name=paper.pdf&mime=application/pdf', raw_pdf)
@@ -138,14 +137,13 @@ class RuntimeHttpTests(unittest.TestCase):
             self.assertGreaterEqual(len(provider.requests), 1)
             self.assertEqual(len(provider.requests), 1)
             request = provider.requests[0]
-            self.assertEqual(request['headers']['anthropic-workspace-id'], 'ws-integration')
-            self.assertEqual(request['body']['model'], 'claude-opus-5-5')
-            self.assertEqual(request['body']['output_config']['effort'], 'high')
+            self.assertEqual((request['socket_path'], request['provider'], request['model'], request['effort']),
+                             (self.socket, 'claude-cli', 'claude-opus-5-5', 'high'))
 
             self.assertEqual(snapshot['usage'], {'inputTokens': 100, 'outputTokens': 20})
             self.assertNotIn('cacheReadInputTokens', snapshot['usage'])
             self.assertEqual(snapshot['result']['candidates'][0]['after'], 'Group A had p = 0.40')
-            self.assertEqual(snapshot['result']['provider']['requestId'], 'req_integration')
+            self.assertEqual(snapshot['result']['provider']['models'], ['claude-opus-5-5'])
             names = {item['name'] for item in snapshot['artifacts']}
             self.assertIn('review.json', names)
             self.assertIn('extracted.json', names)
@@ -165,7 +163,8 @@ class RuntimeHttpTests(unittest.TestCase):
             self.assertEqual(status, 404)
 
     def test_conflicting_idempotency_and_service_token(self):
-        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': ''}):
+        offline = {'status': 'error', 'error_code': 'provider_error'}
+        with patch('cli_broker.infer_over_cli_socket', return_value=offline):
             self._conflict_and_auth()
 
     def _conflict_and_auth(self):

@@ -1,11 +1,10 @@
 """Cross-layer hosted evidence/edit/BLUE handoff through the real runtime HTTP API.
 
 Uses a synthetic PDF with a real table and figure, the real Python table/figure evidence engine and the real
-RED/BLUE services. The provider is an offline transport; no live call or secret is used.
+RED/BLUE services. Only the CLI broker socket hop is faked; no live call or secret is used.
 """
 import hashlib
 import json
-import os
 import re
 import sys
 import tempfile
@@ -21,7 +20,6 @@ import pymupdf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import anthropic_backend
 import paper_evidence
 from hosted_runtime.config import RuntimeConfig
 from hosted_runtime.http_api import create_server
@@ -37,17 +35,23 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def broker_reply(provider, model, effort, response, usage=None):
+    """A successful ``falsify.cli-broker.v1`` reply as returned by ``cli_broker.infer_over_cli_socket``."""
+    return {'status': 'ok', 'provider': provider, 'model': model, 'effort': effort, 'response': response,
+            'observed_models': [model], 'usage': usage or {'input_tokens': 12, 'output_tokens': 3}}
+
+
 class FakeProvider:
+    """Stands in for ``cli_broker.infer_over_cli_socket``; the real CliBrokerBackend validates the reply."""
+
     def __init__(self, blue_findings=()):
         self.prompts = []
         self.red = None
         self.blue_findings = list(blue_findings)
 
-    def __call__(self, request, timeout):
-        body = request['body']
-        prompt = body['messages'][0]['content'][-1]['text']
+    def __call__(self, socket_path, *, provider, model, effort, prompt, schema, **_):
         self.prompts.append(prompt)
-        props = body['output_config']['format']['schema'].get('properties', {})
+        props = schema.get('properties', {})
         if 'candidates' in props:
             segment = None
             for match in re.finditer(r'"id": "(p\d+-b\d+)", "label": "([^"]*)", "text": "((?:[^"\\]|\\.)*)"', prompt):
@@ -66,10 +70,7 @@ class FakeProvider:
             response = {'status': 'ok', 'candidates': [candidate], 'visualEdits': []}
         else:
             response = {'status': 'ok', 'findings': self.blue_findings}
-        return {'status': 200, 'headers': {'request-id': 'req-evidence-flow'},
-                'body': json.dumps({'model': body['model'], 'stop_reason': 'end_turn',
-                                    'content': [{'type': 'text', 'text': json.dumps(response)}],
-                                    'usage': {'input_tokens': 12, 'output_tokens': 3}}).encode()}
+        return broker_reply(provider, model, effort, response)
 
 
 class HostedEvidenceFlowTests(unittest.TestCase):
@@ -77,7 +78,8 @@ class HostedEvidenceFlowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix='falsify-evidence-flow-')
         cls.config = RuntimeConfig(state_dir=Path(cls.directory.name), service_token=TOKEN,
-                                   max_calls=4, bind_port=0, max_concurrency=2)
+                                   max_calls=4, bind_port=0, max_concurrency=2,
+                                   cli_socket=str(Path(cls.directory.name) / 'cli.sock'))
         cls.service = RuntimeService(cls.config)
         cls.server = create_server(cls.service, host='127.0.0.1', port=0)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -133,8 +135,7 @@ class HostedEvidenceFlowTests(unittest.TestCase):
 
     def test_table_figure_evidence_red_edit_and_blind_blue_handoff(self):
         provider = FakeProvider()
-        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'test-only', 'ANTHROPIC_WORKSPACE_ID': 'ws-flow'}), \
-                patch.object(anthropic_backend, '_http_transport', provider):
+        with patch('cli_broker.infer_over_cli_socket', provider):
             source = self.upload(self.pdf)
             red_body = {'jobId': 'evidence-red-1', 'ownerId': OWNER, 'idempotencyKey': 'evidence-red-idem-1',
                         'requestHash': 'evidence-red-hash-1', 'role': 'red',

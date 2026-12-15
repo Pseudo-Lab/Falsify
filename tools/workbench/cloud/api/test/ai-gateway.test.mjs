@@ -1669,18 +1669,17 @@ test('migration 0004 and deployed wrangler keep credentials secret and usage pol
   assert.equal(usage.includes('api_key'), false);
   assert.equal(/ADD COLUMN .*balance/i.test(usage), false, 'no fabricated balance column is stored');
   const wrangler = readFileSync(path.join(apiRoot, 'wrangler.jsonc'), 'utf8');
-  // production, staging and the guest-only event environment.
-  assert.equal(wrangler.split('"AI_HOSTING_ENABLED": "true"').length, 4);
-  assert.equal(wrangler.split('"AI_OWNER_TOKEN_BUDGET": "0"').length, 4);
-  assert.equal(wrangler.split('"AI_TOKEN_WINDOW_SECONDS": "86400"').length, 4);
+  // production and staging.
+  assert.equal(wrangler.split('"AI_HOSTING_ENABLED": "true"').length, 3);
+  assert.equal(wrangler.split('"AI_OWNER_TOKEN_BUDGET": "0"').length, 3);
+  assert.equal(wrangler.split('"AI_TOKEN_WINDOW_SECONDS": "86400"').length, 3);
   assert.equal(/"AI_OPEN_ACCESS_KEY"\s*:/.test(wrangler), false, 'the event access key is a secret, never a var');
   assert.equal(/"HOSTED_AI_SERVICE_TOKEN"\s*:/.test(wrangler), false, 'the service token is a secret, never a var');
   assert.equal(/"ANTHROPIC_API_KEY"\s*:/.test(wrangler), false);
   assert.equal(wrangler.includes('sk-ant-'), false);
-  assert.match(wrangler, /"AI_RUNTIME_URL": "https:\/\/falsify-runtime\.shinick\.dev\/production"/);
-  assert.match(wrangler, /"AI_RUNTIME_URL": "https:\/\/falsify-runtime\.shinick\.dev\/staging"/);
+  assert.equal(wrangler.split('"AI_RUNTIME_URL": "https://falsify-oci.bitefoundry.dev"').length, 3);
   assert.match(wrangler, /"AI_MAX_UPLOAD_BYTES": "33554432"/);
-  assert.equal(wrangler.split('"CONFLUENCE_ONLY": "true"').length, 4);
+  assert.equal(wrangler.split('"CONFLUENCE_ONLY": "true"').length, 3);
 });
 
 const GUEST_TOKEN = /^fsg_[A-Za-z0-9_-]{43}$/;
@@ -2318,13 +2317,10 @@ test('guest status, cancel, replay and artifact calls are capped before the runt
 });
 
 test('capabilities report the call and job caps each caller is held to', async () => {
-  const operator = 'fso_' + 'o'.repeat(43);
   const guestCap = aiSettings({}).guestMaxCallsPerJob;
   await withApp({
     ...GUEST_OPEN,
     AI_MAX_CALLS_PER_JOB: '24',
-    BOOTH_OPERATOR_TOKEN: operator,
-    BOOTH_OPERATOR_MAX_CALLS_PER_JOB: '40',
   }, async (mf, call) => {
     const guest = (await mintGuest(call)).body.guest.token;
     const ada = await register(mf, call, 'callcap');
@@ -2344,11 +2340,6 @@ test('capabilities report the call and job caps each caller is held to', async (
     assert.equal(asPassword.body.limits.maxCallsPerJob, 24);
     assert.equal(asPassword.body.limits.activeJobsPerOwner, 3, 'the default active cap is 3');
     assert.equal(asPassword.body.limits.jobsPerOwnerHour, 20, 'the default hourly cap is 20');
-    const asOperator = await call('GET', '/v1/ai/capabilities', { token: operator });
-    assert.equal(asOperator.body.limits.maxCallsPerJob, 40);
-    assert.equal(asOperator.body.limits.activeJobsPerOwner, 4);
-    assert.equal(asOperator.body.limits.jobsPerOwnerHour, 600);
-    assert.equal(asOperator.body.blueJobs, true);
   });
   await withApp({ AI_OPEN_ACCESS: 'false', AI_MAX_CALLS_PER_JOB: '24', AI_JOBS_PER_OWNER_HOUR: '120', AI_ACTIVE_JOBS_PER_OWNER: '15' }, async (_mf, call) => {
     const unsigned = await call('GET', '/v1/ai/capabilities');
@@ -2884,41 +2875,40 @@ test('paper runtime errors pass through allowlisted codes and drop malformed bod
   });
 });
 
-test('exact gemini-4-neon-high maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MODEL, fixes high effort and stays BLUE-only', async () => {
-  assert.equal(providerForModel('gemini-4-neon-high'), 'agy-cli');
-  assert.equal(providerForModel('gemini-4-neon'), null);
-  assert.equal(providerForModel('gemini-4-neon-high-extra'), null);
+test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MODEL, accepts low..xhigh effort and stays BLUE-only', async () => {
+  assert.equal(providerForModel('gemini-4-neon'), 'agy-cli');
+  assert.equal(providerForModel('gemini-4-neon-high'), null);
+  assert.equal(providerForModel('gemini-4-neon-extra'), null);
 
   const ordered = aiSettings({
-    AI_MODELS: 'gemini-4-neon-high,claude-opus-5-5,gpt-6.2-astra',
-    AI_DEFAULT_MODEL: 'gemini-4-neon-high',
-    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon-high',
+    AI_MODELS: 'gemini-4-neon,claude-opus-5-5,gpt-6.2-astra',
+    AI_DEFAULT_MODEL: 'gemini-4-neon',
+    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon',
     AI_DEFAULT_EFFORT: 'low',
   });
   assert.equal(ordered.defaultModel, 'claude-opus-5-5', 'RED default skips BLUE-only Gemini');
-  assert.equal(ordered.blueDefaultModel, 'gemini-4-neon-high');
-  assert.equal(ordered.blueDefaultEffort, 'high', 'Gemini BLUE default effort is fixed to high');
+  assert.equal(ordered.blueDefaultModel, 'gemini-4-neon');
+  assert.equal(ordered.blueDefaultEffort, 'high', 'Gemini BLUE default effort is high');
   assert.equal(ordered.uploadsPerOwnerHour, 60);
   assert.equal(ordered.jobsPerOwnerHour, 20);
   assert.equal(ordered.activeJobsPerOwner, 3);
 
   const wranglerRaw = readFileSync(path.join(apiRoot, 'wrangler.jsonc'), 'utf8');
   const wranglerJson = JSON.parse(wranglerRaw.split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'));
-  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon-high'));
-  assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon-high');
-  assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, undefined);
-  assert.equal(wranglerJson.env.event.vars.AI_BLUE_DEFAULT_MODEL, undefined);
-  assert.equal(String(wranglerJson.env.event.vars.AI_MODELS || '').includes('gemini-4-neon-high'), false);
+  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon'));
+  assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
+  assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
+  assert.equal(wranglerJson.env.staging.vars.AI_MODELS, wranglerJson.vars.AI_MODELS);
   assert.equal(wranglerJson.vars.AI_PREVIEW_ORIGIN, undefined);
   assert.equal(wranglerJson.vars.AI_ACTIVE_JOBS_PER_OWNER, '15');
   assert.doesNotMatch(wranglerRaw, /trycloudflare\.com/i);
 
-  const prodModels = 'claude-opus-5-5,claude-sonnet-5-5,gpt-6.2-astra,gemini-4-neon-high';
+  const prodModels = 'claude-opus-5-5,claude-sonnet-5-5,gpt-6.2-astra,gemini-4-neon';
   await withApp({
     AI_HOSTING_ENABLED: 'true',
     CONFLUENCE_ONLY: 'false',
     AI_MODELS: prodModels,
-    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon-high',
+    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon',
     AI_DEFAULT_EFFORT: 'medium',
     AI_STUB_PROVIDER: 'omit',
   }, async (mf, call) => {
@@ -2926,38 +2916,45 @@ test('exact gemini-4-neon-high maps to agy-cli, defaults BLUE via AI_BLUE_DEFAUL
     assert.equal(caps.status, 200);
     assert.equal(caps.body.provider, 'mixed');
     assert.deepEqual(caps.body.models, prodModels.split(','));
-    assert.equal(caps.body.modelProviders['gemini-4-neon-high'], 'agy-cli');
+    assert.equal(caps.body.modelProviders['gemini-4-neon'], 'agy-cli');
     assert.equal(caps.body.modelProviders['claude-opus-5-5'], 'anthropic');
     assert.equal(caps.body.modelProviders['gpt-6.2-astra'], 'openai');
-    assert.equal(caps.body.blueDefaultModel, 'gemini-4-neon-high');
+    assert.equal(caps.body.blueDefaultModel, 'gemini-4-neon');
     assert.equal(caps.body.blueDefaultEffort, 'high');
 
     const ada = await register(mf, call, 'geminiblue');
     const up = await upload(call, ada.body.token, pdfBytes('gemini-blue'));
     const upId = up.body.upload.id;
 
-    // Omitted model on BLUE uses AI_BLUE_DEFAULT_MODEL with high effort fixed.
+    // Omitted model on BLUE uses AI_BLUE_DEFAULT_MODEL with the high default effort.
     const blueDefault = await postJob(call, ada.body.token, {
       role: 'blue', prompt: 'Blind review.', uploadId: upId, idempotencyKey: 'op-blue-default-1',
     });
     assert.equal(blueDefault.status, 202);
-    assert.equal(blueDefault.body.job.model, 'gemini-4-neon-high');
+    assert.equal(blueDefault.body.job.model, 'gemini-4-neon');
     assert.equal(blueDefault.body.job.effort, 'high');
     assert.equal(blueDefault.body.job.provider, 'agy-cli');
 
-    // Non-high effort for Gemini is pinned to high; invalid effort token is still 400.
-    const bluePinned = await postJob(call, ada.body.token, {
-      role: 'blue', prompt: 'Blind review pinned.', uploadId: upId, idempotencyKey: 'op-blue-pinned-1',
-      model: 'gemini-4-neon-high', effort: 'low',
+    // Gemini keeps a requested low..xhigh effort; max and an invalid effort token are 400.
+    const blueLow = await postJob(call, ada.body.token, {
+      role: 'blue', prompt: 'Blind review low.', uploadId: upId, idempotencyKey: 'op-blue-low-1',
+      model: 'gemini-4-neon', effort: 'low',
     });
-    assert.equal(bluePinned.status, 202);
-    assert.equal(bluePinned.body.job.model, 'gemini-4-neon-high');
-    assert.equal(bluePinned.body.job.effort, 'high');
-    assert.equal(bluePinned.body.job.provider, 'agy-cli');
+    assert.equal(blueLow.status, 202);
+    assert.equal(blueLow.body.job.model, 'gemini-4-neon');
+    assert.equal(blueLow.body.job.effort, 'low');
+    assert.equal(blueLow.body.job.provider, 'agy-cli');
+
+    const blueMax = await postJob(call, ada.body.token, {
+      role: 'blue', prompt: 'Max effort.', uploadId: upId, idempotencyKey: 'op-blue-max',
+      model: 'gemini-4-neon', effort: 'max',
+    });
+    assert.equal(blueMax.status, 400);
+    assert.equal(blueMax.body.error.code, 'invalid_request');
 
     const badEffort = await postJob(call, ada.body.token, {
       role: 'blue', prompt: 'Bad effort.', uploadId: upId, idempotencyKey: 'op-blue-badeffort',
-      model: 'gemini-4-neon-high', effort: 'ultra',
+      model: 'gemini-4-neon', effort: 'ultra',
     });
     assert.equal(badEffort.status, 400);
     assert.equal(badEffort.body.error.code, 'invalid_request');
@@ -2985,23 +2982,23 @@ test('exact gemini-4-neon-high maps to agy-cli, defaults BLUE via AI_BLUE_DEFAUL
     assert.equal(blueGpt.body.job.effort, 'low');
     assert.equal(blueGpt.body.job.provider, 'openai');
 
-    // RED rejects gemini-4-neon-high (review, applyOnly and harness adapter), preserves RED default and apply-only.
+    // RED rejects gemini-4-neon (review, applyOnly and harness adapter), preserves RED default and apply-only.
     const redGemini = await postJob(call, ada.body.token, {
       role: 'red', prompt: 'RED Gemini.', uploadId: upId, idempotencyKey: 'op-red-gemini-1',
-      model: 'gemini-4-neon-high',
+      model: 'gemini-4-neon',
     });
     assert.equal(redGemini.status, 400);
     assert.equal(redGemini.body.error.code, 'invalid_request');
 
     const redHarnessGemini = await postJob(call, ada.body.token, {
       role: 'red', prompt: 'RED harness Gemini.', uploadId: upId, idempotencyKey: 'op-red-hgem-1',
-      harness: { role: 'red', adapter: { type: 'hosted', model: 'gemini-4-neon-high' } },
+      harness: { role: 'red', adapter: { type: 'hosted', model: 'gemini-4-neon' } },
     });
     assert.equal(redHarnessGemini.status, 400);
 
     const redApplyGemini = await postJob(call, ada.body.token, {
       role: 'red', prompt: 'Apply edits.', uploadId: upId, idempotencyKey: 'op-red-appgem-1',
-      applyOnly: true, model: 'gemini-4-neon-high',
+      applyOnly: true, model: 'gemini-4-neon',
       edits: [{ pageIndex: 0, before: '10', after: '11' }],
     });
     assert.equal(redApplyGemini.status, 400);
@@ -3037,8 +3034,8 @@ test('optional exact WORKBENCH_PREVIEW_ORIGIN / AI_PREVIEW_ORIGIN allows only /v
     AI_HOSTING_ENABLED: 'true',
     AI_OPEN_ACCESS: 'true',
     CONFLUENCE_ONLY: 'false',
-    AI_MODELS: 'claude-opus-5-5,gemini-4-neon-high',
-    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon-high',
+    AI_MODELS: 'claude-opus-5-5,gemini-4-neon',
+    AI_BLUE_DEFAULT_MODEL: 'gemini-4-neon',
     WORKBENCH_PREVIEW_ORIGIN: PREVIEW,
     AI_STUB_PROVIDER: 'omit',
   }, async (mf, call) => {
@@ -3051,7 +3048,7 @@ test('optional exact WORKBENCH_PREVIEW_ORIGIN / AI_PREVIEW_ORIGIN allows only /v
     const caps = await call('GET', '/v1/ai/capabilities', { headers: { Origin: PREVIEW } });
     assert.equal(caps.status, 200);
     assert.equal(caps.headers.get('Access-Control-Allow-Origin'), PREVIEW);
-    assert.equal(caps.body.blueDefaultModel, 'gemini-4-neon-high');
+    assert.equal(caps.body.blueDefaultModel, 'gemini-4-neon');
 
     const minted = await mintGuest(call, undefined, { Origin: PREVIEW });
     assert.equal(minted.status, 201);
@@ -3077,7 +3074,7 @@ test('optional exact WORKBENCH_PREVIEW_ORIGIN / AI_PREVIEW_ORIGIN allows only /v
     });
     assert.equal(job.status, 202);
     assert.equal(job.headers.get('Access-Control-Allow-Origin'), PREVIEW);
-    assert.equal(job.body.job.model, 'gemini-4-neon-high');
+    assert.equal(job.body.job.model, 'gemini-4-neon');
     assert.equal(job.body.job.effort, 'high');
 
     // Member bearer from preview origin is rejected even on /v1/ai/*.
@@ -3114,7 +3111,7 @@ test('optional exact WORKBENCH_PREVIEW_ORIGIN / AI_PREVIEW_ORIGIN allows only /v
   });
 });
 
-// ---- pub:open: unsigned callers on an open, non-booth deployment ----------------------------
+// ---- pub:open: unsigned callers on an open deployment ----------------------------
 
 const PUBLIC_OWNER = 'pub:open';
 const IP_A = fromIp('203.0.113.70');
@@ -3210,15 +3207,13 @@ test('pub:open uploads use the deployment byte cap and a per-IP hourly bucket', 
   });
 });
 
-test('an unsigned caller is still 401 on a booth deployment and when open access is off', async () => {
-  for (const bindings of [{ ...GUEST_OPEN, BOOTH_ENABLED: 'true' }, { ...GUEST_OPEN, AI_OPEN_ACCESS: 'false' }]) {
-    await withApp(bindings, async (mf, call) => {
-      const up = await publicUpload(call, pdfBytes('public-closed'), IP_A);
-      assert.equal(up.status, 401);
-      assert.equal(up.body.error.code, 'unauthorized');
-      const job = await publicJob(call, jobBody(UUID_A), IP_A);
-      assert.equal(job.status, 401);
-      assert.equal(await stubCalls(mf, '/internal/v1/uploads', 'POST'), 0);
-    });
-  }
+test('an unsigned caller is still 401 when open access is off', async () => {
+  await withApp({ ...GUEST_OPEN, AI_OPEN_ACCESS: 'false' }, async (mf, call) => {
+    const up = await publicUpload(call, pdfBytes('public-closed'), IP_A);
+    assert.equal(up.status, 401);
+    assert.equal(up.body.error.code, 'unauthorized');
+    const job = await publicJob(call, jobBody(UUID_A), IP_A);
+    assert.equal(job.status, 401);
+    assert.equal(await stubCalls(mf, '/internal/v1/uploads', 'POST'), 0);
+  });
 });

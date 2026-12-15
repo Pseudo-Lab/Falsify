@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'local'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_hosted_runtime import BaseRuntimeTest, MODEL, OWNER, synthetic_pdf, wait_state
-from test_hosted_evidence_flow import FakeProvider
+from test_hosted_evidence_flow import FakeProvider, broker_reply
 
 import blue_report_validate
 import blue_service
@@ -21,13 +21,13 @@ MARKER = 'UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1'
 QUOTE = 't(38) = 1.10, p = 0.004'
 ERROR_BLOCKS = ['The outcome was ' + QUOTE + '.', 'Responders accounted for 15/50 (42.0%).']
 PROMPT = 'Independently check the results.'
-GEMINI = 'gemini-4-neon-high'
+GEMINI = 'gemini-4-neon'
 
 
 class HostedBlueSensorTests(BaseRuntimeTest):
     def setUp(self):
         super().setUp()
-        self.runtime = self.service(None, models=(MODEL, GEMINI), agy_socket=self.state_dir / 'agy.sock')
+        self.runtime = self.service(None, models=(MODEL, GEMINI), cli_socket=str(self.state_dir / 'cli.sock'))
         self.uploaded = self.upload(self.runtime, synthetic_pdf([ERROR_BLOCKS]))
         self.sequence = 0
 
@@ -44,17 +44,16 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         _, raw = self.runtime.get_artifact(OWNER, job['id'], item['id'])
         return json.loads(raw)
 
-    def anthropic(self, findings=()):
+    def broker(self, findings=()):
         provider = FakeProvider(findings)
-        self.enterContext(patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'test-only'}))
-        self.enterContext(patch('anthropic_backend._http_transport', provider))
+        self.enterContext(patch('cli_broker.infer_over_cli_socket', provider))
         return provider
 
     def test_paper_with_two_signals_and_control(self):
         finding = {'id': 'f1', 'segmentId': 'p1-b1', 'quote': QUOTE, 'rationale': 'Check the p-value.',
                    'uncertainty': None,
                    'evidence': [{'segmentId': 'p1-b1', 'quote': QUOTE, 'relation': 'source'}]}
-        provider = self.anthropic([finding])
+        provider = self.broker([finding])
         job = self.review()
         self.assertEqual(job['state'], 'completed', job)
         counts = self.artifact(job, 'evidence.json')['summary']['counts']
@@ -84,7 +83,7 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         self.assertEqual(provider.prompts[0], advisory + '\n' + provider.prompts[1])
 
     def test_benign_paper(self):
-        provider = self.anthropic()
+        provider = self.broker()
         upload = self.upload(self.runtime, synthetic_pdf([['The sample was kept in a glass jar.']]))
         job = self.review(upload=upload)
         self.assertEqual(job['state'], 'completed', job)
@@ -93,7 +92,7 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         self.assertIn(MARKER, provider.prompts[0])
 
     def test_full_user_instructions_and_exact_prompt_limit(self):
-        provider = self.anthropic()
+        provider = self.broker()
         prompt = 'x' * 32000
         control = self.review(evidence=False, prompt=prompt)
         self.assertEqual(control['state'], 'completed', control)
@@ -109,10 +108,9 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         self.assertGreaterEqual(tight['result']['sensorSummary']['signalCount'], 2)
 
     def test_gemini_uses_text_transport_with_sensor(self):
-        reply = {'status': 'ok', 'response': {'status': 'ok', 'findings': []}, 'provider': 'agy-cli',
-                 'model': GEMINI, 'effort': 'high', 'observed_models': [GEMINI]}
+        reply = broker_reply('agy-cli', GEMINI, 'high', {'status': 'ok', 'findings': []})
         with patch.dict(os.environ, {'HOSTED_AI_MODELS': GEMINI}), \
-                patch('agy_broker.infer_over_socket', return_value=reply) as transport, \
+                patch('cli_broker.infer_over_cli_socket', return_value=reply) as transport, \
                 patch('blue_service.infer_visual') as visual:
             job = self.review(model=GEMINI)
         self.assertEqual(job['state'], 'completed', job)
@@ -121,7 +119,7 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         visual.assert_not_called()
 
     def test_sensor_crash_fails_before_provider(self):
-        provider = self.anthropic()
+        provider = self.broker()
         with patch('paper_blue_sensor.run_blue_sensor', side_effect=RuntimeError('sensor failed')):
             job = self.review()
         self.assertEqual(job['state'], 'failed')
@@ -129,7 +127,7 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         self.assertEqual(provider.prompts, [])
 
     def test_cancel_during_sensor_skips_provider(self):
-        provider = self.anthropic()
+        provider = self.broker()
 
         def cancel_sensor(*args, **kwargs):
             self.runtime.cancel_job(OWNER, 'sensor-case-1')

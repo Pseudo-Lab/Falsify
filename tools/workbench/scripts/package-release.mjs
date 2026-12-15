@@ -33,14 +33,8 @@ export const RECOMPOSITION_WASM_SHA256 = '1fc968438a672366dfec39c96c842c26ed29ca
 export const LATEX_WASM = 'app/dist/latex-compiler-vendor/busytex.wasm';
 export const LATEX_MANIFEST_SHA256 = '3f9a3b4f5ee5cd82530a83f6afa596a0dcd163359d89c4850af9e853455e485b';
 export const LATEX_LUA_MANIFEST_SHA256 = '90fd272bbdd003afb3e869dfeb369b881a814ea47dd27a98b4b87639559f6deb';
-// Pages serves these from app/dist. Source-release ZIPs keep the default page only.
-export const EVENT_RELEASE_PATHS = Object.freeze([
-  'app/dist/event.html',
-  'app/dist/cloud-config.event.js',
-]);
-
 export function sourceReleasePathspec() {
-  return ['.', ...EVENT_RELEASE_PATHS.map(path => `:(exclude)${path}`)];
+  return ['.'];
 }
 
 export function archiveCommittedSource(rootDir, commit, archive, version) {

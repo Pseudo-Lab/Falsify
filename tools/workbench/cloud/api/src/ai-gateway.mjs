@@ -4,7 +4,7 @@
 // is stored here. Owner-paid policy is a pre-flight gate over recorded usage, never a spend balance.
 import { timingSafeEqual } from 'node:crypto';
 import { SESSION_HEADER } from './confluence.mjs';
-import { AiError, OPERATOR_OWNER_ID, PUBLIC_OWNER_ID, aiFail, hostingEnabled, openAccessEnabled, ownerRateKey, resolveAiOwner, resolveGuestOwner, resolveOperatorOwner, sha256Hex } from './ai-identity.mjs';
+import { AiError, PUBLIC_OWNER_ID, aiFail, hostingEnabled, openAccessEnabled, ownerRateKey, resolveAiOwner, resolveGuestOwner, sha256Hex } from './ai-identity.mjs';
 import {
   cancelRuntimeJob,
   createRuntimeJob,
@@ -36,7 +36,8 @@ const ROLES = ['red', 'blue'];
 const STATES = ['queued', 'running', 'cancelling', 'cancelled', 'completed', 'failed', 'interrupted'];
 const DEFAULT_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
 const DEFAULT_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const GEMINI_BLUE_MODEL = 'gemini-4-neon-high';
+const GEMINI_FLEX_MODEL = 'gemini-4-neon';
+const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const GEMINI_BLUE_PROVIDER = 'agy-cli';
 const GEMINI_BLUE_EFFORT = 'high';
 const SNAPSHOT_PROVIDERS = ['anthropic', 'openai', GEMINI_BLUE_PROVIDER];
@@ -66,7 +67,6 @@ const MESSAGES = {
   open_access_disabled: 'Open access is not enabled.',
   guest_blue_disabled: 'Guest BLUE jobs are not enabled.',
   guest_model_disabled: 'Guest model jobs are not enabled.',
-  model_jobs_operator_only: 'Model jobs are limited to the booth operator.',
   invalid_access_key: 'The access key is not valid.',
   owner_budget_exhausted: 'The owner token budget for this window is exhausted.',
   idempotency_conflict: 'This idempotency key is already used for a different request.',
@@ -96,10 +96,10 @@ function csv(value, fallback, pattern) {
 }
 
 // claude-* is anthropic. gpt-* and o<digit>* (o3, o3-mini) are openai.
-// Only the exact gemini-4-neon-high id maps to agy-cli (BLUE-only). Anything else is not a provider.
+// Only gemini-4-neon (low..xhigh) maps to agy-cli (BLUE-only).
 export function providerForModel(model) {
   if (typeof model !== 'string') return null;
-  if (model === GEMINI_BLUE_MODEL) return GEMINI_BLUE_PROVIDER;
+  if (isBlueOnlyModel(model)) return GEMINI_BLUE_PROVIDER;
   if (model.startsWith('claude-')) return 'anthropic';
   if (model.startsWith('gpt-')) return 'openai';
   if (/^o\d/.test(model)) return 'openai';
@@ -107,7 +107,7 @@ export function providerForModel(model) {
 }
 
 function isBlueOnlyModel(model) {
-  return model === GEMINI_BLUE_MODEL;
+  return model === GEMINI_FLEX_MODEL;
 }
 
 function roleModels(settings, role) {
@@ -224,14 +224,6 @@ export function aiSettings(env) {
     guestBlue: guestBlueEnabled(env),
     // Unset means a guest may still start a model job. Only an explicit false leaves apply-only RED.
     guestModelJobs: guestModelJobsEnabled(env),
-    operatorJobsPerHour: positiveInt(env?.BOOTH_OPERATOR_JOBS_PER_HOUR, 600),
-    operatorActiveJobs: positiveInt(env?.BOOTH_OPERATOR_ACTIVE_JOBS, 4),
-    operatorUploadsPerHour: positiveInt(env?.BOOTH_OPERATOR_UPLOADS_PER_HOUR, 600),
-    operatorMaxCallsPerJob: Math.min(positiveInt(env?.BOOTH_OPERATOR_MAX_CALLS_PER_JOB, maxCallsPerJob), 64),
-    // 0 leaves the existing owner token-budget gate off for opr:booth. A positive value is that gate.
-    operatorTokenBudget: nonNegativeInt(env?.BOOTH_OPERATOR_TOKEN_BUDGET, 0),
-    // Unset means any owner may start a model job. Only an explicit true reserves them for opr:booth.
-    modelJobsOperatorOnly: modelJobsOperatorOnly(env),
     // One active guest job polled at the page's 12s steady rate is 300 reads an hour.
     // 600 leaves room for cancel, replay and a manual refresh. 45000 is 150 jobs at that rate.
     guestJobReadsPerOwnerHour: positiveInt(env?.AI_GUEST_JOB_READS_PER_OWNER_HOUR, 600),
@@ -271,10 +263,6 @@ function guestModelJobsEnabled(env) {
   return true;
 }
 
-function modelJobsOperatorOnly(env) {
-  return env?.AI_MODEL_JOBS_OPERATOR_ONLY === true || env?.AI_MODEL_JOBS_OPERATOR_ONLY === 'true';
-}
-
 function guestApplySeparated(env) {
   const raw = env?.AI_GUEST_APPLY_JOBS_PER_HOUR;
   return raw !== undefined && raw !== null && String(raw).trim() !== '';
@@ -289,27 +277,9 @@ function isGuestOwner(ownerId) {
   return typeof ownerId === 'string' && ownerId.startsWith('gst:');
 }
 
-function isOperatorOwner(ownerId) {
-  return ownerId === 'opr:booth';
-}
-
-// Password and Confluence owners keep today's settings object. The booth operator replaces the
-// hourly, active, upload, call and token caps and may still use every model and effort. A guest
-// uses the tighter caps, and the token budget below sums every gst: owner instead of one row.
+// Password and Confluence owners keep today's settings object. A guest uses the tighter caps,
+// and the token budget below sums every gst: owner instead of one row.
 function effectiveAiSettings(settings, ownerId) {
-  if (isOperatorOwner(ownerId)) {
-    const maxCallsPerJob = Math.min(settings.operatorMaxCallsPerJob, 64);
-    return {
-      ...settings,
-      operatorScope: true,
-      maxCallsPerJob,
-      defaultCalls: Math.min(settings.defaultCalls, maxCallsPerJob),
-      uploadsPerOwnerHour: settings.operatorUploadsPerHour,
-      jobsPerOwnerHour: settings.operatorJobsPerHour,
-      activeJobsPerOwner: settings.operatorActiveJobs,
-      ownerTokenBudget: settings.operatorTokenBudget,
-    };
-  }
   const maxCallsPerJob = Math.min(settings.guestMaxCallsPerJob, settings.maxCallsPerJob);
   // pub:open pays with the guest call cap and token budget. Its hourly job bucket is per client IP,
   // and the deployment active-job cap bounds all unsigned callers together.
@@ -614,7 +584,7 @@ async function createUpload(ctx) {
   return storeRuntimeUpload({ ctx, db, env, deps, bucket, slot, guestSlot, name, mime, bytes, sha256 });
 }
 
-function capabilitiesResponse(settings, operatorView = false) {
+function capabilitiesResponse(settings) {
   const body = {
     enabled: settings.enabled,
     provider: catalogProvider(settings.models),
@@ -634,15 +604,9 @@ function capabilitiesResponse(settings, operatorView = false) {
       accessKeyRequired: settings.openAccess === true && settings.openAccessKey.length > 0,
     },
     modelProviders: modelProvidersFor(settings.models),
-    // When model jobs are operator-only, every non-operator view reports both flags false.
-    // Otherwise unsigned and guest views are false only when open access is on and that flag
-    // is explicitly disabled. A valid operator bearer forces both true.
-    blueJobs: settings.modelJobsOperatorOnly === true && !operatorView
-      ? false
-      : operatorView || !(settings.openAccess === true && settings.guestBlue === false),
-    modelJobs: settings.modelJobsOperatorOnly === true && !operatorView
-      ? false
-      : operatorView || !(settings.openAccess === true && settings.guestModelJobs === false),
+    // Unsigned and guest views are false only when open access is on and that flag is explicitly disabled.
+    blueJobs: !(settings.openAccess === true && settings.guestBlue === false),
+    modelJobs: !(settings.openAccess === true && settings.guestModelJobs === false),
   };
   if (settings.paperTools) body.paperTools = { enabled: true };
   if (settings.blueDefaultConfigured || isBlueOnlyModel(settings.blueDefaultModel)) {
@@ -890,16 +854,16 @@ function validateHarnessAdapter(adapter, settings, role) {
   if (adapter.type !== 'hosted') aiFail(400, 'invalid_request');
   if (adapter.model !== undefined && !roleModels(settings, role).includes(adapter.model)) aiFail(400, 'invalid_request');
   if (adapter.effort !== undefined) {
-    const geminiEffort = isBlueOnlyModel(adapter.model) && adapter.effort === GEMINI_BLUE_EFFORT;
-    if (!settings.efforts.includes(adapter.effort) && !geminiEffort) aiFail(400, 'invalid_request');
+    const allowed = adapter.model === GEMINI_FLEX_MODEL ? GEMINI_FLEX_EFFORTS : settings.efforts;
+    if (!allowed.includes(adapter.effort)) aiFail(400, 'invalid_request');
   }
 }
 
 function validateHarness(value, { role, prompt, maxCalls, model, effort, settings }) {
   const canonical = {
     schema: 'falsify.harness.v1',
-    id: model === GEMINI_BLUE_MODEL ? 'local-agy' : 'hosted-anthropic',
-    name: model === GEMINI_BLUE_MODEL ? 'Local Gemini (agy)' : 'Hosted Anthropic',
+    id: isBlueOnlyModel(model) ? 'local-agy' : 'hosted-anthropic',
+    name: isBlueOnlyModel(model) ? 'Local Gemini (agy)' : 'Hosted Anthropic',
     version: '1',
     role,
     instructions: prompt,
@@ -1113,14 +1077,14 @@ function normalizePrompt(body, settings) {
   return prompt;
 }
 
-function resolveJobEffort(requested, settings, gemini) {
+function resolveJobEffort(requested, settings, model) {
+  const flex = model === GEMINI_FLEX_MODEL;
   if (requested !== undefined) {
     if (typeof requested !== 'string') aiFail(400, 'invalid_request');
-    if (!settings.efforts.includes(requested) && !(gemini && requested === GEMINI_BLUE_EFFORT)) {
-      aiFail(400, 'invalid_request');
-    }
+    const allowed = flex ? GEMINI_FLEX_EFFORTS : settings.efforts;
+    if (!allowed.includes(requested)) aiFail(400, 'invalid_request');
   }
-  if (gemini) return GEMINI_BLUE_EFFORT;
+  if (flex) return requested === undefined ? GEMINI_BLUE_EFFORT : requested;
   const effort = requested === undefined ? settings.defaultEffort : requested;
   if (typeof effort !== 'string' || !settings.efforts.includes(effort)) aiFail(400, 'invalid_request');
   return effort;
@@ -1131,7 +1095,7 @@ function selectJobModel(body, settings) {
   const fallbackModel = body.role === 'blue' ? settings.blueDefaultModel : settings.defaultModel;
   const model = body.model === undefined ? fallbackModel : body.model;
   if (typeof model !== 'string' || !allowed.includes(model)) aiFail(400, 'invalid_request');
-  const effort = resolveJobEffort(body.effort, settings, isBlueOnlyModel(model));
+  const effort = resolveJobEffort(body.effort, settings, model);
   return { model, effort };
 }
 
@@ -1424,12 +1388,7 @@ async function createJob(ctx) {
   const { request, env, settings, deps } = ctx;
   const db = deps.getDb();
   const job = parseJobRequest(await readJsonBody(request, MAX_JOB_BODY_BYTES), settings);
-  // When operator-only is on, that refusal comes before the guest flags so an event guest
-  // sees model_jobs_operator_only. Guest codes stay in force when the flag is off.
   // Each refusal stops before upload lookup, a rate slot, or a runtime call.
-  if (settings.modelJobsOperatorOnly === true && !isOperatorOwner(ctx.ownerId) && !(job.role === 'red' && job.applyOnly === true)) {
-    aiFail(403, 'model_jobs_operator_only');
-  }
   if (settings.guestScope === true && settings.guestBlue === false && job.role === 'blue') {
     aiFail(403, 'guest_blue_disabled');
   }
@@ -1735,18 +1694,6 @@ function bearerToken(request) {
   return match ? match[1] : '';
 }
 
-// A valid operator bearer is recognized without D1. A wrong fso_ stays on the public 200.
-async function optionalOperator(ctx) {
-  const token = bearerToken(ctx.request);
-  if (!token.startsWith('fso_')) return false;
-  try {
-    await resolveOperatorOwner(ctx.env, token);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 // Invalid, expired and non-guest bearers keep the public 200. Only a live guest session changes limits.
 async function optionalGuestOwner(ctx, settings) {
   if (settings.openAccess !== true) return null;
@@ -1762,8 +1709,6 @@ async function optionalGuestOwner(ctx, settings) {
 
 async function publicCapabilities(ctx, settings) {
   if (ctx.request.method !== 'GET') aiFail(405, 'method_not_allowed', { Allow: 'GET' });
-  // The operator page must still see that BLUE and model jobs exist for the operator.
-  if (await optionalOperator(ctx)) return capabilitiesResponse(effectiveAiSettings(settings, OPERATOR_OWNER_ID), true);
   const guest = await optionalGuestOwner(ctx, settings);
   if (guest) return capabilitiesResponse(effectiveAiSettings(settings, guest.ownerId));
   // An unsigned open-access caller runs as pub:open, so it sees that owner's call cap.

@@ -68,11 +68,6 @@ export function runtimeConfig(env) {
   };
 }
 
-export function runtimeAvailable(env) {
-  const config = runtimeConfig(env);
-  return !!(config.base && config.token);
-}
-
 function runtimeFailure(status) {
   if (status === 404) return new AiError(404, 'not_found');
   if (status === 409) return new AiError(409, 'idempotency_conflict');

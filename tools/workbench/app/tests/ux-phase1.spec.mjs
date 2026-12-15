@@ -162,12 +162,6 @@ test('Wayfinding sign reflects hosted AI state across RED and BLUE without break
   assert.equal(node('#sign-title').textContent,'수정본 PDF가 준비됐습니다');
   assert.equal(node('#sign-action-label').textContent,'BLUE로 검증하기');
 
-  ctx.FalsifyHostedAi={capabilities:()=>({blueJobs:false,modelJobs:false})};
-  listeners['falsify:hosted-ai-state']({detail:{operate:true,role:'red',hasFile:true,fileName:'trial.pdf',busy:false,candidateCount:0,selectedCount:0,hasEditedPdf:true}});
-  assert.equal(node('#sign-action-label').textContent,'부스에 제출하기');
-  node('#sign-action').click();
-  assert.equal(node('#booth').focused,true);
-
   ctx.FalsifyHostedAi={capabilities:()=>({blueJobs:true,modelJobs:true})};
   listeners['falsify:hosted-ai-state']({detail:{operate:true,role:'red',hasFile:true,fileName:'trial.pdf',busy:false,candidateCount:0,selectedCount:0,hasEditedPdf:true}});
   assert.equal(node('#sign-action-label').textContent,'BLUE로 검증하기');

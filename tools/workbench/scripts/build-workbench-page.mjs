@@ -17,7 +17,7 @@ const scriptFiles = [
   // Paper engine
   'cloud-config', 'document-import', 'document-preview', 'paper-edits', 'blue-defect-sensor-core', 'external-proposals', 'blind-pdf', 'external-red', 'paper-anchors', 'external-exchange', 'browser-pdf', 'paragraph-pdf', 'paper-workspace', 'prompt-instructions',
   // Workbench and booth UI
-  'booth-edits', 'booth', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'
+  'booth-edits', 'w8-search', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'
 ];
 // A script's version also covers the modules it loads at run time.
 const dependencies = {

@@ -401,7 +401,7 @@
     resultBox.hidden=true;
     picker.append(nav,stage,previewStatus,langLabel,actions);
     details.append(summary,note,picker,progress,resultBox);
-    const setup=el('a','text-button','OCR·그래프 도구 설치 안내');setup.href='guide.html#ocr-chart';setup.target='_blank';setup.rel='noopener';details.append(setup);
+    const setup=el('a','text-button','OCR·그래프 도구 설치 안내');setup.href='https://github.com/Shinick-Han/falsify-workbench/blob/main/docs/paper-ocr-chart.md';setup.target='_blank';setup.rel='noopener';details.append(setup);
     host.append(details);
 
     let page=1,pages=null,languageNow='en',region=null,view=null,overlay=null;

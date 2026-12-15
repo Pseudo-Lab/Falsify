@@ -88,7 +88,6 @@ function makeEnv(overrides = {}) {
     AI_PAPER_TOOLS_ENABLED: 'false',
     AI_GUEST_BLUE: 'false',
     AI_GUEST_MODEL_JOBS: 'false',
-    AI_MODEL_JOBS_OPERATOR_ONLY: 'true',
     PAPER_SEARCH_ENABLED: 'true',
     CONFLUENCE_SESSION_KEY: SESSION_KEY,
     W8_PDF_STORE_BASE: STORE_BASE,

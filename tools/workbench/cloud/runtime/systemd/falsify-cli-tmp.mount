@@ -1,0 +1,16 @@
+# Falsify CLI broker scratch tmpfs (FALSIFY_CLI_TMP_ROOT for falsify-cli-broker.service).
+# systemd requires a mount unit's file name to match its mount point, so install this file as
+# /etc/systemd/system/run-falsify\x2dcli\x2dtmp.mount (the repository copy uses a plain name
+# because a backslash is a path separator on Windows) and replace <operator-user> before
+# reloading systemd.
+[Unit]
+Description=Falsify CLI broker scratch tmpfs
+
+[Mount]
+What=tmpfs
+Where=/run/falsify-cli-tmp
+Type=tmpfs
+Options=mode=0700,uid=<operator-user>,gid=<operator-user>,size=2G,nosuid,nodev
+
+[Install]
+WantedBy=multi-user.target

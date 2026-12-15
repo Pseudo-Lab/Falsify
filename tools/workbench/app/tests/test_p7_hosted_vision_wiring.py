@@ -19,7 +19,7 @@ from red_service import ReviewCancelled
 from test_hosted_runtime import BaseRuntimeTest, MODEL, OWNER, synthetic_pdf, wait_state
 from test_paper_evidence import draw_table, sample_pdf, sha
 
-GEMINI = 'gemini-4-neon-high'
+GEMINI = 'gemini-4-neon'
 FLAGS = ('externalOracle', 'useVisual', 'twoPass')
 
 
@@ -111,7 +111,6 @@ class HostedVisionJobs(BaseRuntimeTest):
         super().setUp()
         self.runtime = self.service(None, models=(MODEL, 'gpt-5', GEMINI))
         self.uploaded = self.upload(self.runtime, sample_pdf())
-        self.enterContext(patch('hosted_runtime.service._provider_key_configured', return_value=True))
         self.blue = self.enterContext(patch('blue_service.run_review', return_value={
             'schema': 'falsify.document-blue.v1', 'findings': [], 'coverage': {'calls': 1}}))
         self.sensor = self.enterContext(patch('hosted_runtime.service.run_hosted_blue_sensor', return_value={

@@ -31,13 +31,15 @@ SCHEMA = {
 }
 
 PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'x' * 40
+# Concrete agy CLI id for the default model at the default (high) effort.
+CLI_MODEL = 'gemini-4-neon-high'
 
 
 def _agy_stream(
     response_text='',
     *,
     conversation_id='conv-fresh-001',
-    model=DEFAULT_MODEL,
+    model=CLI_MODEL,
     permission_mode='strict',
     tools=None,
     mcp_servers=None,
@@ -183,19 +185,20 @@ def _digest(value):
 
 class ContractAndCommandTests(unittest.TestCase):
     def test_constructor_signature_bounds_and_capability_config(self):
-        engine = AgyBackend(4, 300, 400000, model='gemini-4-neon-high', effort='high', max_tokens=32000, max_images=64)
-        self.assertEqual((engine.model, engine.effort, engine.max_calls), ('gemini-4-neon-high', 'high', 4))
+        engine = AgyBackend(4, 300, 400000, model='gemini-4-neon', effort='high', max_tokens=32000, max_images=64)
+        self.assertEqual((engine.model, engine.effort, engine.max_calls), ('gemini-4-neon', 'high', 4))
         self.assertEqual((engine.timeout_seconds, engine.max_prompt_chars, engine.max_tokens, engine.max_images),
                          (300.0, 400000, 32000, 64))
         self.assertEqual(engine.capability_config['provider'], PROVIDER)
         self.assertEqual(engine.capability_config['retries'], 0)
         self.assertIs(engine.capability_config['multimodal_input'], False)
-        self.assertIn('gemini-4-neon-high', repr(engine))
+        self.assertIn('gemini-4-neon', repr(engine))
 
         with self.assertRaisesRegex(ValueError, '^budget_exhausted$'):
             AgyBackend(0, 180, 100000)
         for bad in [
             {'model': 'gpt-6.2-astra'},
+            {'model': 'gemini-4-neon-high'},
             {'model': 'claude-opus-5-5'},
             {'model': '-rf'},
             {'effort': 'none'},
@@ -243,7 +246,7 @@ class ContractAndCommandTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertEqual(result['response'], {'status': 'ok', 'items': ['a']})
         self.assertEqual(result['provider'], 'agy-cli')
-        self.assertEqual(result['model'], 'gemini-4-neon-high')
+        self.assertEqual(result['model'], 'gemini-4-neon')
         self.assertEqual(result['effort'], 'high')
         self.assertEqual(result['provider_model'], 'gemini-4-neon-high')
         self.assertEqual(result['observed_models'], ['gemini-4-neon-high'])
@@ -546,7 +549,7 @@ class HostedBlueEnvelopeIntegrationTests(unittest.TestCase):
             source_hash=source_hash,
             segments=segments,
             prompt='Find explicit internal contradictions.',
-            model='gemini-4-neon-high',
+            model='gemini-4-neon',
             effort='high',
             max_calls=4,
             paper_evidence={'paperId': 'paper-booth-1', 'fileHash': file_hash},
@@ -576,18 +579,25 @@ class HostedBlueEnvelopeIntegrationTests(unittest.TestCase):
             'omittedItems': [],
         }
 
-        with patch.dict(os.environ, {'HOSTED_AI_MODELS': 'gemini-4-neon-high', 'HOSTED_AI_DEFAULT_MODEL': 'gemini-4-neon-high'}), \
+        def broker(*, provider, socket_path, **kwargs):
+            # Only the broker hop is replaced: the real AgyBackend parses the mocked CLI stream.
+            self.assertEqual((provider, socket_path), ('agy-cli', '/run/falsify-cli/broker.sock'))
+            return AgyBackend(**kwargs)
+
+        with patch.dict(os.environ, {'HOSTED_AI_MODELS': 'gemini-4-neon', 'HOSTED_AI_DEFAULT_MODEL': 'gemini-4-neon'}), \
                 patch.object(agy_backend, 'bounded_cli_transport', transport), \
                 patch.object(agy_backend, 'discover_agy', return_value=['/usr/local/bin/agy']), \
+                patch('cli_broker.CliBrokerBackend', side_effect=broker), \
                 patch('paper_evidence_blue.context_for_review', return_value=fake_structured):
-            review = blue_service.run_review(envelope, lambda _: None, threading.Event())
+            review = blue_service.run_review(envelope, lambda _: None, threading.Event(),
+                                             cli_socket='/run/falsify-cli/broker.sock')
 
         self.assertEqual(review['schema'], 'falsify.document-blue.v1')
         self.assertEqual(review['status'], 'ok')
         self.assertEqual(len(review['findings']), 1)
         self.assertEqual(review['provider'], {'id': 'agy-cli', 'models': ['gemini-4-neon-high'], 'requestId': None})
         self.assertEqual(review['hostedSelection'], {
-            'provider': 'agy-cli', 'model': 'gemini-4-neon-high', 'effort': 'high',
+            'provider': 'agy-cli', 'model': 'gemini-4-neon', 'effort': 'high',
         })
         self.assertEqual(review['usage']['input_tokens'], 10302)
         self.assertEqual(review['usage']['output_tokens'], 582)
@@ -643,7 +653,7 @@ class LiveLocalAgyProbeTest(unittest.TestCase):
             'required': ['status', 'findings'],
             'additionalProperties': False,
         }
-        engine = AgyBackend(1, 120, 20000, model='gemini-4-neon-high', effort='high', max_tokens=2048, max_images=1)
+        engine = AgyBackend(1, 120, 20000, model='gemini-4-neon', effort='high', max_tokens=2048, max_images=1)
         result = engine.infer('Return {"status":"ok","findings":[]}.', schema)
         self.assertEqual(result['status'], 'ok', result)
         self.assertEqual(result['provider'], 'agy-cli')

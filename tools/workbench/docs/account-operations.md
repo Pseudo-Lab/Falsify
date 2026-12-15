@@ -2,7 +2,7 @@
 
 > 이전 Workbench 계정 백엔드의 보존·이관 문서입니다. Confluence 전용 버전은 이 로그인 화면을 제공하지 않으며 기존 계정의 쓰기는 종료합니다. 기존 데이터는 자동 삭제하거나 팀에 공개하지 않습니다. 새 사용법은 [Confluence 아카이브 형식](confluence-archive-format.md)을 참고하세요.
 
-이전 버전의 활성 팀 멤버 계정 기능은 `app/legacy/cloud-records.js`에 보존했다. 새 정적 웹앱에는 배포하거나 불러오지 않는다. 이전 API 계약과 합성 예시는 `cloud/api/PASSWORD-SESSIONS.md`에 있다.
+이전 버전의 은퇴된 브라우저 계정 UI(`app/legacy/cloud-records.js`)는 저장소에서 제거했다. 새 정적 웹앱에는 배포하거나 불러오지 않는다. API 계약과 합성 예시는 `cloud/api/PASSWORD-SESSIONS.md`에 있다.
 
 ## 비밀번호 변경
 
@@ -35,11 +35,7 @@
 합성 계정만 쓴다. 운영 API는 호출하지 않는다. `cloud/api`에 `miniflare`와 `esbuild`가 없으면, 이미 설치된 `node_modules`를 `NODE_PATH`로 지정한다. 패키지를 새로 설치하지 않는다.
 
 ```text
-node app/tests/account-password.spec.cjs
-node app/tests/cloud-records-ui.spec.cjs
 node --test cloud/api/test/password-sessions.test.mjs cloud/api/test/api.test.mjs
 ```
-
-`app/scripts/test.mjs`의 파일 목록은 이번 변경 범위 밖이라 `account-password.spec.cjs`를 그 목록에 넣지 않았다. 위 명령으로 직접 실행한다.
 
 비밀번호 변경은 기존과 같은 scrypt(`N=32768,r=8,p=3`)를 두 번 돈다. Worker `cpu_ms` 1000 제한은 이 Miniflare 시험이 적용하지 않는다. 배포 전에 프로덕션 CPU 여유를 확인한다.

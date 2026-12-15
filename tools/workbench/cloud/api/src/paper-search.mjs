@@ -1,42 +1,27 @@
-// Paper search and PDF proxy (booth contract docs/booth-contract-20261120.md section 6).
-// Search metadata is public and cached by normalized query, page and effective PDF cap. On a booth
-// deployment both routes verify the arXiv OAI-PMH license before returning a paper or bytes and stop
-// at page 5. Elsewhere any arXiv paper is listed and opened. No route sends an email, owner id or
-// bearer upstream.
+// Paper search and PDF proxy. Search metadata is public and cached by normalized query and page.
+// Any arXiv paper is listed and opened. No route sends an email, owner id or bearer upstream.
 import { AiError, PUBLIC_OWNER_ID, aiFail, openAccessEnabled, resolveAiOwner, sha256Hex } from './ai-identity.mjs';
 import { aiSettings } from './ai-gateway.mjs';
-import { boothEnabled, maxPdfBytes } from './booth.mjs';
 import { SESSION_HEADER } from './confluence.mjs';
-import { probePaperPdf } from './paper-pdf-probe.mjs';
 
 const USER_AGENT = 'falsify-workbench-booth/1.0 (+https://github.com/Shinick-Han/falsify-workbench)';
 const PAGE_SIZE = 10;
-const MAX_PAGE = 5;
 const MAX_AUTHORS = 6;
 const MAX_ABSTRACT = 700;
 const MAX_TITLE = 500;
 const SEARCH_CACHE_SECONDS = 3600;
 const SEARCH_CACHE_VERSION = '5';
 const LICENSE_CACHE_SECONDS = 86400;
-const VERIFY_CONCURRENCY = 5;
 const OPENALEX_TIMEOUT_MS = 4500;
 const ATOM_TIMEOUT_MS = 6000;
-const OAI_SEARCH_TIMEOUT_MS = 3500;
-const PDF_PROBE_TIMEOUT_MS = 3500;
-const SEARCH_VERIFY_BUDGET_MS = 8500;
 const MAX_REDIRECTS = 3;
 const MAX_METADATA_BYTES = 2 * 1024 * 1024;
-const MAX_OAI_BYTES = 1024 * 1024;
-const INITIAL_HOSTS = new Set(['api.openalex.org', 'export.arxiv.org', 'oaipmh.arxiv.org', 'arxiv.org']);
+const INITIAL_HOSTS = new Set(['api.openalex.org', 'export.arxiv.org', 'arxiv.org']);
 const REDIRECT_HOSTS = new Set(['arxiv.org', 'export.arxiv.org']);
 const NEW_ID = /^\d{4}\.\d{4,5}(v\d{1,3})?$/;
 const OLD_ID = /^[a-z-]+(\.[A-Z]{2})?\/\d{7}(v\d{1,3})?$/;
 const OPENALEX_ARXIV_FILTER = 'best_oa_location.source.id:S4306400194';
-const OPENALEX_FILTER = `${OPENALEX_ARXIV_FILTER},best_oa_location.license:cc-by|cc-by-sa|public-domain`;
 const OPENALEX_SELECT = 'id,display_name,publication_year,authorships,abstract_inverted_index,best_oa_location,ids';
-const OPENALEX_PREFILTER_LICENSES = new Set(['cc-by', 'cc-by-sa', 'public-domain']);
-const CC_HOST = 'creativecommons.org';
-const CC_VERSIONS = new Set(['1.0', '2.0', '2.5', '3.0', '4.0']);
 const UNCHECKED_LICENSE = 'unchecked';
 
 const MESSAGES = {
@@ -48,7 +33,6 @@ const MESSAGES = {
   method_not_allowed: 'Method not allowed.',
   payload_too_large: 'The request body exceeds the hosted limit.',
   rate_limited: 'Too many hosted AI requests; retry later.',
-  license_not_allowed: 'This paper license is not allowed for the booth.',
   redirect_refused: 'The upstream redirect was refused.',
   upstream_invalid: 'The upstream response could not be used.',
   upstream_unavailable: 'The paper source is temporarily unavailable.',
@@ -92,13 +76,6 @@ function uploadCap(env, ownerId) {
     : settings.maxUploadBytes;
 }
 
-// Event deployments pre-filter PDFs against the smaller of the booth submission cap (from booth.mjs)
-// and the caller's upload cap. Non-event deployments skip pre-listing PDF range probes.
-function searchPdfCap(env, ownerId) {
-  if (!boothEnabled(env)) return null;
-  return Math.min(maxPdfBytes(env), uploadCap(env, ownerId));
-}
-
 function json(status, body, headers = {}) {
   return new Response(body === null ? null : JSON.stringify(body), {
     status,
@@ -139,8 +116,7 @@ function errorResponse(error, requestId) {
 }
 
 // Retry-After is exposed on every response so a browser can read a 429 wait even without a refreshed session.
-// X-Falsify-Paper-License is exposed so the event page can bind the OAI-verified licence of a PDF it opened.
-const EXPOSE_HEADERS = `${SESSION_HEADER}, Retry-After, X-Falsify-Paper-License`;
+const EXPOSE_HEADERS = `${SESSION_HEADER}, Retry-After`;
 
 function withRefreshed(response, refreshed) {
   const headers = new Headers(response.headers);
@@ -185,20 +161,20 @@ function normalizeQuery(raw) {
   return text;
 }
 
-// Outside the booth the page runs to 999: OpenAlex stops basic paging at 10,000 results.
-function parsePage(raw, booth) {
-  if (!(booth ? /^[1-5]$/ : /^[1-9]\d{0,2}$/).test(raw)) aiFail(400, 'invalid_request');
+// The page runs to 999: OpenAlex stops basic paging at 10,000 results.
+function parsePage(raw) {
+  if (!/^[1-9]\d{0,2}$/.test(raw)) aiFail(400, 'invalid_request');
   return Number(raw);
 }
 
-function searchQuery(url, booth) {
+function searchQuery(url) {
   const keys = [...url.searchParams.keys()];
   if (new Set(keys).size !== keys.length || keys.some(key => key !== 'q' && key !== 'page')) {
     aiFail(400, 'invalid_request');
   }
   if (!url.searchParams.has('q')) aiFail(400, 'invalid_request');
   const query = normalizeQuery(url.searchParams.get('q'));
-  const page = url.searchParams.has('page') ? parsePage(url.searchParams.get('page'), booth) : 1;
+  const page = url.searchParams.has('page') ? parsePage(url.searchParams.get('page')) : 1;
   return { query, page };
 }
 
@@ -299,12 +275,10 @@ async function limitPdf(ctx, ownerId) {
 }
 
 // Per-isolate copy of recently served PDFs. The Cache API is per data center and its behaviour on a
-// workers.dev hostname is not documented as working, so a warm isolate answers mission PDFs from memory
-// without the OAI license call and the arXiv fetch. Only bytes that passed the license allow-list (a fresh
-// verdict, or a Cache API entry written after one) go in, keyed by the exact id like the Cache API key.
-// Bounded by count and bytes (an isolate has 128 MB and the event Worker also buffers 16 MiB submissions),
-// and each entry expires an hour after it was stored, so a changed upstream license or a new unversioned
-// arXiv version is seen within the license cache TTL plus an hour. The oldest entry goes first.
+// workers.dev hostname is not documented as working, so a warm isolate answers recent PDFs from memory
+// without the arXiv fetch. Keyed by the exact id like the Cache API key. Bounded by count and bytes
+// (an isolate has 128 MB), and each entry expires an hour after it was stored, so a new unversioned
+// arXiv version is seen within the PDF cache TTL plus an hour. The oldest entry goes first.
 const MEMO_MAX_ENTRIES = 12;
 const MEMO_MAX_BYTES = 24 * 1024 * 1024;
 const MEMO_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
@@ -320,10 +294,10 @@ function memoGet(id, now = Date.now()) {
   return hit;
 }
 
-function memoPut(id, bytes, licenseId, now = Date.now()) {
+function memoPut(id, bytes, now = Date.now()) {
   if (bytes.byteLength > MEMO_MAX_ENTRY_BYTES) return;
   pdfMemo.delete(id);
-  pdfMemo.set(id, { bytes, licenseId, storedAt: now });
+  pdfMemo.set(id, { bytes, storedAt: now });
   let total = 0;
   for (const entry of pdfMemo.values()) total += entry.bytes.byteLength;
   for (const [key, entry] of pdfMemo) {
@@ -441,23 +415,21 @@ function redirectTarget(response, current) {
   return next;
 }
 
-function upstreamHeaders(current, hop, accept, extraHeaders, hopHeaders) {
+function upstreamHeaders(current, hop, accept, extraHeaders) {
   const headers = { 'User-Agent': USER_AGENT, Accept: accept };
-  if (hopHeaders) Object.assign(headers, hopHeaders);
   if (hop === 0 && current.hostname === 'api.openalex.org' && extraHeaders) Object.assign(headers, extraHeaders);
   return headers;
 }
 
 // redirect:manual. A hop is followed only to https://arxiv.org/ or https://export.arxiv.org/.
 // extraHeaders (the OpenAlex bearer) are attached only to the first request, and only when that
-// host is api.openalex.org, so a redirect cannot carry the key. hopHeaders (such as Range) are
-// preserved across allowed arXiv redirect hops.
-async function upstreamFetch(fetchImpl, target, accept, extraHeaders = null, signal = undefined, hopHeaders = null, method = 'GET') {
+// host is api.openalex.org, so a redirect cannot carry the key.
+async function upstreamFetch(fetchImpl, target, accept, extraHeaders = null, signal = undefined) {
   if (typeof fetchImpl !== 'function') aiFail(503, 'upstream_unavailable');
   let current = new URL(target);
   assertHttps(current, INITIAL_HOSTS);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const init = { method, redirect: 'manual', headers: upstreamHeaders(current, hop, accept, extraHeaders, hopHeaders) };
+    const init = { method: 'GET', redirect: 'manual', headers: upstreamHeaders(current, hop, accept, extraHeaders) };
     if (signal) init.signal = signal;
     let response;
     try {
@@ -691,14 +663,13 @@ function authorNames(work) {
   return names;
 }
 
-function openAlexCandidate(work, seen, booth) {
+function openAlexCandidate(work, seen) {
   if (!isObject(work)) return null;
   const location = isObject(work.best_oa_location) ? work.best_oa_location : {};
-  if (booth && !OPENALEX_PREFILTER_LICENSES.has(location.license)) return null;
   const ids = isObject(work.ids) ? work.ids : {};
   const rawId = idFromUrl(location.pdf_url) || idFromUrl(location.landing_page_url) || idFromUrl(ids.arxiv) || idFromUrl(ids.doi);
   if (!rawId) return null;
-  // Canonicalize search ids so OAI license and PDF range/open both resolve the latest arXiv version.
+  // Canonicalize search ids so the PDF open resolves the latest arXiv version.
   const id = canonicalArxivId(rawId);
   if (seen.has(id)) return null;
   const title = cleanLine(work.display_name, MAX_TITLE);
@@ -715,31 +686,31 @@ function openAlexCandidate(work, seen, booth) {
   };
 }
 
-function mapOpenAlex(payload, page, booth) {
+function mapOpenAlex(payload, page) {
   const candidates = [];
   const seen = new Set();
   for (const work of payload.results) {
-    const candidate = openAlexCandidate(work, seen, booth);
+    const candidate = openAlexCandidate(work, seen);
     if (candidate) candidates.push(candidate);
   }
   const rawCount = payload.results.length;
   const total = Number(payload.meta?.count);
-  const hasMore = (!booth || page < MAX_PAGE) && rawCount > 0
+  const hasMore = rawCount > 0
     && (Number.isFinite(total) ? page * PAGE_SIZE < total : rawCount >= PAGE_SIZE);
   return { candidates, hasMore };
 }
 
-function openAlexUrl(query, page, booth) {
+function openAlexUrl(query, page) {
   const params = new URLSearchParams();
   params.set('search', query);
-  params.set('filter', booth ? OPENALEX_FILTER : OPENALEX_ARXIV_FILTER);
+  params.set('filter', OPENALEX_ARXIV_FILTER);
   params.set('per_page', String(PAGE_SIZE));
   params.set('page', String(page));
   params.set('select', OPENALEX_SELECT);
   return `https://api.openalex.org/works?${params.toString()}`;
 }
 
-async function parseOpenAlexResponse(response, page, booth) {
+async function parseOpenAlexResponse(response, page) {
   if (response.status !== 200) {
     await cancelBody(response);
     return null;
@@ -752,16 +723,16 @@ async function parseOpenAlexResponse(response, page, booth) {
     return null;
   }
   if (!isObject(payload) || !Array.isArray(payload.results)) return null;
-  return mapOpenAlex(payload, page, booth);
+  return mapOpenAlex(payload, page);
 }
 
-async function searchOpenAlex(fetchImpl, query, page, apiKey, booth) {
+async function searchOpenAlex(fetchImpl, query, page, apiKey) {
   // The key is a header only. It is never a query parameter and never sent to arXiv.
   const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : null;
   try {
     return await withTimeout(OPENALEX_TIMEOUT_MS, async signal => {
-      const response = await upstreamFetch(fetchImpl, openAlexUrl(query, page, booth), 'application/json', headers, signal);
-      return parseOpenAlexResponse(response, page, booth);
+      const response = await upstreamFetch(fetchImpl, openAlexUrl(query, page), 'application/json', headers, signal);
+      return parseOpenAlexResponse(response, page);
     });
   } catch (error) {
     if (error instanceof AiError && !isUpstreamFailure(error)) throw error;
@@ -808,7 +779,7 @@ function atomCandidate(block, seen) {
   const rawId = tagText(block, 'id');
   const parsed = isArxivId(rawId) ? rawId : idFromUrl(rawId);
   if (!parsed) return null;
-  // Canonicalize Atom ids so search results never point at an obsolete version outside the OAI license.
+  // Canonicalize Atom ids so search results point at the latest arXiv version.
   const id = canonicalArxivId(parsed);
   if (seen.has(id)) return null;
   const title = clipChars(tagText(block, 'title'), MAX_TITLE);
@@ -826,7 +797,7 @@ function atomCandidate(block, seen) {
   };
 }
 
-function mapAtom(xml, page, booth) {
+function mapAtom(xml, page) {
   if (!xml.includes('<feed') || !xml.includes('http://www.w3.org/2005/Atom')) return null;
   const candidates = [];
   const seen = new Set();
@@ -840,7 +811,7 @@ function mapAtom(xml, page, booth) {
   }
   const totalMatch = /<(?:[\w-]+:)?totalResults>(\d+)<\/(?:[\w-]+:)?totalResults>/.exec(xml);
   const total = totalMatch ? Number(totalMatch[1]) : NaN;
-  const hasMore = (!booth || page < MAX_PAGE) && rawCount > 0
+  const hasMore = rawCount > 0
     && (Number.isFinite(total) ? page * PAGE_SIZE < total : rawCount >= PAGE_SIZE);
   return { candidates, hasMore };
 }
@@ -853,320 +824,34 @@ function atomUrl(query, page) {
   return `https://export.arxiv.org/api/query?${params.toString()}`;
 }
 
-async function searchArxiv(fetchImpl, query, page, booth) {
+async function searchArxiv(fetchImpl, query, page) {
   return withTimeout(ATOM_TIMEOUT_MS, async signal => {
     const response = await upstreamFetch(fetchImpl, atomUrl(query, page), 'application/atom+xml', null, signal);
     if (response.status !== 200) {
       await cancelBody(response);
       aiFail(503, 'upstream_unavailable');
     }
-    const mapped = mapAtom(await readText(response, MAX_METADATA_BYTES), page, booth);
+    const mapped = mapAtom(await readText(response, MAX_METADATA_BYTES), page);
     if (!mapped) aiFail(502, 'upstream_invalid');
     return mapped;
   });
 }
 
-function isDefaultPort(url) {
-  if (!url.port) return true;
-  return (url.protocol === 'http:' && url.port === '80') || (url.protocol === 'https:' && url.port === '443');
-}
-
-function parseCanonicalCcUrl(raw) {
-  const text = String(raw || '').trim();
-  if (!text || text.length > 200) return null;
-  let url;
-  try {
-    url = new URL(text);
-  } catch {
-    return null;
-  }
-  const okScheme = url.protocol === 'http:' || url.protocol === 'https:';
-  if (!okScheme || url.username || url.password || url.search || url.hash) return null;
-  if (!isDefaultPort(url) || url.hostname.toLowerCase() !== CC_HOST) return null;
-  return url.pathname.toLowerCase();
-}
-
-// Strict canonical Creative Commons URI parser. Accepts only http(s)://creativecommons.org URIs
-// for CC0 1.0, CC BY (1.0/2.0/2.5/3.0/4.0), and CC BY-SA (1.0/2.0/2.5/3.0/4.0).
-function classifyLicense(raw) {
-  const pathname = parseCanonicalCcUrl(raw);
-  if (!pathname) return null;
-  if (pathname === '/publicdomain/zero/1.0' || pathname === '/publicdomain/zero/1.0/') {
-    return { id: 'cc0', url: 'https://creativecommons.org/publicdomain/zero/1.0/' };
-  }
-  const match = /^\/licenses\/(by-sa|by)\/(\d+\.\d+)\/?$/.exec(pathname);
-  if (!match || !CC_VERSIONS.has(match[2])) return null;
-  return {
-    id: `cc-${match[1]}-${match[2]}`,
-    url: `https://creativecommons.org/licenses/${match[1]}/${match[2]}/`,
-  };
-}
-
-function oaiLicenses(xml) {
-  const values = [];
-  const re = /<license\b[^>]*>([\s\S]*?)<\/license>/gi;
-  let match;
-  while ((match = re.exec(xml))) values.push(decodeXml(match[1].replace(/<[^>]+>/g, '')).trim());
-  return values;
-}
-
-function oaiErrorCode(xml) {
-  const match = /<error\b[^>]*\bcode="([^"]+)"/i.exec(xml);
-  return match ? match[1] : '';
-}
-
-function unanimousAllowedLicense(rawLicenses) {
-  const classified = rawLicenses.map(classifyLicense);
-  if (!classified.every(Boolean)) return null;
-  const first = classified[0];
-  return classified.every(item => item.id === first.id && item.url === first.url) ? first : null;
-}
-
-function verdictFromOai(xml) {
-  if (oaiErrorCode(xml) === 'idDoesNotExist') return { kind: 'missing' };
-  if (/<error\b/i.test(xml) && !/<license\b/i.test(xml)) return null;
-  const rawLicenses = oaiLicenses(xml);
-  if (rawLicenses.length > 0) {
-    const allowed = unanimousAllowedLicense(rawLicenses);
-    return allowed ? { kind: 'allow', id: allowed.id, url: allowed.url } : { kind: 'deny' };
-  }
-  // A record with no allowed license, including a missing <license>, is a definitive deny.
-  if (/<metadata\b/i.test(xml) || /<header\b/i.test(xml)) return { kind: 'deny' };
-  return null;
-}
-
-function oaiUrl(canonicalId) {
-  const params = new URLSearchParams();
-  params.set('verb', 'GetRecord');
-  params.set('identifier', `oai:arXiv.org:${canonicalId}`);
-  params.set('metadataPrefix', 'arXiv');
-  return `https://oaipmh.arxiv.org/oai?${params.toString()}`;
-}
-
-function isValidLicenseVerdict(value) {
-  if (!isObject(value)) return false;
-  if (value.kind === 'deny' || value.kind === 'missing') return true;
-  if (value.kind !== 'allow') return false;
-  const checked = classifyLicense(value.url);
-  return Boolean(checked && checked.id === value.id && checked.url === value.url);
-}
-
-async function readCachedLicenseVerdict(cache, canonical) {
-  const request = cacheRequest('/papers/license', { id: canonical });
-  const cached = await readCacheJson(cache, request);
-  return isValidLicenseVerdict(cached) ? cached : null;
-}
-
-async function fetchLicenseVerdict(ctx, cache, canonical, timeoutMs = 0) {
-  const request = cacheRequest('/papers/license', { id: canonical });
-  const verdict = await withTimeout(timeoutMs, async signal => {
-    const response = await upstreamFetch(ctx.fetchImpl, oaiUrl(canonical), 'text/xml', null, signal);
-    if (response.status !== 200) {
-      await cancelBody(response);
-      aiFail(503, 'upstream_unavailable');
-    }
-    const parsed = verdictFromOai(await readText(response, MAX_OAI_BYTES));
-    if (!parsed) aiFail(502, 'upstream_invalid');
-    return parsed;
-  });
-  await writeCacheJson(cache, request, verdict, LICENSE_CACHE_SECONDS);
-  return verdict;
-}
-
-async function licenseVerdict(ctx, id, timeoutMs = 0) {
-  const cache = resolveCache(ctx);
-  const canonical = canonicalArxivId(id);
-  const cached = await readCachedLicenseVerdict(cache, canonical);
-  if (cached) return cached;
-  return fetchLicenseVerdict(ctx, cache, canonical, timeoutMs);
-}
-
-function isValidProbeCacheEntry(value) {
-  if (!isObject(value)) return false;
-  if (value.kind === 'missing' || value.kind === 'invalid') return true;
-  return value.kind === 'ok' && Number.isSafeInteger(value.sizeBytes) && value.sizeBytes >= 5;
-}
-
-function evaluateCachedProbe(entry, cap) {
-  if (entry.kind !== 'ok') return { allow: false, transient: false };
-  return { allow: entry.sizeBytes <= cap, transient: false };
-}
-
-function probeCacheEntry(probe) {
-  const sized = (probe.status === 'ok' || probe.status === 'too_large')
-    && Number.isSafeInteger(probe.sizeBytes) && probe.sizeBytes >= 5;
-  if (sized) return { kind: 'ok', sizeBytes: probe.sizeBytes };
-  if (probe.status === 'missing') return { kind: 'missing' };
-  if (probe.status === 'invalid') return { kind: 'invalid' };
-  return null;
-}
-
-function parseUncompressedHeadSize(response) {
-  if (response.status !== 200 || !contentTypeAllowsPdf(response)) return null;
-  const encoding = (response.headers.get('Content-Encoding') || '').trim().toLowerCase();
-  if (encoding && encoding !== 'identity') return null;
-  const raw = (response.headers.get('Content-Length') || '').trim();
-  if (!/^\d{1,12}$/.test(raw)) return null;
-  const sizeBytes = Number(raw);
-  return Number.isSafeInteger(sizeBytes) && sizeBytes >= 5 ? sizeBytes : null;
-}
-
-async function confirmSizeByHead(ctx, cache, request, id, cap, timeoutMs) {
-  let response;
-  try {
-    response = await withTimeout(timeoutMs, signal => upstreamFetch(
-      ctx.fetchImpl,
-      pdfFetchUrl(id),
-      'application/pdf',
-      null,
-      signal,
-      null,
-      'HEAD',
-    ));
-  } catch (error) {
-    if (error instanceof AiError && !isUpstreamFailure(error)) throw error;
-    return { allow: false, transient: true };
-  }
-  await cancelBody(response);
-  if (response.status === 404 || response.status === 410) {
-    await writeCacheJson(cache, request, { kind: 'missing' }, LICENSE_CACHE_SECONDS);
-    return { allow: false, transient: false };
-  }
-  const sizeBytes = parseUncompressedHeadSize(response);
-  if (sizeBytes === null) return { allow: false, transient: true };
-  await writeCacheJson(cache, request, { kind: 'ok', sizeBytes }, LICENSE_CACHE_SECONDS);
-  return { allow: sizeBytes <= cap, transient: false };
-}
-
-async function checkCandidatePdf(ctx, cache, id, cap, deadline) {
-  const request = cacheRequest('/papers/pdf-probe', { id });
-  const cached = await readCacheJson(cache, request);
-  if (isValidProbeCacheEntry(cached)) return { ...evaluateCachedProbe(cached, cap), live: false };
-
-  const remRange = deadline - Date.now();
-  if (remRange <= 0) return { allow: false, transient: true, live: true };
-  const probe = await withTimeout(Math.min(PDF_PROBE_TIMEOUT_MS, remRange), signal => probePaperPdf(id, {
-    maxBytes: cap,
-    fetchRange: paperId => upstreamFetch(
-      ctx.fetchImpl,
-      pdfFetchUrl(paperId),
-      'application/pdf',
-      null,
-      signal,
-      { Range: 'bytes=0-4' },
-    ),
-  }));
-
-  if (probe.definitive) {
-    const entry = probeCacheEntry(probe);
-    if (entry) await writeCacheJson(cache, request, entry, LICENSE_CACHE_SECONDS);
-    return { allow: probe.status === 'ok', transient: false, live: true };
-  }
-
-  // Magic was verified (%PDF-) but size was indeterminate: try one safe HEAD to confirm the event cap.
-  if (probe.status === 'unknown' && probe.reason === 'size_unknown') {
-    const remHead = deadline - Date.now();
-    if (remHead <= 0) return { allow: false, transient: true, live: true };
-    const head = await confirmSizeByHead(ctx, cache, request, id, cap, Math.min(PDF_PROBE_TIMEOUT_MS, remHead));
-    return { ...head, live: true };
-  }
-
-  return { allow: false, transient: true, live: true };
-}
-
-function verifiedPaper(candidate, verdict) {
-  return {
-    source: 'arxiv',
-    id: candidate.id,
-    title: candidate.title,
-    authors: candidate.authors,
-    year: candidate.year,
-    abstract: candidate.abstract,
-    license: { id: verdict.id, url: verdict.url },
-    licenseVerified: true,
-    landingUrl: candidate.landingUrl,
-  };
-}
-
-// Only booth results carry license and licenseVerified.
-function isValidCachedPaper(item, booth) {
-  if (!isObject(item) || item.source !== 'arxiv' || !isArxivId(item.id)) return false;
-  if (!booth) return true;
-  if (item.licenseVerified !== true || !isObject(item.license)) return false;
-  const checked = classifyLicense(item.license.url);
-  return Boolean(checked && checked.id === item.license.id && checked.url === item.license.url);
-}
-
-function isValidCachedSearch(cached, page, booth) {
+function isValidCachedSearch(cached, page) {
   return isObject(cached)
     && cached.source === 'arxiv'
     && cached.page === page
     && typeof cached.hasMore === 'boolean'
     && Array.isArray(cached.results)
-    && cached.results.every(item => isValidCachedPaper(item, booth));
+    && cached.results.every(item => isObject(item) && item.source === 'arxiv' && isArxivId(item.id));
 }
 
-async function resolveCandidateLicense(ctx, cache, id, deadline) {
-  const cached = await readCachedLicenseVerdict(cache, id);
-  if (cached) return { verdict: cached, live: false, transient: false };
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) return { verdict: null, live: true, transient: true };
-  try {
-    const verdict = await fetchLicenseVerdict(ctx, cache, id, Math.min(OAI_SEARCH_TIMEOUT_MS, remaining));
-    return { verdict, live: true, transient: false };
-  } catch (error) {
-    if (error instanceof AiError && !isUpstreamFailure(error)) throw error;
-    return { verdict: null, live: true, transient: true };
-  }
-}
-
-async function verifyOneCandidate(ctx, cache, candidate, pdfCap, deadline) {
-  const lic = await resolveCandidateLicense(ctx, cache, candidate.id, deadline);
-  if (lic.transient) return { paper: null, transient: true, live: lic.live };
-  if (lic.verdict.kind !== 'allow') return { paper: null, transient: false, live: lic.live };
-  if (pdfCap === null) return { paper: verifiedPaper(candidate, lic.verdict), transient: false, live: lic.live };
-  const pdf = await checkCandidatePdf(ctx, cache, candidate.id, pdfCap, deadline);
-  const live = lic.live || pdf.live;
-  if (pdf.transient) return { paper: null, transient: true, live };
-  return { paper: pdf.allow ? verifiedPaper(candidate, lic.verdict) : null, transient: false, live };
-}
-
-async function verifySearchCandidates(ctx, candidates, pdfCap, deadline) {
-  const cache = resolveCache(ctx);
-  const results = [];
-  let transientFailures = 0;
-  let lookupDeadline = deadline;
-
-  for (let start = 0; start < candidates.length; start += VERIFY_CONCURRENCY) {
-    const slice = candidates.slice(start, start + VERIFY_CONCURRENCY);
-    const outcomes = await Promise.all(slice.map(item => verifyOneCandidate(ctx, cache, item, pdfCap, lookupDeadline)));
-    let liveCount = 0;
-    let liveFailed = 0;
-    for (const outcome of outcomes) {
-      if (outcome.live) liveCount += 1;
-      if (outcome.transient) {
-        transientFailures += 1;
-        if (outcome.live) liveFailed += 1;
-      } else if (outcome.paper) {
-        results.push(outcome.paper);
-      }
-    }
-    if (liveCount >= 2 && liveFailed === liveCount) {
-      // Later papers can still have verified license and PDF metadata in the cache.
-      lookupDeadline = 0;
-    }
-  }
-
-  return { results, transientFailures };
-}
-
-function pdfResponse(body, id, licenseId) {
+function pdfResponse(body, id) {
   return new Response(body, {
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
       'Content-Disposition': `attachment; filename="${filenameFor(id)}"`,
-      ...(licenseId === UNCHECKED_LICENSE ? {} : { 'X-Falsify-Paper-License': licenseId }),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
     },
@@ -1174,35 +859,25 @@ function pdfResponse(body, id, licenseId) {
 }
 
 async function handleSearch(ctx, ownerId) {
-  const booth = boothEnabled(ctx.env);
-  const { query, page } = searchQuery(requestUrl(ctx), booth);
+  const { query, page } = searchQuery(requestUrl(ctx));
   await limitSearch(ctx, ownerId);
   const cache = resolveCache(ctx);
-  const pdfCap = searchPdfCap(ctx.env, ownerId);
   const request = cacheRequest('/papers/search', {
     v: SEARCH_CACHE_VERSION,
     q: query,
     page: String(page),
-    cap: pdfCap === null ? 'none' : String(pdfCap),
+    cap: 'none',
   });
   const cached = await readCacheJson(cache, request);
-  if (isValidCachedSearch(cached, page, booth)) {
+  if (isValidCachedSearch(cached, page)) {
     return json(200, cached, { 'Cache-Control': `public, max-age=${SEARCH_CACHE_SECONDS}` });
   }
 
-  const deadline = Date.now() + SEARCH_VERIFY_BUDGET_MS;
-  const raw = await searchOpenAlex(ctx.fetchImpl, query, page, openAlexKey(ctx.env), booth)
-    || await searchArxiv(ctx.fetchImpl, query, page, booth);
-  const { results, transientFailures } = booth
-    ? await verifySearchCandidates(ctx, raw.candidates, pdfCap, deadline)
-    : { results: raw.candidates, transientFailures: 0 };
-  if (results.length === 0 && transientFailures > 0) aiFail(503, 'upstream_unavailable');
-  const payload = { source: 'arxiv', page, hasMore: raw.hasMore, results };
-  if (transientFailures === 0) {
-    await writeCacheJson(cache, request, payload, SEARCH_CACHE_SECONDS);
-    return json(200, payload, { 'Cache-Control': `public, max-age=${SEARCH_CACHE_SECONDS}` });
-  }
-  return json(200, payload, { 'Cache-Control': 'no-store' });
+  const raw = await searchOpenAlex(ctx.fetchImpl, query, page, openAlexKey(ctx.env))
+    || await searchArxiv(ctx.fetchImpl, query, page);
+  const payload = { source: 'arxiv', page, hasMore: raw.hasMore, results: raw.candidates };
+  await writeCacheJson(cache, request, payload, SEARCH_CACHE_SECONDS);
+  return json(200, payload, { 'Cache-Control': `public, max-age=${SEARCH_CACHE_SECONDS}` });
 }
 
 async function handlePdf(ctx, ownerId) {
@@ -1211,34 +886,26 @@ async function handlePdf(ctx, ownerId) {
   const cap = uploadCap(ctx.env, ownerId);
   const cache = resolveCache(ctx);
   // Version stays in the key: 2503.10497 and 2503.10497v2 are different files. Bytes opened without
-  // a license check live under their own key, so a booth request never reads them.
-  const booth = boothEnabled(ctx.env);
-  const memoKey = booth ? id : `${UNCHECKED_LICENSE}:${id}`;
-  const request = cacheRequest('/papers/pdf', booth ? { id } : { id, license: UNCHECKED_LICENSE });
+  // a license check live under their own key.
+  const memoKey = `${UNCHECKED_LICENSE}:${id}`;
+  const request = cacheRequest('/papers/pdf', { id, license: UNCHECKED_LICENSE });
   const memo = memoGet(memoKey);
   if (memo) {
     if (memo.bytes.byteLength > cap) aiFail(413, 'payload_too_large');
-    return pdfResponse(memo.bytes, id, memo.licenseId);
+    return pdfResponse(memo.bytes, id);
   }
   const cached = await readCachedPdf(cache, request);
   if (cached) {
     if (cached.bytes.byteLength > cap) aiFail(413, 'payload_too_large');
-    memoPut(memoKey, cached.bytes, cached.licenseId);
-    return pdfResponse(cached.bytes, id, cached.licenseId);
-  }
-  let licenseId = UNCHECKED_LICENSE;
-  if (booth) {
-    const verdict = await licenseVerdict(ctx, id);
-    if (verdict.kind === 'missing') aiFail(404, 'not_found');
-    if (verdict.kind !== 'allow') aiFail(403, 'license_not_allowed');
-    licenseId = verdict.id;
+    memoPut(memoKey, cached.bytes);
+    return pdfResponse(cached.bytes, id);
   }
   const response = await upstreamFetch(ctx.fetchImpl, pdfFetchUrl(id), 'application/pdf');
-  if (!booth && (response.status === 404 || response.status === 410)) await failCancelled(response, 404, 'not_found');
+  if (response.status === 404 || response.status === 410) await failCancelled(response, 404, 'not_found');
   const body = await openPdfBody(response, cap);
-  await writeCachedPdf(cache, request, body, licenseId);
-  memoPut(memoKey, body, licenseId);
-  return pdfResponse(body, id, licenseId);
+  await writeCachedPdf(cache, request, body, UNCHECKED_LICENSE);
+  memoPut(memoKey, body);
+  return pdfResponse(body, id);
 }
 
 // ctx: { request, env, url, match, fetchImpl, cache?, deps: { getDb, rateLimit, releaseSlot, authenticatePassword, clientIp } }
@@ -1251,8 +918,8 @@ export async function handlePaperSearchRequest(ctx) {
     const template = ctx.match?.template || '';
     if (!KNOWN.has(template)) aiFail(404, 'not_found');
     if (ctx.request.method === 'OPTIONS') return preflight();
-    // An open, non-booth deployment serves search and PDF to anyone without resolving a session.
-    const owner = !boothEnabled(ctx.env) && openAccessEnabled(ctx.env)
+    // An open deployment serves search and PDF to anyone without resolving a session.
+    const owner = openAccessEnabled(ctx.env)
       ? { ownerId: PUBLIC_OWNER_ID, refreshed: null }
       : await resolveAiOwner({
         request: ctx.request,

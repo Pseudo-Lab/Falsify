@@ -59,13 +59,10 @@ jobs:
           node app/tests/harness-comparison.browser.cjs
           node app/tests/open-access.browser.cjs
           node --test scripts/packaging.spec.mjs
-          node --test scripts/event-page.spec.mjs
-          node scripts/build-event-page.mjs --check
           node scripts/build-workbench-page.mjs --check
           node app/tests/w8-workbench.browser.cjs
           W8_BROWSER=webkit node app/tests/w8-workbench.browser.cjs
           node app/tests/w8-review.browser.cjs
-          node --test scripts/build-booth-mission-text.spec.mjs
       - name: LaTeX source project browser regression (synthetic only)
         timeout-minutes: 15
         run: node app/tests/latex-source.browser.cjs

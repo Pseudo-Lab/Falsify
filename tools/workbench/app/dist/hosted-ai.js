@@ -27,7 +27,7 @@
   const MAX_EDITS=100;
   const MAX_VISUAL_EDITS=12;
   const STATE_LABELS={queued:'대기 중',running:'실행 중',cancelling:'취소 중',cancelled:'취소됨',completed:'완료',failed:'실패',interrupted:'중단됨(불완전)'};
-  const GEMINI_BLUE_MODEL='gemini-4-neon-high';
+  const GEMINI_BLUE_MODEL='gemini-4-neon';
   const GEMINI_BLUE_EFFORT='high';
   const ALLOWED_PROVIDERS=new Set(['agy-cli','anthropic','openai']);
   const PROVIDER_LABELS={'agy-cli':'로컬 Gemini',anthropic:'Claude',openai:'OpenAI'};

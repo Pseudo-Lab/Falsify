@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the Falsify hosted runtime as a systemd service on a host with a persistent disk.
 #
-# This is the no-Docker deployment option. It creates a dedicated venv, copies the runtime source
+# It creates a dedicated venv, copies the runtime source
 # layout, creates the state directory and installs the unit. It never writes a secret: the service
 # environment is read by systemd from /etc/falsify/runtime.env (mode 0600, outside the repository).
 #
@@ -161,13 +161,13 @@ if [ ! -e "$ENV_FILE" ]; then
 # Falsify hosted runtime environment. Mode 0600, outside the repository. systemd reads this file.
 # Required (fill with values from your secret manager; do not commit them):
 # HOSTED_AI_SERVICE_TOKEN=
-# ANTHROPIC_API_KEY=
+# HOSTED_AI_CLI_SOCKET=/run/falsify-cli/broker.sock
 # Optional overrides:
 # HOSTED_AI_BIND=127.0.0.1
 # HOSTED_AI_PORT=8787
-# ANTHROPIC_WORKSPACE_ID=
-# HOSTED_AI_MODELS=claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5
+# HOSTED_AI_MODELS=claude-fable-5-2,claude-opus-5-5,gpt-6.3-astra,gemini-4-neon
 # HOSTED_AI_DEFAULT_MODEL=claude-opus-5-5
+# HOSTED_AI_BLUE_DEFAULT_MODEL=gemini-4-neon
 # HOSTED_AI_DEFAULT_EFFORT=high
 # HOSTED_AI_MAX_UPLOAD_BYTES=33554432
 # HOSTED_AI_MAX_CONCURRENCY=2
@@ -184,7 +184,7 @@ systemctl daemon-reload
 systemctl enable "$UNIT_NAME"
 
 printf '\nInstalled. Next steps (values never come from this repository):\n'
-printf '  1. sudoedit %s   # set HOSTED_AI_SERVICE_TOKEN and ANTHROPIC_API_KEY\n' "$ENV_FILE"
+printf '  1. sudoedit %s   # set HOSTED_AI_SERVICE_TOKEN and HOSTED_AI_CLI_SOCKET\n' "$ENV_FILE"
 printf '  2. sudo systemctl start %s\n' "$UNIT_NAME"
 printf '  3. systemctl status %s --no-pager\n' "$UNIT_NAME"
 printf '  4. sudo journalctl -u %s -n 50 --no-pager\n' "$UNIT_NAME"

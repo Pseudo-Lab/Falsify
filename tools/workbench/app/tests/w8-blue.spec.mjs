@@ -1883,18 +1883,18 @@ test('BLUE external copy never copies stale artifact after edits or paper switch
   assert.equal(h.getClipboard().includes(URL_V1), false);
 });
 
-test('W8 BLUE selector shows local Gemini default with fixed high effort and preserves explicit Claude/GPT selection', async () => {
+test('W8 BLUE selector shows local Gemini default at high effort with low..xhigh choices and preserves explicit Claude/GPT selection', async () => {
   const GEMINI_CAPS = {
     enabled: true,
     provider: 'mixed',
     execution: 'server',
-    models: ['claude-opus-5-5', 'gpt-6.2-astra', 'gemini-4-neon-high'],
+    models: ['claude-opus-5-5', 'gpt-6.2-astra', 'gemini-4-neon'],
     modelProviders: {
       'claude-opus-5-5': 'anthropic',
       'gpt-6.2-astra': 'openai',
-      'gemini-4-neon-high': 'agy-cli'
+      'gemini-4-neon': 'agy-cli'
     },
-    blueDefaultModel: 'gemini-4-neon-high',
+    blueDefaultModel: 'gemini-4-neon',
     blueDefaultEffort: 'high',
     efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
     limits: { maxUploadBytes: 33554432, maxPromptChars: 32000 },
@@ -1920,7 +1920,7 @@ test('W8 BLUE selector shows local Gemini default with fixed high effort and pre
               state: 'completed',
               model: body.model,
               effort: body.effort,
-              provider: body.model === 'gemini-4-neon-high' ? 'agy-cli' : 'openai',
+              provider: body.model === 'gemini-4-neon' ? 'agy-cli' : 'openai',
               result: { status: 'ok', findings: [] }
             }
           }
@@ -1935,17 +1935,17 @@ test('W8 BLUE selector shows local Gemini default with fixed high effort and pre
   const effortSel = h.host.querySelector('#w8-blue-hosted-effort');
   const groups = modelSel.children.filter(c => c.tagName === 'OPTGROUP');
   assert.deepEqual(groups.map(g => g.getAttribute('label')), ['로컬 Gemini', 'Claude', 'OpenAI']);
-  assert.equal(modelSel.value, 'gemini-4-neon-high');
-  assert.match(groups[0].children[0].textContent, /gemini-4-neon-high \(기본\)/);
+  assert.equal(modelSel.value, 'gemini-4-neon');
+  assert.match(groups[0].children[0].textContent, /gemini-4-neon \(기본\)/);
   assert.equal(effortSel.value, 'high');
-  assert.equal(effortSel.disabled, true);
-  assert.equal(effortSel.children.length, 1);
+  assert.equal(effortSel.disabled, false);
+  assert.deepEqual(effortSel.children.map(o => o.value), ['low', 'medium', 'high', 'xhigh']);
 
-  // Default native BLUE launch sends gemini-4-neon-high + high effort.
+  // Default native BLUE launch sends gemini-4-neon + high effort.
   h.host.querySelector('#w8-blue-hosted-run').click();
   for(let i = 0; i < 40 && submitted.length < 1; i++) await new Promise(r => setTimeout(r, 10));
   assert.equal(submitted.length, 1);
-  assert.equal(submitted[0].model, 'gemini-4-neon-high');
+  assert.equal(submitted[0].model, 'gemini-4-neon');
   assert.equal(submitted[0].effort, 'high');
 
   // Switching to GPT unlocks effort choices and submits explicit model + effort.
@@ -1962,11 +1962,12 @@ test('W8 BLUE selector shows local Gemini default with fixed high effort and pre
   assert.equal(submitted[1].model, 'gpt-6.2-astra');
   assert.equal(submitted[1].effort, 'medium');
 
-  // Switching back to local Gemini re-locks effort to high.
-  modelSel.value = 'gemini-4-neon-high';
+  // Switching back to local Gemini keeps the chosen effort when Gemini supports it, never max.
+  modelSel.value = 'gemini-4-neon';
   modelSel.dispatchEvent(new Event('change'));
-  assert.equal(effortSel.value, 'high');
-  assert.equal(effortSel.disabled, true);
+  assert.equal(effortSel.value, 'medium');
+  assert.equal(effortSel.disabled, false);
+  assert.deepEqual(effortSel.children.map(o => o.value), ['low', 'medium', 'high', 'xhigh']);
 });
 
 test('BLUE results: 맞음 badge and counts, verdict chips, Korean labels, evidence locate, field names, title outside <summary>', async () => {

@@ -419,7 +419,7 @@ test('over-engineered and agent-code helpers are deleted', async () => {
 });
 
 test('no visitor message on the edit step sends the visitor to another feature', async () => {
-  const files = ['booth.js', 'booth-recipe.js', 'booth-myai.js'];
+  const files = ['w8-search.js', 'booth-recipe.js', 'booth-myai.js'];
   const referral = [
     /문단 전체 고치기」(?:로|으로|를)/,
     /["「]직접 고치기["」](?:에서|로)/,

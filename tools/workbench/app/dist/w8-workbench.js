@@ -331,7 +331,7 @@
       }
       byId('w8-download').textContent = paper.state().hasEdits ? '수정본 PDF 다운로드' : 'PDF 다운로드';
     });
-    const search = window.FalsifyBooth.mountWorkbenchSearch(byId('w8-search'), (load, item) => {
+    const search = window.FalsifyW8Search.mount(byId('w8-search'), (load, item) => {
       if (opening) return;
       if (paper.state().ready && activeArxiv?.id === item.id) {
         showReview(false);

@@ -168,8 +168,8 @@ test('Native and imported BLUE grade planted edits, restore manual overrides, an
   let jobSeq = 0;
   let releasePoll = null;
   const CAPS = {
-    enabled: true, models: ['gemini-4-neon-high'], modelProviders: { 'gemini-4-neon-high': 'agy-cli' },
-    blueDefaultModel: 'gemini-4-neon-high', blueDefaultEffort: 'high', efforts: ['high'],
+    enabled: true, models: ['gemini-4-neon'], modelProviders: { 'gemini-4-neon': 'agy-cli' },
+    blueDefaultModel: 'gemini-4-neon', blueDefaultEffort: 'high', efforts: ['high'],
     limits: { maxUploadBytes: 33554432, maxPromptChars: 32000 }, blueJobs: true, modelJobs: true
   };
   // RAGAS Table 1: the paper quotes the second edited value in a separate PDF block.
@@ -193,13 +193,13 @@ test('Native and imported BLUE grade planted edits, restore manual overrides, an
     if (u.pathname === '/v1/ai/jobs' && method === 'POST') {
       jobSeq++;
       if (jobSeq === 1) {
-        return respond({ job: { id: 'job-check-1', role: 'blue', state: 'running', model: 'gemini-4-neon-high', progress: { completedCalls: 1, requiredCalls: 2, phase: 'reread' } } });
+        return respond({ job: { id: 'job-check-1', role: 'blue', state: 'running', model: 'gemini-4-neon', progress: { completedCalls: 1, requiredCalls: 2, phase: 'reread' } } });
       }
-      return respond({ job: { id: 'job-fail-2', role: 'blue', state: 'failed', model: 'gemini-4-neon-high', failure: { code: 'provider_error' } } });
+      return respond({ job: { id: 'job-fail-2', role: 'blue', state: 'failed', model: 'gemini-4-neon', failure: { code: 'provider_error' } } });
     }
     if (u.pathname === '/v1/ai/jobs/job-check-1') {
       await new Promise(resolve => { releasePoll = resolve; });
-      return respond({ job: { id: 'job-check-1', role: 'blue', state: 'completed', model: 'gemini-4-neon-high', result: { status: 'ok', findings } } });
+      return respond({ job: { id: 'job-check-1', role: 'blue', state: 'completed', model: 'gemini-4-neon', result: { status: 'ok', findings } } });
     }
     return respond({ error: { code: 'not_found' } }, 404);
   };

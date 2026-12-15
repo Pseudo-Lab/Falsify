@@ -1,7 +1,6 @@
 """Offline regression tests for long hosted BLUE papers with structured evidence (e.g. math/0106063)."""
 import hashlib
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -15,7 +14,6 @@ import pymupdf
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'app' / 'local'))
 
-import anthropic_backend
 import blue_service as blue
 import review_limits
 from hosted_runtime.config import RuntimeConfig
@@ -23,7 +21,15 @@ from hosted_runtime.service import RuntimeService
 
 FILE_HASH = 'ab' * 32
 PAPER_ID = 'paper-long-0106063'
-BOOTH_LIVE_PROMPT = (ROOT / 'tools' / 'booth' / 'prompts' / 'blue-live.txt').read_text(encoding='utf-8').strip()
+BLUE_PROMPT = (
+    '첨부한 PDF만 읽고 결함을 찾으세요. 웹 검색, 논문 제목·저자 조회, 이전 대화의 기억은 쓰지 마세요.\n'
+    '정답지, 수정 목록, 작성자 메모는 이 요청에 없습니다. 본문에서 확인되지 않는 의심은 확인필요로 두세요.\n'
+    '답은 JSON 객체 하나로 하세요. findings 배열의 각 항목은 pageIndex(0부터), locationLabel, findingType, '
+    'verdictLabel(아님|확인필요|맞음), severity, quote, rationale, confidence 를 가집니다.\n'
+    'quote는 PDF에 실제로 있는 문장을 한 글자도 바꾸지 말고 그대로 옮기세요. 요약하거나 번역하지 마세요.\n'
+    'rationale은 논문이 영어여도 먼저 한국어로, 짧은 문장 두 개 이내로 쓰세요. '
+    '그 뒤에 " || EN: "을 붙이고 같은 내용을 영어로, 짧은 문장 두 개 이내로 쓰세요.'
+)
 
 
 def make_structured(chars=24000, tables=1, figures=23):
@@ -65,7 +71,7 @@ def make_math_0106063_segments():
     return segments, hashlib.sha256(source.encode('utf-8')).hexdigest(), len(source)
 
 
-def hosted_evidence_request(segments, source_hash, max_calls=8, *, prompt=BOOTH_LIVE_PROMPT,
+def hosted_evidence_request(segments, source_hash, max_calls=8, *, prompt=BLUE_PROMPT,
                             model='claude-sonnet-5-5', extra=None):
     data = {
         'schema': blue.VERSION,
@@ -325,9 +331,7 @@ class LongPaperHostedBlueTests(unittest.TestCase):
 
         prompts = []
 
-        def fake_transport(request, timeout):
-            body = request['body']
-            prompt = body['messages'][0]['content'][-1]['text']
+        def fake_broker(socket_path, *, provider, model, effort, prompt, schema, **_):
             prompts.append(prompt)
             findings = []
             if 'LAST_PAGE_CLAIM Alpha equals 99 here.' in prompt:
@@ -345,16 +349,9 @@ class LongPaperHostedBlueTests(unittest.TestCase):
                                   'quote': 'LAST_PAGE_CLAIM Alpha equals 99 here.',
                                   'relation': 'contradicts Table 1'}],
                 })
-            return {
-                'status': 200,
-                'headers': {'request-id': f'req-e2e-{len(prompts)}'},
-                'body': json.dumps({
-                    'model': body['model'],
-                    'stop_reason': 'end_turn',
-                    'content': [{'type': 'text', 'text': json.dumps({'status': 'ok', 'findings': findings})}],
-                    'usage': {'input_tokens': 50, 'output_tokens': 15},
-                }).encode('utf-8'),
-            }
+            return {'status': 'ok', 'provider': provider, 'model': model, 'effort': effort,
+                    'response': {'status': 'ok', 'findings': findings}, 'observed_models': [model],
+                    'usage': {'input_tokens': 50, 'output_tokens': 15}}
 
         with tempfile.TemporaryDirectory(prefix='falsify-long-paper-') as tmp:
             config = RuntimeConfig(
@@ -365,10 +362,9 @@ class LongPaperHostedBlueTests(unittest.TestCase):
                 max_calls=8,
                 max_concurrency=1,
                 bind_port=0,
+                cli_socket=str(Path(tmp) / 'cli.sock'),
             )
-            with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'test-key', 'ANTHROPIC_WORKSPACE_ID': 'ws-long'}), \
-                    patch.object(anthropic_backend, '_http_transport', fake_transport), \
-                    RuntimeService(config) as service:
+            with patch('cli_broker.infer_over_cli_socket', fake_broker), RuntimeService(config) as service:
                 upload, _ = service.create_upload('opr:booth', 'long.pdf', 'application/pdf', raw_pdf)
                 job, _ = service.submit_job({
                     'jobId': 'job-long-blue-1',
@@ -376,7 +372,7 @@ class LongPaperHostedBlueTests(unittest.TestCase):
                     'idempotencyKey': 'idem-long-blue-1',
                     'requestHash': 'hash-long-blue-1',
                     'role': 'blue',
-                    'prompt': BOOTH_LIVE_PROMPT,
+                    'prompt': BLUE_PROMPT,
                     'uploadId': upload['id'],
                     'model': 'claude-sonnet-5-5',
                     'effort': 'high',

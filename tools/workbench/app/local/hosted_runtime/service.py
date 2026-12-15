@@ -19,7 +19,7 @@ from review_limits import hosted_profile
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
                                  run_hosted_blue_sensor, summarize_sensor)
 from .blue_visual_crops import select_hosted_blue_visual_crops
-from .config import EFFORTS, RuntimeConfig, provider_for_model
+from .config import EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
                        configure_store, handle as evidence_handle,
@@ -101,7 +101,6 @@ FAILURE_MESSAGES = {
 }
 RETRYABLE_FAILURES = frozenset({'rate_limited', 'timeout', 'provider_error', 'overloaded', 'provider_unavailable'})
 RETRYABLE_ERRORS = frozenset({'ai_unavailable', 'runtime_busy'})
-_PROVIDER_KEY_ENV = {'anthropic': 'ANTHROPIC_API_KEY', 'openai': 'OPENAI_API_KEY'}
 
 
 class ServiceError(Exception):
@@ -225,14 +224,6 @@ def _harness_identity(model):
     if provider == 'openai':
         return 'hosted-openai', 'Hosted OpenAI'
     return 'hosted-anthropic', 'Hosted Anthropic'
-
-
-def _provider_key_configured(provider):
-    name = _PROVIDER_KEY_ENV.get(provider)
-    if name is None:
-        return False
-    value = os.environ.get(name, '')
-    return isinstance(value, str) and bool(value.strip())
 
 
 def _job_provider(model):
@@ -544,6 +535,7 @@ def _release_state_lock(path):
 
 class RuntimeService:
     PROGRESS_INTERVAL_SECONDS = 0.5
+    PRUNE_INTERVAL_SECONDS = 600
 
     def __init__(self, config, *, store=None, review_runner=None, backend_factory=None):
         if not isinstance(config, RuntimeConfig):
@@ -555,6 +547,8 @@ class RuntimeService:
         self._events = {}
         self._lock = threading.RLock()
         self._closed = False
+        self._stop_prune = threading.Event()
+        self._prune_thread = None
         self._state_lock_path = _acquire_state_lock(self.store.state_dir)
         configured = False
         try:
@@ -570,12 +564,24 @@ class RuntimeService:
                                                 thread_name_prefix='falsify-hosted')
             from .paper_tools import PaperTools
             self.paper = PaperTools(config)
+            if config.job_retention_seconds > 0:
+                self._prune_thread = threading.Thread(
+                    target=self._prune_loop, name='falsify-hosted-prune', daemon=True)
+                self._prune_thread.start()
         except BaseException:
+            self._stop_prune.set()
             _release_state_lock(self._state_lock_path)
             self._state_lock_path = None
             if configured:
                 release_store()
             raise
+
+    def _prune_loop(self):
+        while not self._stop_prune.wait(self.PRUNE_INTERVAL_SECONDS):
+            try:
+                self.store.prune_jobs(retention_seconds=self.config.job_retention_seconds)
+            except StoreError:
+                pass
 
     # ------------------------------------------------------------------- uploads
     def create_upload(self, owner_id, name, mime, data):
@@ -801,9 +807,6 @@ class RuntimeService:
         return upload, raw
 
     def _execute_review(self, request, upload, raw):
-        if self._missing_provider_key(request):
-            self._fail(request, 'provider_not_configured')
-            return
         extraction = extract_pdf(raw)
         self.store.add_artifact(request.owner_id, request.job_id, 'extracted.json',
                                 'application/json',
@@ -971,13 +974,6 @@ class RuntimeService:
         if not ok:
             self._finish_cancelled(request)
 
-    def _missing_provider_key(self, request):
-        """Real engines only. Injected runners stay offline and do not read provider keys."""
-        if self.review_runner is not None:
-            return False
-        provider = provider_for_model(request.model)
-        return provider != 'agy-cli' and not _provider_key_configured(provider)
-
     def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=()):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
@@ -994,10 +990,13 @@ class RuntimeService:
                 kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
         if self.backend_factory is not None:
             kwargs['backend_factory'] = self.backend_factory
-        if (request.role == 'blue' and self.config.agy_socket is not None
-                and provider_for_model(request.model) == 'agy-cli'):
-            kwargs['agy_socket'] = self.config.agy_socket
+        kwargs.update(self._socket_kwargs(request))
         return module.run_review(data, progress, request.cancelled, **kwargs)
+
+    def _socket_kwargs(self, request):
+        if self.config.cli_socket is not None and self.backend_factory is None:
+            return {'cli_socket': self.config.cli_socket}
+        return {}
 
     def _progress_callback(self, request):
         last = {'persisted': False, 'phase': None, 'time': 0.0}
@@ -1074,7 +1073,7 @@ class RuntimeService:
         upload_id = _job_upload_id(body)
         model, effort = _job_model(self.config, body)
         if provider_for_model(model) == 'agy-cli':
-            _require(role == 'blue' and effort == 'high')
+            _require(role == 'blue' and valid_agy_effort(model, effort))
         max_calls = _job_budget(body, apply_only, self.config.max_calls)
         _job_harness(body)
         edits, visual_edits = _job_edits(body, role, apply_only)
@@ -1105,6 +1104,9 @@ class RuntimeService:
             if self._closed:
                 return
             self._closed = True
+        self._stop_prune.set()
+        if self._prune_thread is not None and self._prune_thread.is_alive():
+            self._prune_thread.join(timeout=1.0)
         paper = getattr(self, 'paper', None)
         if paper is not None:
             paper.close()

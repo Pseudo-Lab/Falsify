@@ -1082,8 +1082,18 @@ def _supplement(images, labels, segment_ids, room):
     return [images[i] for i in selected], suffix, selected
 
 
+def _blue_backend_limits(limits, harness, cancelled, cli_socket):
+    backend_limits = {'max_prompt_chars': limits['blue_max_prompt'], 'timeout_seconds': limits['timeout_seconds']}
+    if not limits['hosted']:
+        return backend_limits
+    backend_limits.update(max_tokens=limits['provider_max_tokens'], max_images=limits['image_capacity'])
+    if cli_socket is not None or selection(harness)['provider'] == 'agy-cli':
+        backend_limits['cancelled'] = cancelled.is_set
+    return backend_limits
+
+
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
-               hosted_factory=None, agy_socket=None, *, sensor_advisory=None, two_pass=False,
+               hosted_factory=None, cli_socket=None, *, sensor_advisory=None, two_pass=False,
                visual_images=None, visual_labels=()):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass)
     verify_pass = {}
@@ -1113,15 +1123,9 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
     else:
         first = _first_review_prompts(policy, final, chunks, limits)
     # A new backend and ephemeral CLI session; no shared RED conversation or notes.
-    backend_limits = {'max_prompt_chars': limits['blue_max_prompt'], 'timeout_seconds': limits['timeout_seconds']}
-    if limits['hosted']:
-        backend_limits.update(max_tokens=limits['provider_max_tokens'], max_images=limits['image_capacity'])
-        if selection(harness)['provider'] == 'agy-cli':
-            backend_limits['cancelled'] = cancelled.is_set
-            if agy_socket is not None:
-                backend_limits['socket_path'] = agy_socket
+    backend_limits = _blue_backend_limits(limits, harness, cancelled, cli_socket)
     engine = backend(data, 'blue', required, backend_factory, claude_factory,
-                    limits=backend_limits, hosted_factory=hosted_factory)
+                    limits=backend_limits, hosted_factory=hosted_factory, cli_socket=cli_socket)
     budget = min(int(data['maxCalls']), int(harness['maxCalls']))
     def check_cancelled():
         if cancelled.is_set():
