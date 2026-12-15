@@ -446,3 +446,15 @@ test('real core + ui integration: single dedup upload, unstringified job body, a
   assert.equal(byId('w8-doe-alert').textContent, '');
   view.destroy();
 });
+
+test('disconnected views share one public capabilities request per AI base; connected views always ask with auth', async () => {
+  globalThis.__falsifyPublicCaps?.clear();
+  const capCalls = t => t.calls.aiRequest.filter(c => c.path === '/v1/ai/capabilities');
+  const a = await mountView({ team: { connected: false } });
+  const b = await mountView({ team: { connected: false } });
+  assert.deepEqual([...capCalls(a), ...capCalls(b)].map(c => c.opts), [{ auth: false }], 'the second public view reuses the first response');
+  assert.equal(b.byId('w8-doe-concurrency').max, 3, 'the shared response still sets the server limits');
+  const c = await mountView({ team: { connected: true } });
+  assert.deepEqual(capCalls(c).map(x => x.opts), [{ auth: true }], 'a connected view never reads the public cache');
+  for (const t of [a, b, c]) t.view.destroy();
+});

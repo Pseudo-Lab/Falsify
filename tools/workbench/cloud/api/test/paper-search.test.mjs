@@ -961,6 +961,7 @@ test('an open deployment opens a PDF without a license check, and a missing PDF 
   const opened = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70001', env: OPEN_ENV, deps: tracked.deps, cache, fetchImpl: routed.fetchImpl });
   assert.equal(opened.status, 200);
   assert.equal(opened.headers.get('content-type'), 'application/pdf');
+  assert.equal(opened.headers.get('cache-control'), 'private, max-age=3600');
   assert.equal(opened.headers.get('x-falsify-paper-license'), null);
   assert.deepEqual(new Uint8Array(await opened.arrayBuffer()), pdf);
   assert.deepEqual(routed.calls.map(call => call.host), ['arxiv.org']);
@@ -971,9 +972,11 @@ test('an open deployment opens a PDF without a license check, and a missing PDF 
   const repeat = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70001', env: OPEN_ENV, deps: tracked.deps, cache, fetchImpl: routed.fetchImpl });
   assert.equal(repeat.status, 200);
   assert.equal(routed.calls.length, 1, 'a repeated open is served from the cache');
+  assert.equal(repeat.headers.get('cache-control'), 'private, max-age=3600');
 
   const missing = await send({ pathname: '/v1/papers/pdf', query: 'id=2503.70009', env: OPEN_ENV, deps: testDeps().deps, fetchImpl: routed.fetchImpl });
   assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get('cache-control'), 'no-store');
   assert.equal((await errorOf(missing)).code, 'not_found');
   clearPdfMemoForTests();
 });

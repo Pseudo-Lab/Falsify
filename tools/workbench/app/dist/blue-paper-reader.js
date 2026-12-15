@@ -352,8 +352,12 @@
     async function loadPdfDocument(preview,bytes,epoch){
       const pdfLib=await preview.defaultImport();
       if(epoch!==state.epoch)return null;
-      configureWorker(pdfLib);
-      const task=pdfLib.getDocument(preview.pdfParams(bytes,doc.baseURI||'http://127.0.0.1/'));
+      const base=doc.baseURI||'http://127.0.0.1/';
+      const shared=preview.sharedWorker?.(pdfLib,base);
+      if(!shared)configureWorker(pdfLib);
+      const params=preview.pdfParams(bytes,base);
+      if(shared)params.worker=shared;
+      const task=pdfLib.getDocument(params);
       state.loadingTask=task;
       const pdfDoc=await task.promise;
       if(epoch!==state.epoch){task.destroy?.().catch(()=>{});return null;}
@@ -389,6 +393,7 @@
     }
 
     function openFile(file){
+      if(state.file===file&&(state.opening||state.pdfDoc))return state.opening||Promise.resolve(true);
       const task=loadFile(file);
       state.opening=task;
       const settle=()=>{if(state.opening===task)state.opening=null;};
@@ -488,12 +493,17 @@
     // Observe the non-scrolling aside, not the stage, so the stage's own scrollbar cannot trigger re-renders.
     function watchAsideWidth(){
       if(typeof root.ResizeObserver!=='function')return;
-      let lastAsideWidth=Math.round(ui.aside.clientWidth);
-      new root.ResizeObserver(()=>{
-        const nextWidth=Math.round(ui.aside.clientWidth);
+      // The first callback reports the starting width, so no synchronous clientWidth read is needed here.
+      let lastAsideWidth=null;
+      new root.ResizeObserver(entries=>{
+        const entry=entries&&entries[0];
+        const nextWidth=Math.round(entry&&entry.contentRect?entry.contentRect.width:ui.aside.clientWidth);
+        const first=lastAsideWidth===null;
         const changed=nextWidth!==lastAsideWidth;
         lastAsideWidth=nextWidth;
-        if(changed&&nextWidth>0&&state.pdfDoc&&!ui.aside.hidden&&ui.aside.dataset.collapsed!=='true')void renderPage(state.page,state.activeQuote);
+        if(!changed||nextWidth<=0||!state.pdfDoc||ui.aside.hidden||ui.aside.dataset.collapsed==='true')return;
+        if(first&&ui.stage.clientWidth===state.stageWidth)return;
+        void renderPage(state.page,state.activeQuote);
       }).observe(ui.aside);
     }
 

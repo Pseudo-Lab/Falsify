@@ -12,7 +12,7 @@ import manifest from '../latex-compiler-manifest.json';
 import {latexEngineManifest} from './latex-runtime-catalog.mjs';
 import {encodeSourceSession,decodeSourceSession,isSourceDraftFresh,projectLegacyExternal} from './latex-session-archive.mjs';
 import {mountPdfLatexWorkbench} from './pdf-latex-workbench.mjs';
-import {createReconstructionLineage} from './pdf-latex-baseline.mjs';
+import {createReconstructionLineage} from './pdf-latex-lineage.mjs';
 import {prepareSourceExport} from './latex-source-export.mjs';
 import {createReconstructionReader} from './pdf-latex-reader.mjs';
 import {mountPaperLayoutAgent,layoutRunForSource} from './paper-layout-agent-ui.mjs';

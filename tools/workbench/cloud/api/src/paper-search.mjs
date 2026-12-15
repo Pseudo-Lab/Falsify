@@ -846,13 +846,13 @@ function isValidCachedSearch(cached, page) {
     && cached.results.every(item => isObject(item) && item.source === 'arxiv' && isArxivId(item.id));
 }
 
-function pdfResponse(body, id) {
+function pdfResponse(body, id, isPublic = false) {
   return new Response(body, {
     status: 200,
     headers: {
       'Content-Type': 'application/pdf',
       'Content-Disposition': `attachment; filename="${filenameFor(id)}"`,
-      'Cache-Control': 'no-store',
+      'Cache-Control': isPublic ? 'private, max-age=3600' : 'no-store',
       'X-Content-Type-Options': 'nosniff',
     },
   });
@@ -884,6 +884,7 @@ async function handlePdf(ctx, ownerId) {
   const id = pdfId(requestUrl(ctx));
   await limitPdf(ctx, ownerId);
   const cap = uploadCap(ctx.env, ownerId);
+  const isPublic = ownerId === PUBLIC_OWNER_ID;
   const cache = resolveCache(ctx);
   // Version stays in the key: 2503.10497 and 2503.10497v2 are different files. Bytes opened without
   // a license check live under their own key.
@@ -892,20 +893,20 @@ async function handlePdf(ctx, ownerId) {
   const memo = memoGet(memoKey);
   if (memo) {
     if (memo.bytes.byteLength > cap) aiFail(413, 'payload_too_large');
-    return pdfResponse(memo.bytes, id);
+    return pdfResponse(memo.bytes, id, isPublic);
   }
   const cached = await readCachedPdf(cache, request);
   if (cached) {
     if (cached.bytes.byteLength > cap) aiFail(413, 'payload_too_large');
     memoPut(memoKey, cached.bytes);
-    return pdfResponse(cached.bytes, id);
+    return pdfResponse(cached.bytes, id, isPublic);
   }
   const response = await upstreamFetch(ctx.fetchImpl, pdfFetchUrl(id), 'application/pdf');
   if (response.status === 404 || response.status === 410) await failCancelled(response, 404, 'not_found');
   const body = await openPdfBody(response, cap);
   await writeCachedPdf(cache, request, body, UNCHECKED_LICENSE);
   memoPut(memoKey, body);
-  return pdfResponse(body, id);
+  return pdfResponse(body, id, isPublic);
 }
 
 // ctx: { request, env, url, match, fetchImpl, cache?, deps: { getDb, rateLimit, releaseSlot, authenticatePassword, clientIp } }

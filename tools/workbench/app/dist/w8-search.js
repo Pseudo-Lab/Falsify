@@ -142,7 +142,7 @@
       try{
         res=await fetchImpl(base+path,{
           method:'GET',headers:{Accept:'application/json'},
-          credentials:'omit',cache:'no-store',redirect:'error'
+          credentials:'omit',cache:pdf?'default':'no-store',redirect:'error'
         });
       }catch{throw coded(offlineCode('network'));}
       if(res.ok) return pdf?new Uint8Array(await res.arrayBuffer()):readJson(res);
@@ -284,13 +284,17 @@
   function mountWorkbenchSearch(container, open){
     const doc=container.ownerDocument;
     const request=createRequest(parseBase(container.dataset.apiBase),root.fetch.bind(root));
+    const registerTrust=typeof root.FalsifyBlindPdf?.claimTrust==='function'?root.FalsifyBlindPdf.claimTrust():null;
     async function load(item){
       const id=typeof item==='string'?item.trim():(item&&typeof item.id==='string'?item.id.trim():'');
       const path=paperPdfPath(id);
       if(!path) throw new Error(errorMessage('invalid_request'));
+      /* Start the pdf.js download now so it overlaps the arXiv fetch. */
+      if(typeof root.FalsifyPreview?.defaultImport==='function') void Promise.resolve(root.FalsifyPreview.defaultImport()).catch(()=>{});
       let bytes;
       try{bytes=await request(path,true);}
       catch(error){throw new Error(errorMessage(error.code));}
+      if(typeof registerTrust==='function') void Promise.resolve(registerTrust(bytes)).catch(()=>{});
       return new File([bytes],'arxiv-'+id.replaceAll('/','-')+'.pdf',{type:'application/pdf'});
     }
     const search=createPaperSearch({

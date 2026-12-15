@@ -30,6 +30,10 @@
       "sha256": "61ca5c8ee745e04af1d4fa85004802ad3f80279e110c0bd23bad1484af3cd66e"
     },
     {
+      "path": "src/latex-mupdf-runtime.mjs",
+      "sha256": "f3ea81f5ebbeeec218cedd4407ddbee5ec2e6f7b2dacecc68ae486a74c91c88e"
+    },
+    {
       "path": "src/latex-project.mjs",
       "sha256": "d3e0326fb12d138aebf0acd7d1c0e94ae20b1bd394a6e5606a044a2c195a4e14"
     },
@@ -71,7 +75,7 @@
     },
     {
       "path": "src/latex-workbench.mjs",
-      "sha256": "c4642672b6ff557af829eedf7435f6fa522291093fbd3f0f385357a7c316b482"
+      "sha256": "3449cf7106cb71162ebb90254e4e85c6aaa726c6e6573f5e0bd6cf22576d4bb2"
     },
     {
       "path": "src/paper-document.mjs",
@@ -87,7 +91,7 @@
     },
     {
       "path": "src/paper-layout-agent-ui.mjs",
-      "sha256": "9fe1cf23ee78067e408ef7246a74dc41c2a185746c669b12233aeb994a6fcff2"
+      "sha256": "44c6b0a6115422717f865ebc240391748ecc2df49d4237eacde393cb18fb5a7d"
     },
     {
       "path": "src/paper-layout-agent.mjs",
@@ -171,7 +175,7 @@
     },
     {
       "path": "src/pdf-latex-baseline.mjs",
-      "sha256": "072ed8aa2a4be68395acd8b1f7fb70896f8b070bc05dd8ae2a3d5d5e4d268b24"
+      "sha256": "c14b5f0fdde7be255dc5933f6bdedb7f9790f949ecd1009b832540af22921ace"
     },
     {
       "path": "src/pdf-latex-bibliography.mjs",
@@ -192,6 +196,10 @@
     {
       "path": "src/pdf-latex-layout.mjs",
       "sha256": "ff2ab500d56f3363e1a557af1f084b621bdecdd326fb24e00fb482d9204a0738"
+    },
+    {
+      "path": "src/pdf-latex-lineage.mjs",
+      "sha256": "5732e6308f1364b7d368b853d0de26956d476a6844eb660581b0520029130af8"
     },
     {
       "path": "src/pdf-latex-reader-worker.mjs",
@@ -223,7 +231,7 @@
     },
     {
       "path": "src/pdf-latex-workbench.mjs",
-      "sha256": "17d4a458893cd9670cf41532e358788956b8de87e0d09286b296159a589e55ab"
+      "sha256": "33728479c0d6c8f3edfdd694a60c0596ffdaed23da9f31a7c59064f9f8f0a36a"
     },
     {
       "path": "src/table-adapter.mjs",
@@ -244,10 +252,10 @@
   ],
   "output": {
     "path": "latex-workbench.mjs",
-    "sha256": "25778f52a9abdc356b5129f9ab190a8c99feae2ec35182fea817ef2bc57d8de6"
+    "sha256": "3688ca51de5e70cb78494897490a932181749df3f4c0d03faf353acb6ee1cfed"
   },
   "worker": {
     "path": "pdf-latex-reader-worker.mjs",
-    "sha256": "a2162519028fdd7f3446f6cd396e5f8ae3e3d2ed837c83d1dacc088d52b509a1"
+    "sha256": "ab339453977aeb5955bc3ec4fa206ba95f2629982829cedf9fbbb1ea58f51de4"
   }
 }

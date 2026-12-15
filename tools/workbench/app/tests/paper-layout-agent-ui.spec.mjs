@@ -21,7 +21,7 @@ test('one-click handoff reveals and focuses the running panel without a second s
  const host=new Element('host'),nodes=[],doc={createElement(tag){const n=new Element(tag);n.attributes={};n.setAttribute=(k,v)=>n.attributes[k]=v;n.focus=()=>{n.focused=true;};n.scrollIntoView=()=>{n.scrolled=(n.scrolled||0)+1;};nodes.push(n);return n;}};
  const project=await makeProject(),bytes=Uint8Array.of(1,2),artifact={projectId:project.id,pdfBytes:bytes,pdfHash:hex(bytes)},session={snapshot:()=>({changes:[]}),compile:async()=>artifact,getCurrentProject:async()=>project};let calls=0,finish;
  const agent=mountPaperLayoutAgent({doc,host,getSession:()=>session,getEpoch:()=>1,download(){},bridge:{session:()=>({})},compilerFactory:()=>({dispose(){}}),readerFactory:()=>({dispose(){}}),runAgent:()=>{calls++;return new Promise(r=>finish=r);}});
- const running=agent.start({goal:'Keep source content.'});await new Promise(r=>setImmediate(r));
+ const running=agent.start({goal:'Keep source content.'});await until(()=>calls===1);
  const panel=nodes.find(n=>n.className==='paper-layout-agent');assert.equal(panel.open,true);assert.equal(panel.focused,true);assert.equal(panel.scrolled,1);assert.equal(panel.attributes['aria-busy'],'true');assert.equal(calls,1);
  assert.equal(await agent.start(),false);assert.equal(calls,1);
  finish({project,artifact,status:'unresolved'});assert.equal(await running,true);assert.equal(panel.attributes['aria-busy'],'false');
@@ -45,10 +45,10 @@ test('explicit start retains candidate PDF without changing session and aborts s
   const session={snapshot:()=>({changes}),compile:async()=>artifact,getCurrentProject:async()=>project};
   const agent=mountPaperLayoutAgent({doc:document,host,getSession:()=>session,getEpoch:()=>epoch,download:(...args)=>downloads.push(args),bridge:{session:()=>({})},compilerFactory:()=>({dispose(){}}),readerFactory:()=>({dispose(){}}),runAgent:args=>{signal=args.signal;return new Promise(r=>{resolveRun=r;});}});
   const start=find(host,'AI로 배치 다듬기'),pdf=find(host,'후보 PDF 다운로드');
-  const running=start.onclick();await new Promise(r=>setImmediate(r));assert.equal(signal.aborted,false);
+  const running=start.onclick();await until(()=>Boolean(signal));assert.equal(signal.aborted,false);
   resolveRun({project,artifact,status:'unresolved',message:'partial'});await running;
   assert.equal(agent.getCandidate().status,'unresolved');pdf.onclick();assert.deepEqual(downloads[0][0],artifact.pdfBytes);assert.deepEqual(changes,[]);
-  const stale=start.onclick();await new Promise(r=>setImmediate(r));epoch++;agent.invalidate();assert.equal(signal.aborted,true);
+  signal=null;const stale=start.onclick();await until(()=>Boolean(signal));epoch++;agent.invalidate();assert.equal(signal.aborted,true);
   resolveRun({project,artifact,status:'complete'});await stale;assert.equal(agent.getCandidate().status,'unresolved');
 });
 test('no companion means no run',async()=>{

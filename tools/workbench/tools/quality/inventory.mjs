@@ -8,7 +8,7 @@ import {javascriptFunctions, pythonFunctions} from './complexity.mjs';
 // are counted automatically; this list only identifies existing build mirrors.
 const generated = new Set(`blue-visual-input.js browser-pdf.mjs browser-pdf-worker.mjs browser-pdf.js
 chart-mark-editor.js chart-shape-editor.js chart-shape-core.js paper-chart-redraw.js
-document-import.js document-export.js document-preview.js latex-workbench.mjs pdf-latex-reader-worker.mjs
+document-import.js document-export.js document-preview.js latex-workbench.mjs latex-mupdf-runtime.mjs pdf-latex-reader-worker.mjs
 paper-font-service.js paragraph-pdf.mjs paragraph-pdf-worker.mjs paragraph-pdf.js table-pdf-worker.mjs
 table-pdf.js pdf-edit-pipeline.js recomposition-typst.mjs paper-recompose-runtime.mjs
 paper-recompose-worker-core.mjs paper-recompose-worker.mjs`.split(/\s+/));

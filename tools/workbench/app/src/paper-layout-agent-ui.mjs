@@ -4,7 +4,6 @@ import {createLatexCompiler} from './latex-compiler-adapter.mjs';
 import {createReconstructionReader} from './pdf-latex-reader.mjs';
 import {exportLatexProject,createLatexProject} from './latex-project.mjs';
 import {hex} from './paragraph-pdf-crypto.mjs';
-import {createLayoutToolHandlers} from './paper-layout-toolbox.mjs';
 import {createLayoutRunStore,exportLayoutRun,importLayoutRun,validateLayoutRunState as validateStoredRun,MAX_LAYOUT_TRACE} from './paper-layout-run-store.mjs';
 import {createLayoutPreviewController} from './paper-layout-preview.mjs';
 import {layoutStepDecision,layoutFailureDetails} from './paper-layout-transport.mjs';
@@ -188,7 +187,8 @@ export function mountPaperLayoutAgent({doc,host,getSession,getEpoch,getReference
     return {keptState,merged,failedAttempt};
   }
   function layoutConnection(){reveal();if(controller)return null;const session=getSession(),link=bridge?.session?.();if(!session||!link){status.textContent=!session?'논문을 먼저 여세요.':'PC 연결이 끊겼습니다. 연결 후 다시 누르세요.';return null;}return {session,link};}
-  function layoutHandlers(project,resume,allowedReplacements,check,own){
+  async function layoutHandlers(project,resume,allowedReplacements,check,own){
+      const {createLayoutToolHandlers}=await import('./latex-mupdf-runtime.mjs');check();
       return createLayoutToolHandlers({project:resume?.currentProject||project,targetMetadata:resume?.targets,referenceBytes:referenceBytes||undefined,allowedReplacements,renderRegion:async input=>{check();const bytes=input.args.document==='original'?referenceBytes:input.artifact?.pdfBytes;if(!bytes)throw new Error(input.args.document==='original'?'원본 PDF를 입력하세요.':'현재 소스를 먼저 생성하세요.');return renderLayoutRegion({bytes,args:input.args,loadPdf,doc,signal:own.signal});}});
   }
   function previousCandidateStatus(result){return `${result.runState==='cancelled'?'새 실행을 중단해':'새 실행이 실패해'} 이전 후보를 유지합니다 · ${result.message||''}`;}
@@ -210,7 +210,7 @@ export function mountPaperLayoutAgent({doc,host,getSession,getEpoch,getReference
       referenceBytes=referenceResult.referenceBytes;const {reference,structure}=referenceResult;
       if(artifact.projectId!==project.id)throw new Error('현재 소스와 PDF가 일치하지 않습니다.');
       if(!candidate)setCandidate({project,artifact,status:'unresolved',runId,sourceContext:inputContext,originalReference:referenceBytes,message:'검사와 렌더링 전 PDF'});
-      const handlers=layoutHandlers(project,resume,allowedReplacements,check,own);
+      const handlers=await layoutHandlers(project,resume,allowedReplacements,check,own);
       const initialHash=artifact?.pdfHash;
       const result=await runAgent({project,artifact,runId,resumeState:resume||undefined,signal:own.signal,reference,handlers,maxSteps:32,
         onState:state=>{if(own.signal.aborted||!same())return;if(deliveredAction&&state.trace?.at(-1)?.action===deliveredAction){pendingStep=null;deliveredAction=null;}const saved={...state,pendingStep,targets:handlers.getTargetMetadata(state.currentProject),sourceContext:inputContext,goal:userGoal,decisionReceipts:copyReceipts(receipts)};void remember(saved);if(saved.candidate?.artifact?.pdfHash!==initialHash||!candidate){const pair=saved.candidate;if(pair)setCandidate({...pair,runId:saved.runId,status:saved.status,runState:saved.runState,quality:saved.quality,coverage:saved.coverage,trace:saved.trace,sessionState:saved,sourceContext:inputContext,originalReference:referenceBytes,goal:userGoal,decisionReceipts:copyReceipts(receipts),previousCandidate:saved.previousCandidate});}},

@@ -13,6 +13,15 @@ export const RUNTIME = Object.freeze({
   sourceBuildVerified: false, trust: 'locally-supplied-hash-verified-artifacts',
 });
 
+export async function hexAsync(bytes) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (subtle && typeof subtle.digest === 'function') {
+    const buf = await subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(buf), x => x.toString(16).padStart(2, '0')).join('');
+  }
+  return hex(bytes);
+}
+
 let runtime;
 export async function loadRuntime() {
   if (!runtime) runtime = initialize().catch(error => { runtime = null; throw error; });
@@ -33,12 +42,20 @@ async function initialize() {
     return new Uint8Array(await response.arrayBuffer());
   };
   const [js, wasm] = await Promise.all([fetchBytes('editcore.js'), fetchBytes('editcore.wasm')]);
-  if (hex(js) !== RUNTIME.jsSha256 || hex(wasm) !== RUNTIME.wasmSha256) {
+  const [jsDigest, wasmDigest] = await Promise.all([hexAsync(js), hexAsync(wasm)]);
+  if (jsDigest !== RUNTIME.jsSha256 || wasmDigest !== RUNTIME.wasmSha256) {
     throw Object.assign(new Error('Paragraph runtime digest mismatch'), {code: 'runtime-hash-mismatch'});
   }
+  const compiled = await WebAssembly.compile(wasm);
   const {default: createModule} = await import(/* @vite-ignore */ asset('editcore.js').href);
   const engineFactory = async (bytes, fontSnapshot = null) => {
-    const M = await createModule({wasmBinary: wasm, print() {}, printErr() {}});
+    // editcore.js has no async failure path for instantiateWasm; reject here so a failed instantiation cannot hang.
+    const M = await new Promise((resolve, reject) => {
+      createModule({instantiateWasm(info, receive) {
+        WebAssembly.instantiate(compiled, info).then(instance => receive(instance, compiled), reject);
+        return {};
+      }, print() {}, printErr() {}}).then(resolve, reject);
+    });
     const cfg = M._malloc(48);
     M.HEAPU8.fill(0, cfg, cfg + 48);
     M.HEAPU32[cfg >> 2] = 2;

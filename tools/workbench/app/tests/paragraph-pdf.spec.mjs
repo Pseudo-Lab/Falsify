@@ -232,7 +232,9 @@ test('default compatible groups compact existing pages with raw links and keep b
 test('classic loader is lazy, cancellation is request-isolated, stale IDs ignored', async () => {
   const workers=[];
   class FakeWorker { constructor(){workers.push(this);} postMessage(message){this.message=message;} terminate(){this.terminated=true;} }
-  const context={document:{currentScript:{src:'https://example.test/dist/paragraph-pdf.js'}},Worker:FakeWorker,URL,File,Map,Uint8Array,ArrayBuffer,Promise,Error};
+  const timers=new Map();let timerId=0;
+  const context={document:{currentScript:{src:'https://example.test/dist/paragraph-pdf.js'}},Worker:FakeWorker,URL,File,Map,Uint8Array,ArrayBuffer,Promise,Error,
+    setTimeout:(fn,ms)=>{timers.set(++timerId,{fn,ms});return timerId;},clearTimeout:id=>{timers.delete(id);}};
   vm.runInNewContext(readFileSync(join(app,'dist/paragraph-pdf.js'),'utf8'),context);
   assert.equal(workers.length,0);
   const controller=new AbortController();const bytes=fixture();
@@ -242,7 +244,12 @@ test('classic loader is lazy, cancellation is request-isolated, stale IDs ignore
   workers[1].onmessage({data:{id:workers[0].message.id,ok:true,result:{bad:true}}});
   controller.abort();await assert.rejects(first,{code:'aborted'});assert.equal(workers[0].terminated,true);assert.equal(workers[1].terminated,undefined);
   workers[1].onmessage({data:{id:workers[1].message.id,ok:true,result:{pageIndex:0}}});
-  assert.equal((await second).pageIndex,0);assert.equal(workers[1].terminated,true);
+  assert.equal((await second).pageIndex,0);assert.equal(workers[1].terminated,undefined);assert.deepEqual([...timers.values()].map(t=>t.ms),[60000]);
+  const third=context.FalsifyParagraphPdf.inspectPage({file:bytes,pageIndex:0});
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(workers.length,2);assert.equal(timers.size,0);
+  workers[1].onmessage({data:{id:workers[1].message.id,ok:true,result:{pageIndex:0}}});
+  assert.equal((await third).pageIndex,0);assert.equal(workers[1].terminated,undefined);
+  context.FalsifyParagraphPdf.dispose();assert.equal(workers[1].terminated,true);assert.equal(timers.size,0);
 });
 
 test('isolated Chromium worker performs inspect/prepare with real WASM and no upload', async t => {

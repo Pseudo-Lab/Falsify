@@ -832,13 +832,6 @@
       emitChange(reason || 'edit');
     }
 
-    function warmEngines(file) {
-      const blind = blindPdfApi();
-      if (blind && typeof blind.warm === 'function') { try { blind.warm(file); } catch {} }
-      const pdf = browserPdfApi();
-      if (pdf && typeof pdf.warm === 'function') { try { void Promise.resolve(pdf.warm()).catch(() => {}); } catch {} }
-    }
-
     function clearBoothStore() {
       const store = boothEditsApi();
       if (!store || typeof store.clear !== 'function') return;
@@ -999,6 +992,7 @@
       ready = false;
       cachedArtifact = null;
       inFlight = null;
+      paragraphPdfApi()?.dispose?.();
       if (!options.preserveEdits) { clearBoothStore(); revision = 0; }
       activeFile = loadFile;
       activeHash = fileHash;
@@ -1038,7 +1032,6 @@
       loading = false;
       ready = true;
       ensureEditorMounted(options.activateEditor !== false);
-      warmEngines(loadFile);
       if (!options.skipPersist) await persistDraft({writeSource: true});
       if (mySeq !== openSeq || disposed) throw makeError('superseded');
       emitChange('ready');
@@ -1430,6 +1423,7 @@
 
     function adoptExternalSource(nextHash, name) {
       sourceEpoch += 1;
+      paragraphPdfApi()?.dispose?.();
       clearBoothStore();
       revision = 0;
       cachedArtifact = null;
@@ -1443,7 +1437,6 @@
       activeFile = src ? src.file : null;
       ready = false;
       ensureEditorMounted(true);
-      if (activeFile) warmEngines(activeFile);
       emitChange('source');
     }
 
@@ -1485,6 +1478,7 @@
     function onDocumentClear() {
       if (openingOwn) return;
       sourceEpoch += 1;
+      paragraphPdfApi()?.dispose?.();
       loading = false;
       ready = false;
       activeFile = null;
@@ -1542,6 +1536,7 @@
       if (stageObserver) { try { stageObserver.disconnect(); } catch {} stageObserver = null; }
       for (const off of listeners.splice(0)) off();
       if (blobStore) blobStore.dispose();
+      paragraphPdfApi()?.dispose?.();
     }
 
     attachListeners();

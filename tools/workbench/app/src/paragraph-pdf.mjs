@@ -1,7 +1,7 @@
 /* Thin browser adapter to the original Falsify/BentoPDF paragraph editor.
  * AGPL-3.0-only. See paragraph-vendor/NOTICE.md for exact provenance. */
 import {canonicalParagraphText, editPdf, LIMITS as VENDOR_LIMITS} from './paragraph-vendor/editor.mjs';
-import {loadRuntime, RUNTIME} from './paragraph-pdf-runtime.mjs';
+import {hexAsync, loadRuntime, RUNTIME} from './paragraph-pdf-runtime.mjs';
 import {hex} from './paragraph-pdf-crypto.mjs';
 import {createAnnotationTransport} from './document-flow-annotations.mjs';
 import {parseFont} from './browser-fonts.mjs';
@@ -28,7 +28,7 @@ async function source(request) {
     : typeof file?.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : null;
   if (!bytes?.length || bytes.length > LIMITS.maxFileBytes) throw new ParagraphPdfError('invalid', 'A PDF within the size limit is required.');
   checkAbort(request.signal);
-  const hash = hex(bytes);
+  const hash = await hexAsync(bytes);
   if (request.fileHash && request.fileHash.toLowerCase() !== hash) throw new ParagraphPdfError('stale-source', 'Source PDF differs from the inspected file.', {sourceSha256: hash});
   return {bytes, hash};
 }

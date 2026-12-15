@@ -111,8 +111,10 @@ function extractPdfPageText(items,length){
 async function pdf(bytes,{signal,onProgress}){
   if(new TextDecoder().decode(bytes.subarray(0,1024)).indexOf('%PDF-')<0)fail('PDF 서명이 없습니다. 손상된 파일인지 확인하세요.');
   const lib=await import('./vendor/pdf.mjs');check(signal);
-  lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',document.baseURI).href;
-  const task=lib.getDocument({data:bytes,isEvalSupported:false,disableAutoFetch:true,disableStream:true,disableFontFace:true,verbosity:0,
+  // Reuse the preview's PDF.js worker when that bundle is loaded; task.destroy() leaves a supplied worker running.
+  const worker=globalThis.FalsifyPreview?.sharedWorker?.(lib,document.baseURI);
+  if(!worker&&lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',document.baseURI).href;
+  const task=lib.getDocument({...(worker?{worker}:{}),data:bytes,isEvalSupported:false,disableAutoFetch:true,disableStream:true,disableFontFace:true,verbosity:0,
     cMapUrl:new URL('./vendor/cmaps/',document.baseURI).href,cMapPacked:true,
     standardFontDataUrl:new URL('./vendor/standard_fonts/',document.baseURI).href,wasmUrl:new URL('./vendor/wasm/',document.baseURI).href});
   const abort=()=>{void task.destroy().catch(()=>{});};signal?.addEventListener('abort',abort,{once:true});

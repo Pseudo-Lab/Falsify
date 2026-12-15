@@ -7515,6 +7515,14 @@ var RUNTIME = Object.freeze({
   sourceBuildVerified: false,
   trust: "locally-supplied-hash-verified-artifacts"
 });
+async function hexAsync(bytes2) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (subtle && typeof subtle.digest === "function") {
+    const buf = await subtle.digest("SHA-256", bytes2);
+    return Array.from(new Uint8Array(buf), (x) => x.toString(16).padStart(2, "0")).join("");
+  }
+  return hex(bytes2);
+}
 var runtime;
 async function loadRuntime() {
   if (!runtime) runtime = initialize().catch((error2) => {
@@ -7535,17 +7543,24 @@ async function initialize() {
     return new Uint8Array(await response.arrayBuffer());
   };
   const [js, wasm] = await Promise.all([fetchBytes("editcore.js"), fetchBytes("editcore.wasm")]);
-  if (hex(js) !== RUNTIME.jsSha256 || hex(wasm) !== RUNTIME.wasmSha256) {
+  const [jsDigest, wasmDigest] = await Promise.all([hexAsync(js), hexAsync(wasm)]);
+  if (jsDigest !== RUNTIME.jsSha256 || wasmDigest !== RUNTIME.wasmSha256) {
     throw Object.assign(new Error("Paragraph runtime digest mismatch"), { code: "runtime-hash-mismatch" });
   }
+  const compiled = await WebAssembly.compile(wasm);
   const { default: createModule } = await import(
     /* @vite-ignore */
     asset("editcore.js").href
   );
   const engineFactory = async (bytes2, fontSnapshot = null) => {
-    const M = await createModule({ wasmBinary: wasm, print() {
-    }, printErr() {
-    } });
+    const M = await new Promise((resolve, reject) => {
+      createModule({ instantiateWasm(info, receive) {
+        WebAssembly.instantiate(compiled, info).then((instance) => receive(instance, compiled), reject);
+        return {};
+      }, print() {
+      }, printErr() {
+      } }).then(resolve, reject);
+    });
     const cfg = M._malloc(48);
     M.HEAPU8.fill(0, cfg, cfg + 48);
     M.HEAPU32[cfg >> 2] = 2;
@@ -12804,7 +12819,7 @@ async function source(request) {
   const bytes2 = file instanceof Uint8Array ? new Uint8Array(file) : file?.bytes instanceof Uint8Array ? new Uint8Array(file.bytes) : typeof file?.arrayBuffer === "function" ? new Uint8Array(await file.arrayBuffer()) : null;
   if (!bytes2?.length || bytes2.length > LIMITS2.maxFileBytes) throw new ParagraphPdfError("invalid", "A PDF within the size limit is required.");
   checkAbort(request.signal);
-  const hash = hex(bytes2);
+  const hash = await hexAsync(bytes2);
   if (request.fileHash && request.fileHash.toLowerCase() !== hash) throw new ParagraphPdfError("stale-source", "Source PDF differs from the inspected file.", { sourceSha256: hash });
   return { bytes: bytes2, hash };
 }

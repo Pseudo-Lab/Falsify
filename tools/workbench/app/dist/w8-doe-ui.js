@@ -18,6 +18,19 @@
   const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
   const KEY_LABELS = { findingType: '결함 유형', difficulty: '난이도', externalLookupRequired: '외부 조회 필요', total: '결함 수', detected: '탐지', partial: '부분', missed: '놓침', weightedRecall: 'Weighted Recall', strictRecall: 'Strict Recall', n: 'n' };
 
+  /* Same page-wide cache as w8-blue.js: only the unauthenticated, public capabilities are shared. */
+  function publicCapabilities(base, load) {
+    const cache = root.__falsifyPublicCaps || (root.__falsifyPublicCaps = new Map());
+    const key = String(base).replace(/\/+$/, '');
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = load();
+      cache.set(key, pending);
+      pending.catch(() => { if (cache.get(key) === pending) cache.delete(key); });
+    }
+    return pending;
+  }
+
   function el(doc, tag, props, ...kids) {
     const node = doc.createElement(tag);
     for (const [key, value] of Object.entries(props || {})) {
@@ -219,7 +232,9 @@
     /* ---------- factors ---------- */
     async function loadCaps() {
       try {
-        st.caps = await team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: team.isConnected() });
+        st.caps = await (team.isConnected()
+          ? team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: true })
+          : publicCapabilities(aiBase, () => team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: false })));
         n.capsStatus.textContent = st.caps.enabled === false ? '이 서버에서는 내장 BLUE 실행이 꺼져 있어요.' : '';
       } catch (err) {
         st.caps = null;

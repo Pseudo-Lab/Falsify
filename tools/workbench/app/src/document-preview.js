@@ -7,6 +7,15 @@ const KEEP=' 다운로드한 사본과 해시는 그대로 유효하며, 「같�
 const FAILURE={PasswordException:'암호가 걸린 PDF라 미리보기를 그리지 못했습니다.',InvalidPDFException:'PDF 구조를 읽지 못해 미리보기를 그리지 못했습니다.',timeout:'60초 안에 PDF를 열지 못해 미리보기를 멈췄습니다.'};
 const hex=buffer=>Array.from(new Uint8Array(buffer),x=>x.toString(16).padStart(2,'0')).join('');
 export function defaultImport(){return import('./vendor/pdf.mjs');}
+// One PDF.js worker per worker URL, shared by preview and import so each document does not spawn and boot its own.
+const sharedWorkers=new Map();
+export function sharedWorker(lib,base){if(!lib||typeof lib.PDFWorker!=='function'||!base)return undefined;
+  const workerSrc=new URL('./vendor/pdf.worker.mjs',base).href;let entry=sharedWorkers.get(workerSrc);
+  if(!entry||entry.destroyed){if(lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=workerSrc;entry=new lib.PDFWorker();sharedWorkers.set(workerSrc,entry);}
+  return entry;}
+function loadParams(lib,bytes,base){const worker=sharedWorker(lib,base);
+  if(!worker&&lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',base).href;
+  const params=pdfParams(bytes,base);if(worker)params.worker=worker;return params;}
 // Same local-only options as extraction: data bytes only, vendored cmaps/fonts/wasm, no eval, no font-face injection, no streaming.
 export function pdfParams(bytes,base){const local=p=>new URL('./vendor/'+p,base).href;
   return {data:bytes,isEvalSupported:false,disableAutoFetch:true,disableStream:true,disableRange:true,disableFontFace:true,enableXfa:false,verbosity:0,
@@ -48,9 +57,8 @@ export function createPreview({document:d=globalThis.document,importPdf=defaultI
       if(state!==s)return;s.downloadable=true;nav();
       if(new TextDecoder().decode(bytes.subarray(0,1024)).indexOf('%PDF-')<0){say('PDF 서명이 없어 미리보기를 그리지 않았습니다.'+KEEP,true);return;}
       say('검증된 사본을 이 브라우저에서 여는 중입니다.');const lib=await importPdf();if(state!==s)return;
-      if(lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',d.baseURI).href;
       // PDF.js transfers (detaches) the buffer it is given; these bytes are a fresh read of the File, which itself stays intact for download/BLUE.
-      const task=lib.getDocument(pdfParams(bytes,d.baseURI));s.task=task;
+      const task=lib.getDocument(loadParams(lib,bytes,d.baseURI));s.task=task;
       s.timer=timers.setTimeout(()=>fail(s,{name:'timeout'}),LOAD_MS);
       const doc=await task.promise;if(state!==s||s.stale)return;timers.clearTimeout(s.timer);
       validatePageCount(doc);

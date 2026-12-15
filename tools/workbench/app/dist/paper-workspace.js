@@ -1422,8 +1422,11 @@
         const lib=await preview.defaultImport();
         if(epoch!==mine||settled)return;
         source.lib=lib;
-        if(lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',doc.baseURI).href;
-        const task=lib.getDocument(preview.pdfParams(bytes.slice(),doc.baseURI));
+        const shared=preview.sharedWorker?.(lib,doc.baseURI);
+        if(!shared&&lib.GlobalWorkerOptions)lib.GlobalWorkerOptions.workerSrc=new URL('./vendor/pdf.worker.mjs',doc.baseURI).href;
+        const params=preview.pdfParams(bytes.slice(),doc.baseURI);
+        if(shared)params.worker=shared;
+        const task=lib.getDocument(params);
         loadTask=task;
         const pdf=await task.promise;
         if(epoch!==mine||settled)return;
@@ -1577,6 +1580,7 @@
     }
     function paragraphInspectionReady(api,display){
       if(!api||typeof api.inspectPage!=='function'||!source||display.rotation||editMode!=='text')return false;
+      if(doc.documentElement?.hasAttribute?.('data-w8-workbench'))return false;
       return true;
     }
     function paragraphInspectionLive(mine,seq,display,file,ctl){return epoch===mine&&seq===drawSeq&&pageText===display&&!!source&&source.file===file&&!ctl.signal?.aborted&&editMode==='text';}

@@ -36,3 +36,13 @@ test('source PDF extraction retains page text and reports blank pages', async ()
   assert.deepEqual(result.segments.map(s=>s.label), ['PDF p. 1','PDF p. 3']);
   assert.ok(result.warnings.some(w=>w.includes('텍스트 없는 페이지: 2')));
 });
+
+test('PDF import reuses the preview\'s shared PDF.js worker and leaves it running', async () => {
+  const {sharedWorker} = await import('../src/document-preview.js');
+  const seen = [];
+  globalThis.FalsifyPreview = {sharedWorker: (lib, base) => { const worker = sharedWorker(lib, base); seen.push(worker); return worker; }};
+  try {
+    for (const text of ['First import', 'Second import']) assert.equal((await extract(new File([pdf([text])], 'shared.pdf'))).text, text);
+    assert.equal(seen.length, 2); assert.ok(seen[0]); assert.equal(seen[1], seen[0]); assert.equal(seen[0].destroyed, false);
+  } finally { delete globalThis.FalsifyPreview; seen[0]?.destroy(); }
+});

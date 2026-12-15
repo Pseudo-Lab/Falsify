@@ -646,6 +646,19 @@
     if(caps?.efforts?.includes('high')) return 'high';
     return caps?.efforts?.[0] || '';
   }
+  /* Unauthenticated /v1/ai/capabilities is public and the same for every caller on this page, so the
+     BLUE panel and the DOE view share one request per base. Authenticated calls never use this. */
+  function publicCapabilities(base, load){
+    const cache = root.__falsifyPublicCaps || (root.__falsifyPublicCaps = new Map());
+    const key = String(base).replace(/\/+$/, '');
+    let pending = cache.get(key);
+    if(!pending){
+      pending = load();
+      cache.set(key, pending);
+      pending.catch(() => { if(cache.get(key) === pending) cache.delete(key); });
+    }
+    return pending;
+  }
   function normalizeCapabilities(data){
     if(!isObj(data)) return null;
     const models = Array.isArray(data.models) ? data.models.filter(m => typeof m === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(m)).slice(0, 20) : [];
@@ -1342,7 +1355,9 @@
       st.hostedStatus = '연결 확인 중…';
       render();
       try{
-        const caps = normalizeCapabilities(await jsonCall('/v1/ai/capabilities', { token: currentToken(), timeout: TIMEOUTS.auth }));
+        const token = currentToken();
+        const load = () => jsonCall('/v1/ai/capabilities', { token, timeout: TIMEOUTS.auth });
+        const caps = normalizeCapabilities(await (token ? load() : publicCapabilities(st.apiBase, load)));
         if(!caps?.enabled){
           st.hostedGate = 'disabled';
           st.hostedDisabledMsg = '이 배포에서는 내장 BLUE가 비활성화되어 있습니다.';

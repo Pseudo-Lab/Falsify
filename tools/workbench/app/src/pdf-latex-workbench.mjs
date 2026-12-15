@@ -1,4 +1,4 @@
-import {createReconstructionProject,createReconstructionLineage} from './pdf-latex-baseline.mjs';
+import {createReconstructionLineage} from './pdf-latex-lineage.mjs';
 import {createLatexCompiler} from './latex-compiler-adapter.mjs';
 import {exportLatexProject} from './latex-project.mjs';
 import {hex} from './paragraph-pdf-crypto.mjs';
@@ -80,6 +80,7 @@ export function mountPdfLatexWorkbench(doc=globalThis.document){
         options.fontFiles=await loadReconstructionFonts({fetch:(url,init)=>fetch(new URL(url,base),init),signal});if(!stillCurrent(own))return;
         options.profile=inferTypographyProfile(ownDraft.model,{fonts:{serif:'Liberation Serif'},packages:{needspace:false,luaWidowControl:false}});
       }
+      const {createReconstructionProject}=await import('./latex-mupdf-runtime.mjs');if(!stillCurrent(own))return;
       const nextPrepared=await createReconstructionProject(ownDraft,ownDecisions,options);if(!stillCurrent(own))return;prepared=nextPrepared;status.textContent='공격을 넣기 전 기준본을 만들고 있습니다.';compiler?.dispose();const ownCompiler=createLatexCompiler({assetBase:new URL('latex-compiler-vendor/',base).href});compiler=ownCompiler;const result=await ownCompiler.compile({project:nextPrepared.project,signal});if(!stillCurrent(own))return;const {bytes,sha256}=verifyCompiled(result);
       const comparison=await reader.compare({sourceDocument:ownDraft.evidence.document,reconstructionModel:ownDraft.model,bytes,signal});if(!stillCurrent(own))return;const nextArtifact={...result,pdfBytes:bytes,pdfHash:sha256,comparison};
       const lineage=createReconstructionLineage({project:nextPrepared.project,artifact:nextArtifact,comparison,bindings:nextPrepared.bindings,decisions:ownDecisions});
