@@ -8,7 +8,7 @@
 })(typeof globalThis === 'object' ? globalThis : this, function (root) {
   'use strict';
 
-  const DEFAULT_MODELS = ['claude-sonnet-5-5', 'gemini-4-neon-high'];
+  const DEFAULT_MODELS = ['claude-fable-5-2', 'gemini-4-neon-high'];
   const OPTION_FACTORS = [['twoPass', '2단계 자체 검증'], ['useVisual', '그림·수식 시각 첨부'], ['externalOracle', '외부 오라클']];
   const LEVELS = { off: [false], on: [true], both: [false, true] };
   const LEVEL_LABELS = [['off', 'OFF'], ['on', 'ON'], ['both', '둘 다(A/B)']];
@@ -49,9 +49,12 @@
     if (!text.startsWith('{')) return text;
     try { const parsed = JSON.parse(text); return String(parsed.prompt || parsed.instructions || parsed.text || '').trim(); } catch { return text; }
   }
+  function isGeminiModel(model, caps) {
+    return /^(?:gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
+  }
   function effortFor(model, caps) {
     const efforts = caps.efforts || [];
-    if (/^(?:gemini-|agy(?:-|$))/i.test(model)) return 'high';
+    if (isGeminiModel(model, caps)) return 'high';
     if (efforts.includes(caps.blueDefaultEffort)) return caps.blueDefaultEffort;
     return efforts.includes('high') ? 'high' : efforts[0] || '';
   }
@@ -126,7 +129,7 @@
         { id: 'p0', label: '기본 BLUE (P0 v8.1)', text: presetText('P0'), selected: true, privatePrompt: false },
         { id: 'p2', label: '교차 검증 BLUE (P2 v8.1)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
-      models: new Set(), levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
+      models: new Set(), effortByModel: {}, levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
       consent: false, authMode: '', runner: null, clock: 0, shown: false, destroyed: false,
     };
     const n = {};
@@ -222,6 +225,11 @@
       st.models = new Set([...st.models].filter(m => models.includes(m)));
       if (!st.models.size) st.models = new Set(DEFAULT_MODELS.filter(m => models.includes(m)));
       if (!st.models.size && models.length) st.models.add(models[0]);
+      const efforts = Array.isArray(st.caps.efforts) ? st.caps.efforts : [];
+      st.effortByModel = Object.fromEntries(models.map(model => {
+        const prev = st.effortByModel[model];
+        return [model, isGeminiModel(model, st.caps) ? 'high' : (efforts.includes(prev) ? prev : effortFor(model, st.caps))];
+      }));
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
       n.concurrency.max = cap;
       n.concurrency.value = String(Math.min(positiveInt(n.concurrency.value, 4), cap));
@@ -271,12 +279,32 @@
       n.promptLimit.textContent = limit ? '프롬프트 하나당 서버 한도 ' + limit.toLocaleString('ko-KR') + '자까지 보낼 수 있어요.' : '';
       paintPapers();
     }
+    function effortSelect(model) {
+      const caps = st.caps || {};
+      const efforts = Array.isArray(caps.efforts) ? caps.efforts : [];
+      const gemini = isGeminiModel(model, caps);
+      const opts = gemini ? [el(doc, 'option', { value: 'high', text: 'high (고정)' })]
+        : efforts.map(value => el(doc, 'option', { value, text: value }));
+      const select = el(doc, 'select', {
+        className: 'w8-doe-effort', 'aria-label': model + ' 추론 강도',
+        disabled: gemini || !st.models.has(model) || !efforts.length,
+      }, ...opts);
+      select.value = gemini ? 'high' : (st.effortByModel[model] || effortFor(model, caps));
+      on(select, 'change', () => { st.effortByModel[model] = select.value; paintPreview(); });
+      return select;
+    }
+    function modelRow(model) {
+      const select = effortSelect(model);
+      const box = checkbox(model, st.models.has(model), checked => {
+        if (checked) st.models.add(model); else st.models.delete(model);
+        select.disabled = isGeminiModel(model, st.caps) || !checked || !(st.caps?.efforts?.length);
+        paintPreview();
+      });
+      return el(doc, 'div', { className: 'w8-doe-model' }, box, select);
+    }
     function paintModels() {
       const models = Array.isArray(st.caps?.models) ? st.caps.models : [];
-      n.models.replaceChildren(...models.map(model => checkbox(model, st.models.has(model), checked => {
-        if (checked) st.models.add(model); else st.models.delete(model);
-        paintPreview();
-      })));
+      n.models.replaceChildren(...models.map(modelRow));
     }
     function factorSelect(key, label) {
       const select = el(doc, 'select', { 'aria-label': label }, ...LEVEL_LABELS.map(([value, text]) => el(doc, 'option', { value, text })));
@@ -295,7 +323,7 @@
         useVisualLevels: LEVELS[st.levels.useVisual],
         externalOracleLevels: LEVELS[st.levels.externalOracle],
         repeats: positiveInt(n.repeats.value, 1),
-        effortByModel: Object.fromEntries([...st.models].map(model => [model, effortFor(model, caps)])),
+        effortByModel: Object.fromEntries([...st.models].map(model => [model, st.effortByModel[model] || effortFor(model, caps)])),
       };
     }
     function paintPreview() {
@@ -367,7 +395,8 @@
     function runRow(run) {
       const m = run.metrics || {};
       const regrade = run.gradeState === 'error' ? button('재채점', () => st.runner.retryGrade(run.runKey)) : null;
-      const values = [run.seq, run.paperLabel, run.model, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m.weightedRecall), pct(m.effectivePrecision), num(m.U_count), secs(run.durationSec)];
+      const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
+      const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m.weightedRecall), pct(m.effectivePrecision), num(m.U_count), secs(run.durationSec)];
       return el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade));
     }
     function paintProgress(runs, counts) {
@@ -465,7 +494,7 @@
       n.notes = el(doc, 'ul', { className: 'w8-doe-notes' });
       n.limits = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-limits' });
       return section('2 · DOE 요인 매트릭스', n.capsStatus,
-        el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: '모델' }), n.models),
+        el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: '모델 및 추론 강도 (effort)' }), n.models),
         fieldset('프롬프트', n.builtinPrompts, n.teamPrompts, n.promptMore, n.promptStatus, n.customPrompts,
           button('+ 사용자 프롬프트 추가', addCustomPrompt, { id: 'w8-doe-add-prompt' }), n.promptLimit),
         fieldset('실행 옵션', ...OPTION_FACTORS.map(([key, label]) => factorSelect(key, label)), n.oracle),

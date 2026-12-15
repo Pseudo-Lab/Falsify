@@ -30,6 +30,11 @@
 .w8-doe-checks:empty { display: none; }
 .w8-doe-check { display: inline-flex; align-items: flex-start; gap: 8px; min-height: 32px; font-size: 14px; line-height: 1.45; color: var(--ev-ink); cursor: pointer; }
 .w8-doe-check input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--ev-ink); }
+.w8-doe-model { display: inline-flex; align-items: center; gap: 8px; padding: 4px 8px 4px 10px; border: 1px solid var(--ev-hair); border-radius: 8px; background: var(--ev-ground); }
+.w8-doe-model .w8-doe-check { min-height: 28px; align-items: center; }
+.w8-doe-model .w8-doe-check input { margin: 0; }
+.w8-doe-effort { min-height: 28px; padding: 2px 8px; border: 1px solid var(--ev-line); border-radius: 6px; background: var(--ev-card); font-family: var(--ev-mono); font-size: 12px; color: var(--ev-ink); }
+.w8-doe-effort:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .w8-doe-customs { display: grid; gap: 10px; }
 .w8-doe-customs:empty { display: none; }
