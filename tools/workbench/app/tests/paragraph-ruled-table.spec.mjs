@@ -18,3 +18,12 @@ test('table cells bind only matching source bytes and supported page geometry',(
  bindSourceTables(e,bytes,{sha:hex(bytes),unavailable:true});assert.equal(sourceTableCells(e),null);
  bindSourceTables(e,new Uint8Array([1,2,4]),proof);assert.equal(sourceTableCells(e),null);
 });
+test('a caller digest replaces rehashing and a null provenance unbinds',()=>{
+ const bytes=new Uint8Array([1,2,3]), proof={sha:hex(bytes),pages:[{width:200,height:300,rotation:0}],cells:[{pageIndex:0,bbox:[10,20,30,40]}]};
+ const e={page:1,doc:1,pageIndex:0,pageWidth:200,pageHeight:300,pageT:[1,0,0,1,0,0],M:{_FPDFPage_GetRotation:()=>0,_FPDF_GetPageCount:()=>1}};
+ bindSourceTables(e,bytes,proof,proof.sha);assert.deepEqual(sourceTableCells(e),[{l:10,r:30,b:260,t:280}]);
+ bindSourceTables(e,null,null);assert.equal(sourceTableCells(e),null);
+ bindSourceTables(e,bytes,proof,'0'.repeat(64));assert.equal(sourceTableCells(e),null,'a digest for other bytes never binds');
+ bindSourceTables(e,bytes,proof);assert.notEqual(sourceTableCells(e),null);
+ bindSourceTables(e,bytes,null,proof.sha);assert.equal(sourceTableCells(e),null);
+});

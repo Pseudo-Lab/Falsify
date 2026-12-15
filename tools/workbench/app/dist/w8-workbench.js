@@ -147,7 +147,7 @@
   function mountLivePreview(paper, status) {
     const PENDING = '미리보기 반영 중…';
     let seq = 0, timer = 0, renderTask = null;
-    let cached = {sha: '', task: null, promise: null};
+    let cached = {sha: '', key: '', task: null, promise: null};
     const stagePage = () => byId('paper-before-stage')?.querySelector('.paper-page') || null;
     const clearNote = () => { if (status.textContent === PENDING) status.textContent = ''; };
     function clearCanvas() {
@@ -160,14 +160,14 @@
     }
     function dropDoc() {
       const task = cached.task;
-      cached = {sha: '', task: null, promise: null};
+      cached = {sha: '', key: '', task: null, promise: null};
       if (task) Promise.resolve().then(() => task.destroy()).catch(() => {});
     }
     function openDoc(art) {
       if (cached.sha === art.sha256 && cached.promise) return cached.promise;
       dropDoc();
       const preview = window.FalsifyPreview;
-      const entry = {sha: art.sha256, task: null, promise: null};
+      const entry = {sha: art.sha256, key: '', task: null, promise: null};
       entry.promise = (async () => {
         try {
           const [lib, buf] = await Promise.all([preview.defaultImport(), art.file.arrayBuffer()]);
@@ -180,7 +180,7 @@
           if (cached !== entry) { Promise.resolve().then(() => entry.task.destroy()).catch(() => {}); return null; }
           return doc;
         } catch (err) {
-          if (cached === entry) cached = {sha: '', task: null, promise: null};
+          if (cached === entry) cached = {sha: '', key: '', task: null, promise: null};
           throw err;
         }
       })();
@@ -227,11 +227,13 @@
     async function paint(token) {
       const st = targetState();
       if (!st) return;
-      if (st.artifact?.sha256 !== cached.sha && !status.textContent) status.textContent = PENDING;
+      const key = st.sourceSha256 + ':' + st.revision;
+      if (cached.key !== key && !status.textContent) status.textContent = PENDING;
       try {
-        const art = await paper.artifact();
+        const art = await paper.previewArtifact();
         if (token !== seq) return;
         const doc = await openDoc(art);
+        if (token === seq && doc) cached.key = key;
         if (token === seq && doc) await renderPage(doc, st.page, token);
         if (token === seq) clearNote();
       } catch (err) {
@@ -251,6 +253,48 @@
     };
   }
 
+  /* Opening the edit popover or sheet starts the PDF engines and fetches their worker scripts and WASM,
+     so the first committed edit does not wait for a cold start. */
+  function mountEditWarmup(paper) {
+    let prefetchedInline = false, prefetchedPara = false, popBaseLen = 0;
+    const isHttp = () => location.protocol === 'http:' || location.protocol === 'https:';
+    const prefetch = urls => { if (!isHttp()) return; for (const u of urls) if (u) fetch(u, {credentials: 'same-origin'}).catch(() => {}); };
+    const sibling = (scriptName, file) => {
+      const s = document.querySelector('script[src*="' + scriptName + '"]')?.src;
+      if (!s) return '';
+      const u = new URL('./' + file, s);
+      u.search = new URL(s).search;
+      return u.href;
+    };
+    const vendor = file => new URL('./browser-pdf-vendor/' + file, document.baseURI).href;
+    function warmInline() {
+      paper.warm('inline');
+      if (prefetchedInline) return;
+      prefetchedInline = true;
+      prefetch([sibling('blind-pdf.js', 'blind-pdf.mjs'), sibling('browser-pdf.js', 'browser-pdf.mjs'),
+        vendor('mupdf.js'), vendor('mupdf-wasm.js'), vendor('mupdf-wasm.wasm')]);
+    }
+    function warmPara() {
+      paper.warm('paragraph');
+      if (prefetchedPara) return;
+      prefetchedPara = true;
+      prefetch([sibling('paragraph-pdf.js', 'paragraph-pdf-worker.mjs')]);
+    }
+    document.addEventListener('focusin', event => {
+      const t = event.target;
+      const inPop = t.id === 'booth-pe-input';
+      const inSheet = t.tagName === 'TEXTAREA' && !!t.closest('#booth-pe-sheet');
+      if ((!inPop && !inSheet) || !paper.state().ready) return;
+      if (inPop) popBaseLen = t.value.length;
+      warmInline();
+      if (inSheet) warmPara();
+    });
+    document.addEventListener('input', event => {
+      const t = event.target;
+      if (t.id === 'booth-pe-input' && t.value.length > Math.ceil(popBaseLen * 1.25)) warmPara();
+    });
+  }
+
   function start() {
     const paper = window.FalsifyW8Paper;
     const archive = mountArchive(paper);
@@ -261,6 +305,7 @@
     const editor = byId('booth-step-edit');
     const review = byId('w8-review');
     const livePreview = mountLivePreview(paper, status);
+    mountEditWarmup(paper);
     const blueReader = window.FalsifyBlueReader?.mount(document, review, byId('w8-review-main')) || null;
     const blue = window.FalsifyW8Blue;
     const paperSync = window.FalsifyW8PaperSync?.mount({
@@ -437,8 +482,10 @@
       if (reason === 'edit') {
         archive.edited();
         paperSync?.edited();
-        livePreview.schedule(120, true);
-      } else if (reason === 'ready' || reason === 'page') {
+        livePreview.schedule(0, true);
+      } else if (reason === 'loading' || reason === 'source' || reason === 'clear') {
+        livePreview.reset();
+      } else if (reason === 'ready' || reason === 'page' || reason === 'resumed') {
         livePreview.schedule(0, !paper.state().hasEdits);
       }
       byId('w8-download').textContent = paper.state().hasEdits ? '수정본 PDF 다운로드' : 'PDF 다운로드';

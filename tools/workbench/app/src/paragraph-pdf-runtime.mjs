@@ -48,10 +48,12 @@ async function initialize() {
   }
   const compiled = await WebAssembly.compile(wasm);
   const {default: createModule} = await import(/* @vite-ignore */ asset('editcore.js').href);
-  const engineFactory = async (bytes, fontSnapshot = null) => {
+  const freeModules = [];
+  const createSlot = async () => {
+    let aborted = false;
     // editcore.js has no async failure path for instantiateWasm; reject here so a failed instantiation cannot hang.
     const M = await new Promise((resolve, reject) => {
-      createModule({instantiateWasm(info, receive) {
+      createModule({onAbort() { aborted = true; }, instantiateWasm(info, receive) {
         WebAssembly.instantiate(compiled, info).then(instance => receive(instance, compiled), reject);
         return {};
       }, print() {}, printErr() {}}).then(resolve, reject);
@@ -61,10 +63,45 @@ async function initialize() {
     M.HEAPU32[cfg >> 2] = 2;
     M._FPDF_InitLibraryWithConfig(cfg);
     M._free(cfg);
-    const engine = new PdfEngine(M, fontSnapshot);
+    return {M, isAborted: () => aborted};
+  };
+  const engineFactory = async (bytes, fontSnapshot = null) => {
+    const slot = freeModules.pop() || await createSlot();
+    const engine = wrapPooledEngine(new PdfEngine(slot.M, fontSnapshot), slot, freeModules);
     try { if (bytes) engine.open(new Uint8Array(bytes)); }
     catch (error) { engine.close(); throw error; }
     return engine;
   };
   return {engineFactory, info: RUNTIME};
+}
+
+// Up to two idle WASM modules are reused. Each engine is a fresh PdfEngine, and its
+// module returns to the pool only after a clean close with its per-engine allocations freed.
+export function wrapPooledEngine(engine, slot, freeModules) {
+  const {M} = slot, origOpen = engine.open.bind(engine), origClose = engine.close.bind(engine);
+  let inOpen = false, released = false, poisoned = false;
+  engine.open = (...args) => {
+    inOpen = true;
+    try { return origOpen(...args); }
+    catch (error) { poisoned = true; throw error; }
+    finally { inOpen = false; }
+  };
+  engine.close = () => {
+    // PdfEngine.open() closes the previous document itself; that close keeps the module.
+    if (!inOpen && released) return;
+    let closeErr;
+    try { origClose(); } catch (err) { poisoned = true; closeErr = err; }
+    if (!inOpen) {
+      released = true;
+      if (!slot.isAborted()) {
+        try {
+          if (engine._providerPtr) { M.removeFunction(engine._providerPtr); engine._providerPtr = 0; }
+          if (engine._boundsScratch) { M._free(engine._boundsScratch); engine._boundsScratch = 0; }
+        } catch { poisoned = true; }
+        if (!poisoned && freeModules.length < 2) freeModules.push(slot);
+      }
+    }
+    if (closeErr) throw closeErr;
+  };
+  return engine;
 }

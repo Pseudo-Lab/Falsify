@@ -325,7 +325,7 @@ export function missingExtGStates(bytes, mupdf) {
   } finally { doc.destroy(); }
 }
 
-function documentText(bytes, mupdf) {
+export function documentText(bytes, mupdf) {
   const doc = mupdf.Document.openDocument(bytes, 'application/pdf');
   try {
     const parts = [];
@@ -457,10 +457,10 @@ export function lostWords(beforeText, afterText, edits) {
   return lost;
 }
 
-export function assessFigureText(source, output, edits, mupdf) {
+export function assessFigureText(source, output, edits, mupdf, sourceText) {
   const missing = missingExtGStates(output, mupdf);
   if (missing.length) return {missing};
-  const lost = lostWords(documentText(source, mupdf), documentText(output, mupdf), edits);
+  const lost = lostWords(typeof sourceText === 'string' ? sourceText : documentText(source, mupdf), documentText(output, mupdf), edits);
   if (lost.length) return {lost};
   return null;
 }

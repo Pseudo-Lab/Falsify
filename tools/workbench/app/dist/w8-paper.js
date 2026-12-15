@@ -466,6 +466,10 @@
     let revision = 0;
     let cachedArtifact = null;
     let inFlight = null;
+    let cleanCache = null;
+    let inlineCache = null;
+    let cachedPreview = null;
+    let inFlightPreview = null;
     let activeResume = null;
     let draftTimer = null;
     let unsubBoothEdits = null;
@@ -901,10 +905,16 @@
       return persistDraft({writeSource: false});
     }
 
+    function clearPreviewCache() {
+      cachedPreview = null;
+      inFlightPreview = null;
+    }
+
     function onCommittedEditsChanged(reason) {
       if (!activeSourceInfo()) return;
       revision += 1;
       cachedArtifact = null;
+      clearPreviewCache();
       schedulePersist(false);
       emitChange(reason || 'edit');
     }
@@ -1069,6 +1079,9 @@
       ready = false;
       cachedArtifact = null;
       inFlight = null;
+      cleanCache = null;
+      inlineCache = null;
+      clearPreviewCache();
       paragraphPdfApi()?.dispose?.();
       if (!options.preserveEdits) { clearBoothStore(); revision = 0; }
       activeFile = loadFile;
@@ -1115,11 +1128,7 @@
       return state();
     }
 
-    async function prepareCleanSource(file, sourceSha256, signal) {
-      const blind = blindPdfApi();
-      if (!blind || typeof blind.prepare !== 'function') throw makeError('blind_unavailable');
-      const clean = await blind.prepare({file, signal});
-      if (signal && signal.aborted) throw makeError('aborted');
+    async function verifiedCleanBytes(clean) {
       if (!clean || !clean.file || !HEX64.test(clean.sha256 || '')) {
         throw makeError('blind_unavailable', '블라인드 PDF 결과를 확인하지 못했습니다.');
       }
@@ -1127,7 +1136,24 @@
       if (!cleanBytes || !hasPdfMagic(cleanBytes) || await sha256Hex(cleanBytes) !== clean.sha256) {
         throw makeError('blind_unavailable', '블라인드 PDF 검증에 실패했습니다.');
       }
-      return {
+      return cleanBytes;
+    }
+
+    /* A late finish for an older source must not overwrite the cache of the source opened since. */
+    function storeCleanCache(startEpoch, sha256, entry) {
+      if (!disposed && sourceEpoch === startEpoch) cleanCache = {sha256, entry};
+      return entry;
+    }
+
+    async function prepareCleanSource(file, sourceSha256, signal) {
+      if (cleanCache && cleanCache.sha256 === sourceSha256) return cleanCache.entry;
+      const startEpoch = sourceEpoch;
+      const blind = blindPdfApi();
+      if (!blind || typeof blind.prepare !== 'function') throw makeError('blind_unavailable');
+      const clean = await blind.prepare({file, signal});
+      if (signal && signal.aborted) throw makeError('aborted');
+      const cleanBytes = await verifiedCleanBytes(clean);
+      return storeCleanCache(startEpoch, sourceSha256, {
         bytes: cleanBytes,
         file: clean.file,
         sha256: clean.sha256,
@@ -1139,7 +1165,16 @@
           removed: Array.isArray(clean.removed) ? cloneSafe(clean.removed) || [] : [],
           verification: clean.verification ? cloneSafe(clean.verification) : null,
         },
-      };
+      });
+    }
+
+    /* Starts the engines an edit will need, and the blind clean copy of the open source, so the first
+       preview or download does not wait for their cold start. */
+    function warm(kind) {
+      browserPdfApi()?.warm?.();
+      const src = activeSourceInfo();
+      if (src && cleanCache?.sha256 !== src.fileHash) void prepareCleanSource(src.file, src.fileHash).catch(() => {});
+      if (kind === 'paragraph') paragraphPdfApi()?.warm?.();
     }
 
     async function tryWorkspaceCachedOutput(revisionAt) {
@@ -1182,14 +1217,24 @@
     }
 
     /* Inline edits go through rewrite(strictFit); the ones that overflow their line join the paragraph
-       edits, which FalsifyParagraphPdf reflows on top of the inline result. */
-    async function rewriteInlineEdits(pdfApi, bytes, inline, paragraphs, startEpoch, signal) {
+       edits, which FalsifyParagraphPdf reflows on top of the inline result. Reusing identical (clean,
+       inline) bytes avoids MuPDF per-save /ID changes that would bust paragraph-pdf's LRU caches. */
+    function cachedInlineBytes(startEpoch, key) {
+      return inlineCache && inlineCache.epoch === startEpoch && inlineCache.key === key ? inlineCache.bytes : null;
+    }
+
+    async function rewriteInlineEdits(pdfApi, clean, inline, paragraphs, startEpoch, signal) {
       let pending = inline;
       while (pending.length) {
+        const key = clean.sha256 + ':' + JSON.stringify(pending.map(normBoothEdit));
+        const hit = cachedInlineBytes(startEpoch, key);
+        if (hit) return {bytes: hit, applied: pending};
         try {
-          const out = await pdfApi.rewrite(bytes, cloneSafe(pending) || [], {strictFit: true});
+          const out = await pdfApi.rewrite(clean.bytes, cloneSafe(pending) || [], {strictFit: true});
           ensureBuildLive(startEpoch, signal);
-          return {bytes: out instanceof Uint8Array ? out : new Uint8Array(out || 0), applied: pending};
+          const rewritten = out instanceof Uint8Array ? out : new Uint8Array(out || 0);
+          inlineCache = {epoch: startEpoch, key, bytes: rewritten};
+          return {bytes: rewritten, applied: pending};
         } catch (err) {
           const overflows = err && err.code === 'edit_overflow' && err.details && err.details.overflows;
           if (!Array.isArray(overflows)) throw err;
@@ -1200,13 +1245,15 @@
           pending = pending.filter(e => !moved.includes(e));
         }
       }
-      return {bytes, applied: []};
+      return {bytes: clean.bytes, applied: []};
     }
 
-    async function reflowParagraphs(paraApi, bytes, name, edits, signal) {
+    async function reflowParagraphs(paraApi, bytes, name, edits, signal, preview) {
       let res;
       try {
-        res = await paraApi.prepare({file: makePdfFile(bytes, name), fileHash: await sha256Hex(bytes), edits, signal});
+        const req = {file: makePdfFile(bytes, name), fileHash: await sha256Hex(bytes), edits, signal};
+        if (preview === true) req.preview = true;
+        res = await paraApi.prepare(req);
       } catch (err) {
         if (err && (err.code === 'aborted' || err.code === 'source_changed')) throw err;
         throw makeError('edit_reflow_failed');
@@ -1215,24 +1262,25 @@
       return res && res.file ? readBytes(res.file) : null;
     }
 
-    async function rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal) {
+    async function rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal, preview) {
       const paragraphs = boothEdits.filter(e => e.source === 'paragraph').map(paragraphFromBooth);
       const inline = boothEdits.filter(e => e.source !== 'paragraph');
-      const done = await rewriteInlineEdits(pdfApi, clean.bytes, inline, paragraphs, startEpoch, signal);
-      if (!paragraphs.length) return done.bytes;
+      const done = await rewriteInlineEdits(pdfApi, clean, inline, paragraphs, startEpoch, signal);
+      if (!paragraphs.length) return {bytes: done.bytes, usedPara: false};
       const edits = paragraphs.map(p => toParaEdit(followInlineEdits(p, done.applied)));
-      const out = await reflowParagraphs(paraApi, done.bytes, clean.file.name || 'document.pdf', edits, signal);
+      const out = await reflowParagraphs(paraApi, done.bytes, clean.file.name || 'document.pdf', edits, signal, preview);
       ensureBuildLive(startEpoch, signal);
-      return out;
+      return {bytes: out, usedPara: true};
     }
 
-    async function rewriteBoothEdits(clean, boothEdits, startEpoch, signal) {
+    async function rewriteBoothEdits(clean, boothEdits, startEpoch, signal, preview) {
       const pdfApi = browserPdfApi();
       if (!pdfApi || typeof pdfApi.rewrite !== 'function') throw makeError('engine_unavailable');
       const paraApi = paragraphPdfApi();
       let bytes;
+      let usedPara = false;
       if (paraApi && typeof paraApi.prepare === 'function') {
-        bytes = await rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal);
+        ({bytes, usedPara} = await rewriteMixedEdits(pdfApi, paraApi, clean, boothEdits, startEpoch, signal, preview));
       } else {
         const rewritten = await pdfApi.rewrite(clean.bytes, cloneSafe(boothEdits) || []);
         ensureBuildLive(startEpoch, signal);
@@ -1241,17 +1289,17 @@
       if (!hasPdfMagic(bytes)) throw makeError('engine_unavailable');
       const hash = await sha256Hex(bytes);
       if (hash === clean.sha256) throw makeError('pdf_unchanged');
-      return {bytes, sha256: hash, edited: true};
+      return {bytes, sha256: hash, edited: true, usedPara: !!usedPara};
     }
 
-    async function produceArtifactBytes(snap, clean, startEpoch, signal) {
-      if (snap.boothEdits.length > 0) return rewriteBoothEdits(clean, snap.boothEdits, startEpoch, signal);
+    async function produceArtifactBytes(snap, clean, startEpoch, signal, preview) {
+      if (snap.boothEdits.length > 0) return rewriteBoothEdits(clean, snap.boothEdits, startEpoch, signal, preview);
       if (snap.wsEdits.length > 0) {
         const wsOut = await exportWorkspaceEdits(clean, snap.wsEdits, snap.revision, signal);
         ensureBuildLive(startEpoch, signal);
-        return {bytes: wsOut.bytes, sha256: wsOut.sha256, edited: true};
+        return {bytes: wsOut.bytes, sha256: wsOut.sha256, edited: true, usedPara: false};
       }
-      return {bytes: clean.bytes, sha256: clean.sha256, edited: false};
+      return {bytes: clean.bytes, sha256: clean.sha256, edited: false, usedPara: false};
     }
 
     function specStillCurrent(startEpoch, specKey) {
@@ -1288,6 +1336,7 @@
       const snap = currentSpecState();
       if (!snap) throw makeError('no_source');
       if (matchesCachedArtifact(snap.src, snap.specKey)) return formatArtifact(cachedArtifact, snap.revision);
+      if (canPromotePreview(snap)) return commitArtifact(snap, cleanCache.entry, cachedPreview.built, startEpoch, snap.revision);
 
       const persisted = await restorePersistedArtifact(snap);
       ensureBuildLive(startEpoch, signal);
@@ -1298,6 +1347,7 @@
         return formatArtifact(persisted, cur.revision);
       }
 
+      browserPdfApi()?.warm?.();
       const clean = await prepareCleanSource(snap.src.file, snap.src.fileHash, signal);
       ensureBuildLive(startEpoch, signal);
       if (!specStillCurrent(startEpoch, snap.specKey)) return null;
@@ -1348,6 +1398,84 @@
       const latest = currentSpecState();
       if (latest && latest.specKey !== res.editSignature) return artifact(options);
       return res;
+    }
+
+    function matchesPreview(snap) {
+      return !!(cachedPreview
+        && cachedPreview.sourceEpoch === snap.sourceEpoch
+        && cachedPreview.sourceSha256 === snap.src.fileHash
+        && cachedPreview.specKey === snap.specKey);
+    }
+
+    /* A preview built from the blind clean source without paragraph reflow has the exact bytes a full
+       build would produce, so artifact() commits it instead of rewriting again. */
+    function canPromotePreview(snap) {
+      return matchesPreview(snap) && cachedPreview.isClean && cachedPreview.isBoothInline
+        && cleanCache?.sha256 === snap.src.fileHash;
+    }
+
+    async function previewSource(snap) {
+      if (cleanCache?.sha256 === snap.src.fileHash) return {clean: cleanCache.entry, isClean: true};
+      warm('inline');
+      const rawBytes = await readBytes(snap.src.file);
+      return {clean: {bytes: rawBytes, file: snap.src.file, sha256: snap.src.fileHash, changed: false, blinding: null}, isClean: false};
+    }
+
+    async function buildPreview(snap) {
+      const startEpoch = snap.sourceEpoch;
+      const {clean, isClean} = await previewSource(snap);
+      ensureBuildLive(startEpoch, null);
+      const built = await produceArtifactBytes(snap, clean, startEpoch, null, true);
+      ensureBuildLive(startEpoch, null);
+      const after = specStillCurrent(startEpoch, snap.specKey);
+      if (!after) return null;
+      cachedPreview = {
+        sourceEpoch: startEpoch,
+        sourceSha256: snap.src.fileHash,
+        specKey: snap.specKey,
+        isClean,
+        isBoothInline: snap.boothEdits.length > 0 && built.usedPara === false,
+        built,
+        result: Object.freeze({
+          file: makePdfFile(built.bytes, outputFileName(snap.src.name, true)),
+          sha256: built.sha256,
+          revision: after.revision,
+          sourceSha256: snap.src.fileHash,
+          editSignature: snap.specKey,
+          preview: true,
+        }),
+      };
+      return cachedPreview.result;
+    }
+
+    async function startPreview(snap) {
+      const token = {epoch: snap.sourceEpoch, specKey: snap.specKey, promise: buildPreview(snap)};
+      inFlightPreview = token;
+      try {
+        return (await token.promise) || previewArtifact();
+      } finally {
+        if (inFlightPreview === token) inFlightPreview = null;
+      }
+    }
+
+    async function joinPreview(token, snap) {
+      const res = await token.promise;
+      return res && specStillCurrent(snap.sourceEpoch, snap.specKey) ? res : previewArtifact();
+    }
+
+    /* Bytes for the on-page live preview only: never cached as the artifact, persisted or announced.
+       Without a blind clean copy yet it rewrites the raw source, and paragraph reflow runs in preview mode. */
+    async function previewArtifact() {
+      if (activeResume) { try { await activeResume; } catch {} }
+      const snap = currentSpecState();
+      if (!snap) throw makeError('no_source');
+      if (snap.boothEdits.length === 0) return artifact();
+      if (matchesCachedArtifact(snap.src, snap.specKey)) return formatArtifact(cachedArtifact, snap.revision);
+      if (inFlight && inFlight.epoch === snap.sourceEpoch) return artifact();
+      if (matchesPreview(snap)) return cachedPreview.result;
+      const pending = inFlightPreview;
+      if (pending && pending.epoch === snap.sourceEpoch && pending.specKey === snap.specKey) return joinPreview(pending, snap);
+      return startPreview(snap);
     }
 
     function acquireArtifactPromise(startEpoch, signal) {
@@ -1471,6 +1599,7 @@
       }
       revision = Math.max(revision, record.revision || 0);
       cachedArtifact = null;
+      clearPreviewCache();
     }
 
     async function runResume(options) {
@@ -1556,6 +1685,9 @@
       revision = 0;
       cachedArtifact = null;
       inFlight = null;
+      cleanCache = null;
+      inlineCache = null;
+      clearPreviewCache();
       activeHash = nextHash;
       activeName = sanitizeName(name);
       activePage = 1;
@@ -1617,6 +1749,9 @@
       revision = 0;
       cachedArtifact = null;
       inFlight = null;
+      cleanCache = null;
+      inlineCache = null;
+      clearPreviewCache();
       clearBoothStore();
       emitChange('clear');
     }
@@ -1665,6 +1800,9 @@
       for (const off of listeners.splice(0)) off();
       if (blobStore) blobStore.dispose();
       paragraphPdfApi()?.dispose?.();
+      cleanCache = null;
+      inlineCache = null;
+      clearPreviewCache();
     }
 
     attachListeners();
@@ -1672,6 +1810,8 @@
     return Object.freeze({
       open,
       artifact,
+      previewArtifact,
+      warm,
       download,
       state,
       recent,

@@ -3,6 +3,7 @@
   'use strict';
   var current = typeof document !== 'undefined' && document.currentScript && document.currentScript.src;
   var nextId = 1, idleWorker = null, idleTimer = null, IDLE_TIMEOUT_MS = 60000;
+  var warmingWorker = null, warming = null, settleWarm = null;
   function failure(code, message) { return Object.assign(new Error(message), {name: 'ParagraphPdfError', code: code}); }
   function validateBytes(bytes) {
     if (!bytes || !bytes.length || bytes.length > 25 * 1024 * 1024) throw failure('invalid', 'A PDF within the 25 MiB size limit is required.');
@@ -10,15 +11,32 @@
   function clearIdleTimer() {
     if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
   }
-  // Terminates only the parked worker; in-flight requests keep their own.
+  function workerUrl() {
+    var url = new URL('./paragraph-pdf-worker.mjs', current);
+    url.search = new URL(current).search;
+    return url;
+  }
+  function settleWarming(value) {
+    var settle = settleWarm;
+    warmingWorker = warming = settleWarm = null;
+    if (settle) settle(value);
+  }
+  function stopWarming(w) {
+    w.onmessage = null; w.onerror = null; w.terminate();
+    settleWarming(false);
+  }
+  // Terminates only the parked and warming workers; in-flight requests keep their own.
   function dispose() {
     clearIdleTimer();
+    if (warmingWorker) stopWarming(warmingWorker);
     if (!idleWorker) return;
     var w = idleWorker;
     idleWorker = null;
     w.onmessage = null; w.onerror = null; w.terminate();
   }
   function acquire(url) {
+    // A warming worker is adopted; run() replaces its handlers and ignores the late warm reply by id.
+    if (warmingWorker) { var adopted = warmingWorker; settleWarming(true); return adopted; }
     if (!idleWorker) return new Worker(url, {type: 'module'});
     clearIdleTimer();
     var w = idleWorker;
@@ -59,10 +77,8 @@
           : file && typeof file.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : null;
         if (settled) return;
         validateBytes(bytes);
-        var url = new URL('./paragraph-pdf-worker.mjs', current);
-        url.search = new URL(current).search;
         // A request owns its worker while it runs. Aborting one PDF cannot cancel another.
-        worker = acquire(url);
+        worker = acquire(workerUrl());
         worker.onerror = function() { finish(failure('engine', 'Paragraph PDF worker failed.')); };
         worker.onmessage = function(event) {
           var data = event.data || {};
@@ -71,16 +87,43 @@
           if (operation === 'prepare') data.result.file = new File([data.bytes], data.name, {type: 'application/pdf'});
           finish(null, data.result, true);
         };
-        worker.postMessage({id: id, operation: operation, name: file.name || 'document.pdf', bytes: bytes.buffer,
-          edits: request.edits, pageIndex: request.pageIndex, fileHash: request.fileHash || '', fontSnapshot: fontSnapshot}, [bytes.buffer]);
+        var message = {id: id, operation: operation, name: file.name || 'document.pdf', bytes: bytes.buffer,
+          edits: request.edits, pageIndex: request.pageIndex, fileHash: request.fileHash || '', fontSnapshot: fontSnapshot};
+        if (request.preview === true) message.preview = true;
+        worker.postMessage(message, [bytes.buffer]);
       }).catch(function(error) { finish(error); });
     });
+  }
+  // Starts the worker and loads the runtime before the first request; resolves true once a warm worker is available.
+  function warm() {
+    if (idleWorker) return Promise.resolve(true);
+    if (warming) return warming;
+    var w, id = nextId++;
+    try {
+      w = new Worker(workerUrl(), {type: 'module'});
+      w.postMessage({id: id, operation: 'warm'});
+    } catch (error) {
+      if (w) w.terminate();
+      return Promise.resolve(false);
+    }
+    warmingWorker = w;
+    warming = new Promise(function(resolve) { settleWarm = resolve; });
+    w.onmessage = function(event) {
+      var data = event.data || {};
+      if (data.id !== id) return;
+      if (data.ok !== true) { stopWarming(w); return; }
+      settleWarming(true);
+      release(w);
+    };
+    w.onerror = function() { stopWarming(w); };
+    return warming;
   }
   root.FalsifyParagraphPdf = {
     COORDINATE_SPACE: 'top-left-page',
     COORDINATES: {space: 'top-left-page', origin: 'top-left', yAxis: 'down', unit: 'pt'},
     inspectPage: function(request) { return run('inspectPage', request); },
     prepare: function(request) { return run('prepare', request); },
+    warm: warm,
     dispose: dispose,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

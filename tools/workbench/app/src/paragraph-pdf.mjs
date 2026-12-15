@@ -6,15 +6,28 @@ import {hex} from './paragraph-pdf-crypto.mjs';
 import {createAnnotationTransport} from './document-flow-annotations.mjs';
 import {parseFont} from './browser-fonts.mjs';
 import {deriveSourceTables, bindSourceTables} from './paragraph-source-tables.mjs';
+import * as vendorQuality from './paragraph-vendor/quality.mjs';
 import {trySourceMarkerEdits} from './paragraph-pdf-marker-path.mjs';
 import {scanTextShows} from './paragraph-pdf-content-operators.mjs';
-import {FIGURE_TEXT_REFUSAL, assessFigureText, formStreamsHoldEdits, promoteFormResources} from './paragraph-pdf-figure-resources.mjs';
+import {FIGURE_TEXT_REFUSAL, assessFigureText, documentText, formStreamsHoldEdits, promoteFormResources} from './paragraph-pdf-figure-resources.mjs';
 
 export const COORDINATE_SPACE = 'top-left-page';
 export const LIMITS = Object.freeze({maxFileBytes: 25 * 1024 * 1024});
 export class ParagraphPdfError extends Error {
   constructor(code, message, details = {}) { super(message); this.name = 'ParagraphPdfError'; this.code = code; this.details = details; }
 }
+// Small per-worker caches keyed by SHA-256 of the exact bytes they were derived from.
+function lru(max) {
+  const map = new Map();
+  return {
+    get(key) { const value = map.get(key); if (value !== undefined) { map.delete(key); map.set(key, value); } return value; },
+    set(key, value) { map.delete(key); map.set(key, value); if (map.size > max) map.delete(map.keys().next().value); return value; },
+  };
+}
+const tableCache = lru(2), annotCache = lru(2), wrapCache = lru(4), figureTextCache = lru(2);
+// Preview skips only the saved-file self-check; editing and link transport still run.
+const PREVIEW_QUALITY = Object.freeze({...vendorQuality,
+  inspectSavedPdf: async () => ({ok: true, independent: false, method: 'preview-skipped', failures: [], warnings: [], pages: []})});
 function checkAbort(signal) {
   if (signal?.aborted) throw new ParagraphPdfError('aborted', 'PDF editing cancelled.');
 }
@@ -124,7 +137,9 @@ function lazyAnnotationAdapter(signal) {
     checkAbort(signal);
     return result;
   };
-  return Object.freeze({inspect: invoke('inspect'), transport: invoke('transport'), validate: invoke('validate')});
+  const inspect = invoke('inspect');
+  return Object.freeze({inspect: async input => annotCache.get(input.sourceSha256) || annotCache.set(input.sourceSha256, await inspect(input)),
+    transport: invoke('transport'), validate: invoke('validate')});
 }
 
 // Return raw source spans for the engine only when a line start proves the
@@ -206,13 +221,24 @@ export function reconcileSourceWrap(paragraphs, before) {
   return {before: raw.slice(hit.a, hit.b + 1)};
 }
 
-async function reconcileEdits(bytes, edits, engineFactory, signal) {
-  const engine = await engineFactory(bytes), output = edits.map(e => ({...e})), diagnostics = [];
+// Only line offsets and run text feed reconcileSourceWrap, so a cached projection avoids opening PDFium.
+async function sourceWrapModel(source, pageIndex) {
+  const key = `${source.hash}:${pageIndex}`, cached = wrapCache.get(key);
+  if (cached) return cached;
+  source.engine ||= await source.engineFactory(source.bytes);
+  if (pageIndex >= source.engine.pageCount) return null;
+  source.engine.loadPage(pageIndex); source.engine.normalizeFontsForEdit();
+  return wrapCache.set(key, source.engine.buildModel().map(p => ({lines: (p.lines || []).map(l => ({off: l.off})), runs: p.runs.map(r => ({text: r.text}))})));
+}
+
+async function reconcileEdits(bytes, hash, edits, engineFactory, signal) {
+  const source = {bytes, hash, engineFactory, engine: null}, output = edits.map(e => ({...e})), diagnostics = [];
   try {
     for (const pageIndex of new Set(edits.map(e => e.pageIndex))) {
-      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= engine.pageCount) continue;
-      checkAbort(signal); engine.loadPage(pageIndex); engine.normalizeFontsForEdit();
-      const paragraphs = engine.buildModel();
+      if (!Number.isInteger(pageIndex) || pageIndex < 0) continue;
+      checkAbort(signal);
+      const paragraphs = await sourceWrapModel(source, pageIndex);
+      if (!paragraphs) continue;
       for (const edit of output.filter(e => e.pageIndex === pageIndex)) {
         const result = reconcileSourceWrap(paragraphs, edit.before);
         if (result?.unsupported) throw new ParagraphPdfError('MATCH_FAILED', 'Mixed source wraps cannot be uniquely reconciled.', {failures:[{id:edit.id, pageIndex, code:'UNSUPPORTED_WRAP_COMBINATION'}]});
@@ -223,7 +249,7 @@ async function reconcileEdits(bytes, edits, engineFactory, signal) {
         }
       }
     }
-  } finally { engine.close(); }
+  } finally { source.engine?.close(); }
   return {edits:output, diagnostics};
 }
 
@@ -257,11 +283,12 @@ async function sourceBytesForFigure(bytes, edits, request) {
   }
 }
 
-async function rejectBrokenFigure(sourceBytes, outputBytes, edits, signal) {
+async function rejectBrokenFigure(sourceBytes, sourceHash, outputBytes, edits, signal) {
   try {
     const mupdf = await import('./browser-pdf-vendor/mupdf.js');
     checkAbort(signal);
-    const problem = assessFigureText(sourceBytes, outputBytes, edits, mupdf);
+    const sourceText = figureTextCache.get(sourceHash) ?? figureTextCache.set(sourceHash, documentText(sourceBytes, mupdf));
+    const problem = assessFigureText(sourceBytes, outputBytes, edits, mupdf, sourceText);
     if (problem) throw new ParagraphPdfError('figure-text-corrupt', FIGURE_TEXT_REFUSAL, problem);
   } catch (error) {
     checkAbort(signal);
@@ -269,8 +296,8 @@ async function rejectBrokenFigure(sourceBytes, outputBytes, edits, signal) {
   }
 }
 
-function markerResult(marker, request, hash, fontSnapshot) {
-    const sha256 = hex(marker.bytes), warnings = [];
+async function markerResult(marker, request, hash, fontSnapshot, isPreview) {
+    const sha256 = await hexAsync(marker.bytes), warnings = [];
     const pageMap=Array.from({length:marker.pageCount},(_,i)=>({sourcePageIndex:i,outputPageIndex:i,continuationPageIndices:[]}));
     const verification = {schema:'falsify.paragraph-pdf.v1', engine:'MuPDF', license:RUNTIME.license,
       sourceSha256:hash, outputSha256:sha256, fontSnapshotDigest:fontSnapshot?.digest ?? null,
@@ -279,62 +306,65 @@ function markerResult(marker, request, hash, fontSnapshot) {
       pageCount:{source:marker.pageCount,output:marker.pageCount}, edits:marker.reports, checks:[], warnings, runtime:null,
       quality:{independent:false, method:'source-stream glyph origins and localized raster comparison', limitations:'Same-engine verification; independent visual QA is required.'},
       reconciliation:[], report:{ok:true, method:'source-stream-marker', edits:marker.reports, pagination:{pages:{source:marker.pageCount,output:marker.pageCount},sourcePageMap:pageMap,addedPages:0}} };
+    if (isPreview) { verification.preview = true; verification.quality = {...verification.quality, method:'source-stream-marker-preview'}; }
     const name=String(request.file?.name || 'document.pdf').replace(/\.pdf$/i,'')+'-edited.pdf';
     return {file:new File([marker.bytes],name,{type:'application/pdf'}),sha256,verification,
       pageMap,warnings};
 }
 
-export async function prepare(request = {}) {
-  const fontSnapshot = captureFonts(request.fontSnapshot);
-  const {requestedEdits, fileHash} = readEditSnapshot(request);
-  const {bytes, hash} = await source({...request, fileHash});
-  if (!Array.isArray(requestedEdits)) throw new ParagraphPdfError('invalid', 'An edits array or falsify.paper-edits.v1 snapshot is required.');
-  const enabled = requestedEdits.filter(edit => edit?.enabled !== false);
-  if (!enabled?.length) throw new ParagraphPdfError('no-edits', 'At least one enabled edit is required.');
-  const edits = enabled.map((e, index) => ({id: e?.id || `edit-${index}`, pageIndex: e?.pageIndex, before: e?.before, after: e?.after}));
-  const editBytes = await sourceBytesForFigure(bytes, edits, request);
-  let marker = null;
+async function trySourceMarker(editBytes, edits, fontSnapshot, signal) {
   try {
     const mupdf = await import('./browser-pdf-vendor/mupdf.js');
-    checkAbort(request.signal);
-    marker = await trySourceMarkerEdits({bytes: editBytes, edits, fontSnapshot, signal:request.signal}, {mupdf, scanTextShows});
-  } catch { checkAbort(request.signal); }
-  checkAbort(request.signal);
-  if (marker) {
-    await rejectBrokenFigure(bytes, marker.bytes, edits, request.signal);
-    return markerResult(marker, request, hash, fontSnapshot);
-  }
-  const {engineFactory: createEngine, info} = await loadRuntime();
-  let tableProof;
-  try { const mupdf = await import('./browser-pdf-vendor/mupdf.js'); checkAbort(request.signal); tableProof = await deriveSourceTables(bytes, hash, mupdf); }
-  catch { checkAbort(request.signal); tableProof = {sha:hash, unavailable:true}; }
-  const proofs = new Map([[hash,tableProof]]);
-  const engineFactory = async input => {
-    const digest = input instanceof Uint8Array ? hex(input) : null;
-    if(digest && !proofs.has(digest)) {
-      let proof;
-      try { const mupdf=await import('./browser-pdf-vendor/mupdf.js'); checkAbort(request.signal); proof=await deriveSourceTables(input,digest,mupdf); }
-      catch { checkAbort(request.signal); proof={sha:digest,unavailable:true}; }
-      proofs.set(digest,proof);
-    }
+    checkAbort(signal);
+    return await trySourceMarkerEdits({bytes: editBytes, edits, fontSnapshot, signal}, {mupdf, scanTextShows});
+  } catch { checkAbort(signal); return null; }
+}
+
+async function deriveTables(bytes, sha, signal) {
+  try { const mupdf = await import('./browser-pdf-vendor/mupdf.js'); checkAbort(signal); return await deriveSourceTables(bytes, sha, mupdf); }
+  catch { checkAbort(signal); return {sha, unavailable: true}; }
+}
+
+async function getSourceTables(bytes, sha, signal) {
+  const cached = tableCache.get(sha);
+  if (cached) return cached;
+  const proof = await deriveTables(bytes, sha, signal);
+  return proof.unavailable ? proof : tableCache.set(sha, proof);
+}
+
+// An intermediate PDF needs its own table proof only when document flow added pages.
+async function bindIntermediateTables(engine, input, tableProof, localProofs, signal) {
+  if (!(tableProof.pages && engine.pageCount > tableProof.pages.length)) { bindSourceTables(engine, null, null); return; }
+  const digest = await hexAsync(input);
+  if (!localProofs.has(digest)) localProofs.set(digest, await deriveTables(input, digest, signal));
+  bindSourceTables(engine, input, localProofs.get(digest), digest);
+}
+
+function makeEngineFactory(createEngine, fontSnapshot, editBytes, editHash, tableProof, signal) {
+  const localProofs = new Map();
+  return async input => {
     const engine = await createEngine(input, fontSnapshot);
+    try {
+      if (input === editBytes) bindSourceTables(engine, input, tableProof, editHash);
+      else if (input) await bindIntermediateTables(engine, input, tableProof, localProofs, signal);
+    } catch (error) { engine.close(); throw error; }
     const open = engine.open.bind(engine);
-    engine.open = (data,...args) => { const result=open(data,...args); bindSourceTables(engine,data,data instanceof Uint8Array ? proofs.get(hex(data)) : null); return result; };
-    if(input) bindSourceTables(engine,input,proofs.get(digest));
+    engine.open = (data, ...args) => {
+      const result = open(data, ...args);
+      if (data === editBytes) bindSourceTables(engine, data, tableProof, editHash); else bindSourceTables(engine, null, null);
+      return result;
+    };
     return engine;
   };
-  checkAbort(request.signal);
-  // Matching remains exact and all-or-nothing. Duplicate Before text is an
-  // explicit AMBIGUOUS_MATCH; selection metadata never silently relocates it.
-  const reconciled = await reconcileEdits(editBytes, edits, engineFactory, request.signal);
-  const {pdf, report} = await editPdf({sourceBytes: editBytes, edits: reconciled.edits, reflow: true}, {engineFactory, runtimeInfo: info, draft: true,
-    documentFlow: 'compatible-groups', annotationAdapter: lazyAnnotationAdapter(request.signal),
-    limits: {...VENDOR_LIMITS, maxEdits: Number.MAX_SAFE_INTEGER}});
-  checkAbort(request.signal);
-  const sha256 = hex(pdf);
+}
+
+function buildVerification(report, isPreview, {hash, sha256, fontSnapshot, info, reconciliation}) {
   const warnings = [...(report.warnings || []), ...(report.selfCheck?.warnings || []),
     {code: 'edited_page_color_serialization', severity: 'warning'}];
-  const status = report.ok === true && report.selfCheck?.status === 'passed' ? (warnings.some(w => w.severity === 'warning') ? 'warning' : 'applied') : 'failed';
+  const previewSkipped = isPreview && report.selfCheck?.method === 'preview-skipped' && !(report.selfCheck.failures?.length);
+  const reportOut = previewSkipped ? {...report, ok: null, status: 'preview-unverified', selfCheck: {...report.selfCheck, ok: null, status: 'skipped'}} : report;
+  const passed = previewSkipped || (report.ok === true && report.selfCheck?.status === 'passed');
+  const status = passed ? (warnings.some(w => w.severity === 'warning') ? 'warning' : 'applied') : 'failed';
   const verification = {
     schema: 'falsify.paragraph-pdf.v1', engine: RUNTIME.engine, license: RUNTIME.license,
     sourceSha256: hash, outputSha256: sha256, fontSnapshotDigest: fontSnapshot?.digest ?? null,
@@ -342,9 +372,42 @@ export async function prepare(request = {}) {
     coordinateSpace: COORDINATE_SPACE, pageCount: report.pagination.pages,
     edits: report.edits, checks: (report.selfCheck?.failures || []).map(item => ({...item, status: 'failed'})), warnings, runtime: info,
     quality: {independent: false, method: 'PDFium saved-file self-check', limitations: 'Same-engine structural checks; independent typography and visual QA are required.'},
-    reconciliation: reconciled.diagnostics, report,
+    reconciliation, report: reportOut,
   };
-  await rejectBrokenFigure(bytes, pdf, edits, request.signal);
+  if (isPreview) { verification.preview = true; verification.quality.method = 'preview-skipped'; }
+  return {verification, warnings};
+}
+
+export async function prepare(request = {}) {
+  const fontSnapshot = captureFonts(request.fontSnapshot);
+  const {requestedEdits, fileHash} = readEditSnapshot(request);
+  const {bytes, hash} = await source({...request, fileHash});
+  const isPreview = request.preview === true;
+  if (!Array.isArray(requestedEdits)) throw new ParagraphPdfError('invalid', 'An edits array or falsify.paper-edits.v1 snapshot is required.');
+  const enabled = requestedEdits.filter(edit => edit?.enabled !== false);
+  if (!enabled?.length) throw new ParagraphPdfError('no-edits', 'At least one enabled edit is required.');
+  const edits = enabled.map((e, index) => ({id: e?.id || `edit-${index}`, pageIndex: e?.pageIndex, before: e?.before, after: e?.after}));
+  const editBytes = await sourceBytesForFigure(bytes, edits, request);
+  const editHash = editBytes === bytes ? hash : await hexAsync(editBytes);
+  const marker = await trySourceMarker(editBytes, edits, fontSnapshot, request.signal);
+  checkAbort(request.signal);
+  if (marker) {
+    if (!isPreview) await rejectBrokenFigure(bytes, hash, marker.bytes, edits, request.signal);
+    return markerResult(marker, request, hash, fontSnapshot, isPreview);
+  }
+  const [{engineFactory: createEngine, info}, tableProof] = await Promise.all([loadRuntime(), getSourceTables(editBytes, editHash, request.signal)]);
+  const engineFactory = makeEngineFactory(createEngine, fontSnapshot, editBytes, editHash, tableProof, request.signal);
+  checkAbort(request.signal);
+  // Matching remains exact and all-or-nothing. Duplicate Before text is an
+  // explicit AMBIGUOUS_MATCH; selection metadata never silently relocates it.
+  const reconciled = await reconcileEdits(editBytes, editHash, edits, engineFactory, request.signal);
+  const {pdf, report} = await editPdf({sourceBytes: editBytes, edits: reconciled.edits, reflow: true}, {engineFactory, runtimeInfo: info, draft: true,
+    documentFlow: 'compatible-groups', annotationAdapter: lazyAnnotationAdapter(request.signal),
+    quality: isPreview ? PREVIEW_QUALITY : undefined, limits: {...VENDOR_LIMITS, maxEdits: Number.MAX_SAFE_INTEGER}});
+  checkAbort(request.signal);
+  const sha256 = await hexAsync(pdf);
+  const {verification, warnings} = buildVerification(report, isPreview, {hash, sha256, fontSnapshot, info, reconciliation: reconciled.diagnostics});
+  if (!isPreview) await rejectBrokenFigure(bytes, hash, pdf, edits, request.signal);
   const name = String(request.file?.name || 'document.pdf').replace(/\.pdf$/i, '') + '-edited.pdf';
   return {file: new File([pdf], name, {type: 'application/pdf'}), sha256, verification,
     pageMap: report.pagination.sourcePageMap, warnings};

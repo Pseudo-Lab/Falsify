@@ -13,6 +13,9 @@ import {hex} from '../src/paragraph-pdf-crypto.mjs';
 import {pathToFileURL} from 'node:url';
 const {inspectPage, prepare} = await import(process.env.PARAGRAPH_CANDIDATE ? pathToFileURL(resolve(process.env.PARAGRAPH_CANDIDATE)).href : new URL('../dist/paragraph-pdf.mjs', import.meta.url).href);
 import {createAnnotationTransport} from '../src/document-flow-annotations.mjs';
+import {createBrowserFontStore} from '../src/browser-fonts.mjs';
+import {parseFont} from '../src/browser-fonts.mjs';
+import {build} from 'esbuild';
 
 const app = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -229,6 +232,107 @@ test('default compatible groups compact existing pages with raw links and keep b
   }finally{globalThis.fetch=previous;}
 });
 
+// The source runtime, bundled the way the production build resolves engine imports, loading
+// the same hash-pinned dist/paragraph-vendor artifacts. Its engines expose their module as engine.M.
+async function sourceRuntime(){
+  const bundle=await build({entryPoints:[join(app,'src/paragraph-pdf-runtime.mjs')],bundle:true,platform:'neutral',format:'esm',write:false,
+    define:{'import.meta.url':JSON.stringify(pathToFileURL(join(app,'dist/paragraph-pdf.mjs')).href)},
+    plugins:[{name:'browser-runtime',setup(b){
+      b.onResolve({filter:/engine-loader\.js$/},()=>({path:join(app,'src/paragraph-pdf-engine-loader.mjs')}));
+      b.onResolve({filter:/freetext-script$/},()=>({path:join(app,'src/paragraph-vendor/utils/freetext-script.ts')}));
+    }}]});
+  return import('data:text/javascript;base64,'+Buffer.from(bundle.outputFiles[0].contents).toString('base64'));
+}
+function liberationSnapshot(weight){
+  const bytes=new Uint8Array(readFileSync(join(app,`dist/vendor/standard_fonts/LiberationSans-${weight}.ttf`))),parsed=parseFont(bytes);
+  const descriptor={id:weight,family:parsed.family,...(parsed.postscriptName?{postscriptName:parsed.postscriptName}:{}),weight:parsed.weight,italic:parsed.italic,source:'file',fsType:parsed.fsType,sha256:hex(bytes)};
+  return {revision:1,digest:hex(new TextEncoder().encode(JSON.stringify([descriptor]))),fonts:[{...descriptor,bytes}],selections:[]};
+}
+
+test('pooled editcore modules: 20 real-font alternations and 3 concurrent engines match output and free every JS allocation',{timeout:120000},async()=>{
+  const previous=globalThis.fetch;globalThis.fetch=localFetch;
+  try{
+    const {engineFactory}=await (await sourceRuntime()).loadRuntime();
+    const fonts=[liberationSnapshot('Regular'),liberationSnapshot('Bold')];
+    const d=new mupdf.PDFDocument(),regular=new mupdf.Font('Liberation Sans',fonts[0].fonts[0].bytes),font=d.addSimpleFont(regular);
+    d.insertPage(-1,d.addPage([0,0,612,792],0,{Font:{F1:font}},'BT /F1 12 Tf 72 700 Td (Original paragraph has enough words to edit safely.) Tj ET'));d.subsetFonts();
+    const saved=d.saveToBuffer(),source=saved.asUint8Array().slice();saved.destroy();regular.destroy();d.destroy();
+    // Spies attach after the module's one-time init, which replaces _malloc/_free on first call.
+    const live=new Map(),calls={add:0,remove:0},spy=M=>{
+      if(live.has(M))return;live.set(M,new Set());
+      const {_malloc:malloc,_free:free,addFunction:add,removeFunction:remove}=M;
+      M._malloc=n=>{const p=malloc(n);live.get(M).add(p);return p;};
+      M._free=p=>{live.get(M).delete(p);return free(p);};
+      M.addFunction=(...args)=>(calls.add++,add(...args));M.removeFunction=p=>(calls.remove++,remove(p));
+    };
+    const open=async snapshot=>{const e=await engineFactory(null,snapshot);spy(e.M);e.open(source);return e;};
+    const edit=async snapshot=>{
+      const e=await open(snapshot);e.loadPage(0);e.normalizeFontsForEdit();
+      const [p]=e.buildModel();e.objectBounds(e.objectAt(0));
+      e.commitParagraph(p.id,[{...p.runs[0],text:'Edited paragraph \u03a9 keeps its requested face.',bold:snapshot===fonts[1]}],p.format);
+      return {e,sha:sha(e.save())};
+    };
+    const outputs=[];
+    for(let i=0;i<20;i++){const {e,sha:digest}=await edit(fonts[i%2]);e.close();e.close();outputs.push(digest);}
+    assert.equal(live.size,1,'sequential engines reuse one module');
+    assert.equal(new Set(outputs.filter((_,i)=>i%2===0)).size,1);assert.equal(new Set(outputs.filter((_,i)=>i%2)).size,1);
+    assert.notEqual(outputs[0],outputs[1],'regular and bold snapshots produce different output');
+    const reopened=await open(fonts[0]);reopened.open(source);
+    const other=await engineFactory();assert.notEqual(other.M,reopened.M,'the close inside open() keeps the module');spy(other.M);other.close();reopened.close();
+    const concurrent=await Promise.all([0,1,0].map(i=>edit(fonts[i])));
+    assert.equal(new Set(concurrent.map(c=>c.e.M)).size,3);assert.equal(live.size,3);
+    assert.deepEqual(concurrent.map(c=>c.sha),[outputs[0],outputs[1],outputs[0]]);
+    for(const {e} of concurrent)e.close();
+    const kept=await Promise.all([engineFactory(),engineFactory(),engineFactory()]);kept.forEach(e=>spy(e.M));
+    assert.equal(live.size,4,'at most two idle modules are kept');
+    const aborted=kept[0];aborted.M.onAbort();for(const e of kept)e.close();
+    const after=await Promise.all([engineFactory(),engineFactory()]);after.forEach(e=>spy(e.M));
+    assert.ok(after.every(e=>e.M!==aborted.M),'an aborted module is discarded');for(const e of after)e.close();
+    for(const [M,pointers] of live)if(M!==aborted.M)assert.equal(pointers.size,0,'net _malloc/_free is zero');
+    assert.equal(calls.add,24,'one provider per opened engine');assert.equal(calls.add,calls.remove,'every provider function is removed');
+  }finally{globalThis.fetch=previous;}
+});
+
+test('pooled engine wrapper returns a module once, only after a clean close',async()=>{
+  const {wrapPooledEngine}=await sourceRuntime();
+  const make=(slot,pool,engine={})=>wrapPooledEngine(Object.assign({open(){this.close();if(engine.openFails)throw new Error('open');},close(){if(engine.closeFails)throw new Error('close');}},engine),slot,pool);
+  const slot=(aborted=false)=>({M:{removeFunction(){},_free(){}},isAborted:()=>aborted});
+  const pool=[],a=slot(),e=make(a,pool);
+  e.open();assert.deepEqual(pool,[]);e.close();e.close();assert.deepEqual(pool,[a]);
+  const failing=make(slot(),pool,{closeFails:true});assert.throws(()=>failing.close(),/close/);assert.equal(pool.length,1);assert.doesNotThrow(()=>failing.close());
+  const badOpen=make(slot(),pool,{openFails:true});assert.throws(()=>badOpen.open(),/open/);badOpen.close();assert.equal(pool.length,1);
+  make(slot(true),pool).close();assert.equal(pool.length,1);
+  const s=slot();s.M.removeFunction=()=>{throw new Error('table');};const leak=make(s,pool,{_providerPtr:7});leak.close();assert.equal(pool.length,1);
+  make(slot(),pool).close();make(slot(),pool).close();assert.equal(pool.length,2);
+});
+
+test('preview prepare skips only the self-check and reports it consistently',{timeout:120000},async()=>{
+  const previous=globalThis.fetch;globalThis.fetch=localFetch;
+  try{
+    const bytes=fixture(),full=await prepare({file:bytes,edits:[{id:'expand',pageIndex:0,before,after}]});
+    const quick=await prepare({file:bytes,preview:true,edits:[{id:'expand',pageIndex:0,before,after}]});
+    assert.equal(quick.sha256,full.sha256,'preview bytes equal the verified output');
+    const v=quick.verification;
+    assert.equal(v.preview,true);assert.equal(v.quality.method,'preview-skipped');assert.equal(v.status,'warning');
+    assert.equal(v.report.ok,null);assert.equal(v.report.status,'preview-unverified');assert.equal(v.report.selfCheck.status,'skipped');assert.equal(v.report.selfCheck.ok,null);
+    assert.deepEqual(v.checks,[]);assert.ok(extraction(new Uint8Array(await quick.file.arrayBuffer())).includes(after));
+    assert.equal('preview' in full.verification,false);assert.equal(full.verification.quality.method,'PDFium saved-file self-check');
+    assert.equal(full.verification.report.ok,true);assert.equal(full.verification.report.selfCheck.status,'passed');
+    await assert.rejects(prepare({file:fixture({duplicate:true}),preview:true,edits:[{id:'duplicate',pageIndex:0,before,after}]}),error=>JSON.stringify(error.report || error.details).includes('AMBIGUOUS_MATCH'));
+    const linked=linkedFlowFixture(),flow=await prepare({file:linked,preview:true,edits:[{id:'grow',pageIndex:0,before:flowBefore,after:flowAfter}]});
+    assert.notEqual(flow.verification.status,'failed');assert.equal(flow.verification.report.pagination.annotationMoves.length,2,'link transport still runs in preview');
+    assert.equal(flow.verification.report.paragraphLinkFailures.length,0);
+    const marked=new Uint8Array(readFileSync(join(app,'tests/fixtures/paragraph-marker-synthetic.pdf')));
+    const store=createBrowserFontStore();await store.addFiles([new File([readFileSync(join(app,'tests/fixtures/LMRoman7-Regular.otf'))],'LMRoman7-Regular.otf')]);
+    const fontSnapshot=await store.resolve([{family:'LM Roman 7'}]),markerEdit=[{id:'m',pageIndex:0,before:'An initial claim62 remains conditional.',after:'An initial claim63 remains conditional.'}];
+    const [markerFull,markerQuick]=await Promise.all([prepare({file:marked,fontSnapshot,edits:markerEdit}),prepare({file:marked,fontSnapshot,preview:true,edits:markerEdit})]);
+    assert.equal(markerQuick.verification.engine,'MuPDF');assert.equal(markerQuick.verification.preview,true);assert.equal(markerQuick.verification.quality.method,'source-stream-marker-preview');
+    // MuPDF marker output differs byte-wise between any two runs, so compare its text.
+    assert.equal(extraction(new Uint8Array(await markerQuick.file.arrayBuffer())),extraction(new Uint8Array(await markerFull.file.arrayBuffer())));
+    assert.equal('preview' in markerFull.verification,false);assert.equal(markerFull.verification.quality.method,'source-stream glyph origins and localized raster comparison');
+  }finally{globalThis.fetch=previous;}
+});
+
 test('classic loader is lazy, cancellation is request-isolated, stale IDs ignored', async () => {
   const workers=[];
   class FakeWorker { constructor(){workers.push(this);} postMessage(message){this.message=message;} terminate(){this.terminated=true;} }
@@ -250,6 +354,11 @@ test('classic loader is lazy, cancellation is request-isolated, stale IDs ignore
   workers[1].onmessage({data:{id:workers[1].message.id,ok:true,result:{pageIndex:0}}});
   assert.equal((await third).pageIndex,0);assert.equal(workers[1].terminated,undefined);
   context.FalsifyParagraphPdf.dispose();assert.equal(workers[1].terminated,true);assert.equal(timers.size,0);
+  const warming=context.FalsifyParagraphPdf.warm();assert.equal(workers.length,3);assert.equal(workers[2].message.operation,'warm');
+  const fourth=context.FalsifyParagraphPdf.prepare({file:bytes,preview:true,edits:[]});
+  await new Promise(resolve=>setImmediate(resolve));assert.equal(await warming,true);assert.equal(workers.length,3);assert.equal(workers[2].message.preview,true);
+  workers[2].onmessage({data:{id:workers[2].message.id,ok:false,error:{code:'no-edits',message:'x'}}});await assert.rejects(fourth,{code:'no-edits'});
+  assert.equal(await context.FalsifyParagraphPdf.warm(),true,'the parked worker is already warm');context.FalsifyParagraphPdf.dispose();
 });
 
 test('isolated Chromium worker performs inspect/prepare with real WASM and no upload', async t => {

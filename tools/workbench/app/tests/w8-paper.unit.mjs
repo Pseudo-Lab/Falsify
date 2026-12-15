@@ -180,7 +180,7 @@ function createFakeEnv(opts = {}) {
     getPdfDoc: () => wsPdfDoc,
     getPageCount: () => wsPages,
     getPageIndex: () => wsPageIndex,
-    getEditSnapshot: () => null,
+    getEditSnapshot: () => (opts.wsSnapshot ? opts.wsSnapshot() : null),
     getCurrentOutput: () => null,
     showPage(n) {
       if (!wsSource || n < 1 || n > wsPages) return false;
@@ -735,7 +735,7 @@ function routingEngines({overflows = [], verification = {status: 'applied'}, pre
   const browserPdf = {
     warm: async () => true,
     async rewrite(bytes, edits, options) {
-      rewrites.push(JSON.parse(JSON.stringify({ids: edits.map(e => e.source), options})));
+      rewrites.push({...JSON.parse(JSON.stringify({ids: edits.map(e => e.source), options})), inSha: sha256(bytes)});
       const pending = overflows.shift();
       if (pending) {
         throw Object.assign(new Error('overflow'), {code: 'edit_overflow', details: {overflows: pending(edits)}});
@@ -746,16 +746,16 @@ function routingEngines({overflows = [], verification = {status: 'applied'}, pre
   const paragraphPdf = {
     async prepare(req) {
       const bytes = new Uint8Array(await req.file.arrayBuffer());
-      prepares.push({bytes, fileHash: req.fileHash, edits: JSON.parse(JSON.stringify(req.edits))});
+      prepares.push({bytes, fileHash: req.fileHash, edits: JSON.parse(JSON.stringify(req.edits)), preview: req.preview});
       if (prepareError) throw prepareError;
       return {file: new File([appendTag(bytes, 'para')], 'out.pdf'), verification};
     },
   };
   return {browserPdf, paragraphPdf, rewrites, prepares};
 }
-async function routedEnv(engines, edits) {
-  const env = createFakeEnv({browserPdf: engines.browserPdf, paragraphPdf: engines.paragraphPdf});
-  await env.adapter.open(new File([makeSyntheticPdf({pages: 1})], 'route.pdf', {type: 'application/pdf'}));
+async function routedEnv(engines, edits, opts = {}) {
+  const env = createFakeEnv({browserPdf: engines.browserPdf, paragraphPdf: engines.paragraphPdf, ...opts});
+  await env.adapter.open(new File([opts.pdf || makeSyntheticPdf({pages: 1})], 'route.pdf', {type: 'application/pdf'}));
   for (const e of edits) env.boothEdits.add({pageIndex: 0, ...e});
   return env;
 }
@@ -864,5 +864,182 @@ test('changing a paragraph contextBefore/contextAfter changes the spec key and r
   env.boothEdits.add({pageIndex: 0, ...para, contextBefore: '0.85 score ', contextAfter: ' clear'});
   await env.adapter.artifact();
   assert.equal(engines.prepares.length, 3);
+  env.adapter.dispose();
+});
+
+const tapEdit = (i, newText = 'x' + i) => ({rects: [routeRect(i)], originalText: 'w' + i, newText, source: 'tap'});
+const paraEdit = {rects: [routeRect(5)], originalText: 'stays', newText: 'is', source: 'paragraph', contextBefore: '', contextAfter: ''};
+const artifactKeys = env => [...env.blobMap.keys()].filter(k => k.startsWith('w8-artifact:'));
+function gatedBlind() {
+  const gates = [];
+  let open = false;
+  const blind = {
+    calls: 0,
+    release() { open = true; for (const g of gates) g(); },
+    releaseCall(i) { gates[i](); },
+    async prepare(req) {
+      blind.calls += 1;
+      if (!open) await new Promise(resolve => { gates.push(resolve); });
+      return blindMod.prepare(req);
+    },
+  };
+  return blind;
+}
+
+test('previewArtifact() asks paragraph reflow for preview mode and never becomes the artifact or IndexedDB entry', async () => {
+  const engines = routingEngines();
+  const env = await routedEnv(engines, [paraEdit]);
+  const before = env.events.length;
+  const pv = await env.adapter.previewArtifact();
+  assert.equal(pv.preview, true);
+  assert.equal(engines.prepares.length, 1);
+  assert.equal(engines.prepares[0].preview, true);
+  assert.equal(env.adapter.state().artifact, null);
+  assert.deepEqual(artifactKeys(env), []);
+  assert.equal(env.events.slice(before).some(e => e.detail && e.detail.reason === 'artifact'), false);
+  assert.equal(await env.adapter.previewArtifact(), pv, 'same spec reuses the preview');
+  assert.equal(engines.prepares.length, 1);
+  env.adapter.dispose();
+});
+
+test('previewArtifact() rewrites the raw source without waiting for blind-pdf; artifact() then uses the blind copy and full reflow', async () => {
+  const raw = makeSyntheticPdf({marked: true, pages: 1});
+  const engines = routingEngines();
+  const blind = gatedBlind();
+  const env = await routedEnv(engines, [tapEdit(0), paraEdit], {pdf: raw, blindPdf: blind});
+  const pv = await env.adapter.previewArtifact();
+  assert.equal(engines.rewrites[0].inSha, sha256(raw), 'preview starts from the raw source');
+  assert.equal(engines.prepares[0].preview, true);
+  assert.ok(blind.calls >= 1, 'preview starts the blind job in the background');
+  blind.release();
+  const art = await env.adapter.artifact();
+  assert.notEqual(art.sha256, pv.sha256);
+  assert.notEqual(art.blinding.cleanSourceSha256, sha256(raw));
+  assert.equal(engines.rewrites.at(-1).inSha, art.blinding.cleanSourceSha256, 'full build starts from the blind copy');
+  assert.equal(engines.prepares.at(-1).preview, undefined, 'full build does not pass preview');
+  assert.equal((await env.adapter.download()).sha256, art.sha256);
+  assert.doesNotMatch(extractPageText(new Uint8Array(await art.file.arrayBuffer()), 0), /FALSIFY RED TEAM/);
+  env.adapter.dispose();
+});
+
+test('a clean inline-only preview is promoted by artifact() without another rewrite', async () => {
+  const engines = routingEngines();
+  const env = await routedEnv(engines, [tapEdit(0)]);
+  await env.adapter.artifact();
+  env.boothEdits.add({pageIndex: 0, ...tapEdit(1)});
+  const pv = await env.adapter.previewArtifact();
+  assert.equal(engines.rewrites.length, 2);
+  const art = await env.adapter.artifact();
+  assert.equal(engines.rewrites.length, 2, 'promoted, not rewritten');
+  assert.equal(art.sha256, pv.sha256);
+  assert.equal(art.editCount, 2);
+  assert.equal(env.adapter.state().artifact.sha256, art.sha256);
+  assert.equal(artifactKeys(env).length, 2);
+
+  env.boothEdits.add({pageIndex: 0, ...paraEdit});
+  await env.adapter.previewArtifact();
+  await env.adapter.artifact();
+  assert.equal(engines.rewrites.length, 2, 'unchanged inline prefix reuses cached rewrite bytes');
+  assert.equal(engines.prepares.length, 2, 'a preview that used paragraph reflow is rebuilt by artifact()');
+  assert.equal(engines.prepares[0].fileHash, engines.prepares[1].fileHash, 'cached inline bytes keep a stable fileHash for paragraph-pdf caches');
+  assert.equal(engines.prepares[0].preview, true);
+  assert.equal(engines.prepares[1].preview, undefined);
+  env.adapter.dispose();
+});
+
+test('previewArtifact() delegates to artifact() for 0-edit and workspace edits', async () => {
+  const engines = routingEngines();
+  const env = await routedEnv(engines, []);
+  const zero = await env.adapter.previewArtifact();
+  assert.equal(zero.preview, undefined);
+  assert.equal(zero.editCount, 0);
+  assert.equal(env.adapter.state().artifact.sha256, zero.sha256);
+  env.adapter.dispose();
+
+  const wsEdit = {id: 'w1', segmentId: 'paragraph:1', pageIndex: 0, before: 'stays', after: 'is', enabled: true};
+  const wsEngines = routingEngines();
+  const wsEnv = await routedEnv(wsEngines, [], {wsSnapshot: () => ({revision: 1, edits: [wsEdit]})});
+  const ws = await wsEnv.adapter.previewArtifact();
+  assert.equal(ws.preview, undefined);
+  assert.equal(ws.editCount, 1);
+  assert.equal(wsEngines.prepares.length, 1);
+  assert.equal(wsEngines.prepares[0].preview, undefined);
+  assert.equal(wsEnv.adapter.state().artifact.sha256, ws.sha256);
+  wsEnv.adapter.dispose();
+});
+
+test('a second edit while the full build is saving to IndexedDB gives previewArtifact() the latest revision', async () => {
+  const engines = routingEngines();
+  let putStarted, releasePut;
+  const started = new Promise(resolve => { putStarted = resolve; });
+  const held = new Promise(resolve => { releasePut = resolve; });
+  const blobMap = new Map();
+  const sourceBlobs = {
+    get: async k => blobMap.get(k),
+    put: async (k, v) => { if (k.startsWith('w8-artifact:') && blobMap.size === 1) { putStarted(); await held; } blobMap.set(k, v); },
+    delete: async k => { blobMap.delete(k); },
+  };
+  const env = await routedEnv(engines, [tapEdit(0)], {blobMap, sourceBlobs});
+  const first = env.adapter.artifact();
+  await started;
+  env.boothEdits.add({pageIndex: 0, ...tapEdit(1)});
+  const pv = env.adapter.previewArtifact();
+  releasePut();
+  const [a1, latest] = await Promise.all([first, pv]);
+  assert.equal(latest.revision, 2);
+  assert.equal(latest.editCount, 2);
+  assert.equal(a1.revision, 2);
+  env.adapter.dispose();
+});
+
+test('source changes drop the clean and preview caches, and a late blind result for an old source is not kept', async () => {
+  const pdf = makeSyntheticPdf({marked: true, pages: 1});
+  const engines = routingEngines();
+  const blind = gatedBlind();
+  const env = await routedEnv(engines, [tapEdit(0)], {pdf, blindPdf: blind});
+  await env.adapter.previewArtifact();
+  assert.equal(blind.calls, 1);
+  env.doc.dispatchEvent(new Event('falsify:document-clear'));
+  await env.adapter.open(new File([pdf], 'route.pdf', {type: 'application/pdf'}));
+  env.boothEdits.add({pageIndex: 0, ...tapEdit(0)});
+  blind.releaseCall(0);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await env.adapter.previewArtifact();
+  blind.release();
+  assert.equal(engines.rewrites.length, 2, 'preview rebuilt after clear');
+  assert.equal(engines.rewrites[1].inSha, sha256(pdf), 'the late clean copy of the cleared source was not cached');
+  const art = await env.adapter.artifact();
+  assert.equal(engines.rewrites.length, 3, 'raw preview is not promoted');
+  assert.equal(engines.rewrites[2].inSha, art.blinding.cleanSourceSha256);
+  assert.notEqual(art.blinding.cleanSourceSha256, sha256(pdf));
+
+  env.doc.dispatchEvent(new CustomEvent('falsify:paper-workspace-source', {detail: {fileHash: 'a'.repeat(64), name: 'other.pdf'}}));
+  env.boothEdits.add({pageIndex: 0, ...tapEdit(0)});
+  await env.adapter.previewArtifact();
+  assert.equal(engines.rewrites.length, 4, 'preview rebuilt after an external source');
+  assert.equal(engines.rewrites[3].inSha, sha256(pdf), 'clean cache dropped with the external source');
+  env.adapter.dispose();
+  await env.adapter.previewArtifact().catch(() => {});
+});
+
+test('warm(kind) starts browser-pdf, the blind clean copy, and paragraph-pdf only for paragraph', async () => {
+  const counts = {browser: 0, para: 0};
+  const engines = routingEngines();
+  engines.browserPdf.warm = async () => { counts.browser += 1; return true; };
+  engines.paragraphPdf.warm = () => { counts.para += 1; };
+  const blind = gatedBlind();
+  const env = await routedEnv(engines, [], {blindPdf: blind});
+  assert.deepEqual([counts.browser, counts.para, blind.calls], [0, 0, 0], 'open alone warms nothing');
+  env.adapter.warm('inline');
+  assert.deepEqual([counts.browser, counts.para], [1, 0]);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(blind.calls, 1);
+  blind.release();
+  await env.adapter.artifact();
+  assert.equal(blind.calls, 2, 'artifact() started before the warm job finished');
+  env.adapter.warm('paragraph');
+  assert.equal(counts.para, 1);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(blind.calls, 2, 'cached clean copy is not prepared again');
   env.adapter.dispose();
 });

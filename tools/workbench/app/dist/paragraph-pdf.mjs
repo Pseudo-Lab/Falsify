@@ -2222,9 +2222,10 @@ async function deriveSourceTables(bytes2, sha, mupdf) {
     cells: model.tables.filter((t) => t.ruled).flatMap((t) => t.cells.map((c) => ({ pageIndex: t.pageIndex, bbox: [...c.bbox] })))
   };
 }
-function bindSourceTables(engine, bytes2, provenance) {
+function bindSourceTables(engine, bytes2, provenance, bytesSha) {
   bindings.delete(engine);
-  if (bytes2 instanceof Uint8Array && provenance && hex(bytes2) === provenance.sha) bindings.set(engine, provenance);
+  if (!provenance) return;
+  if (bytes2 instanceof Uint8Array && (typeof bytesSha === "string" ? bytesSha : hex(bytes2)) === provenance.sha) bindings.set(engine, provenance);
 }
 function sourceTableCells(engine) {
   const proof = bindings.get(engine);
@@ -7564,9 +7565,13 @@ async function initialize() {
     /* @vite-ignore */
     asset("editcore.js").href
   );
-  const engineFactory = async (bytes2, fontSnapshot = null) => {
+  const freeModules = [];
+  const createSlot = async () => {
+    let aborted = false;
     const M = await new Promise((resolve, reject) => {
-      createModule({ instantiateWasm(info, receive) {
+      createModule({ onAbort() {
+        aborted = true;
+      }, instantiateWasm(info, receive) {
         WebAssembly.instantiate(compiled, info).then((instance) => receive(instance, compiled), reject);
         return {};
       }, print() {
@@ -7578,7 +7583,11 @@ async function initialize() {
     M.HEAPU32[cfg >> 2] = 2;
     M._FPDF_InitLibraryWithConfig(cfg);
     M._free(cfg);
-    const engine = new PdfEngine(M, fontSnapshot);
+    return { M, isAborted: () => aborted };
+  };
+  const engineFactory = async (bytes2, fontSnapshot = null) => {
+    const slot = freeModules.pop() || await createSlot();
+    const engine = wrapPooledEngine(new PdfEngine(slot.M, fontSnapshot), slot, freeModules);
     try {
       if (bytes2) engine.open(new Uint8Array(bytes2));
     } catch (error2) {
@@ -7588,6 +7597,51 @@ async function initialize() {
     return engine;
   };
   return { engineFactory, info: RUNTIME };
+}
+function wrapPooledEngine(engine, slot, freeModules) {
+  const { M } = slot, origOpen = engine.open.bind(engine), origClose = engine.close.bind(engine);
+  let inOpen = false, released = false, poisoned = false;
+  engine.open = (...args) => {
+    inOpen = true;
+    try {
+      return origOpen(...args);
+    } catch (error2) {
+      poisoned = true;
+      throw error2;
+    } finally {
+      inOpen = false;
+    }
+  };
+  engine.close = () => {
+    if (!inOpen && released) return;
+    let closeErr;
+    try {
+      origClose();
+    } catch (err) {
+      poisoned = true;
+      closeErr = err;
+    }
+    if (!inOpen) {
+      released = true;
+      if (!slot.isAborted()) {
+        try {
+          if (engine._providerPtr) {
+            M.removeFunction(engine._providerPtr);
+            engine._providerPtr = 0;
+          }
+          if (engine._boundsScratch) {
+            M._free(engine._boundsScratch);
+            engine._boundsScratch = 0;
+          }
+        } catch {
+          poisoned = true;
+        }
+        if (!poisoned && freeModules.length < 2) freeModules.push(slot);
+      }
+    }
+    if (closeErr) throw closeErr;
+  };
+  return engine;
 }
 
 // src/paragraph-vendor/editor.mjs
@@ -11657,6 +11711,7 @@ function parseFont(bytes2) {
 
 // src/paragraph-pdf.mjs
 init_paragraph_source_tables();
+init_quality();
 
 // src/paragraph-pdf-marker-surgery.mjs
 var enc = new TextEncoder();
@@ -12802,10 +12857,10 @@ function lostWords(beforeText, afterText, edits) {
   }
   return lost;
 }
-function assessFigureText(source2, output, edits, mupdf) {
+function assessFigureText(source2, output, edits, mupdf, sourceText) {
   const missing = missingExtGStates(output, mupdf);
   if (missing.length) return { missing };
-  const lost = lostWords(documentText(source2, mupdf), documentText(output, mupdf), edits);
+  const lost = lostWords(typeof sourceText === "string" ? sourceText : documentText(source2, mupdf), documentText(output, mupdf), edits);
   if (lost.length) return { lost };
   return null;
 }
@@ -12821,6 +12876,33 @@ var ParagraphPdfError = class extends Error {
     this.details = details;
   }
 };
+function lru(max) {
+  const map = /* @__PURE__ */ new Map();
+  return {
+    get(key3) {
+      const value = map.get(key3);
+      if (value !== void 0) {
+        map.delete(key3);
+        map.set(key3, value);
+      }
+      return value;
+    },
+    set(key3, value) {
+      map.delete(key3);
+      map.set(key3, value);
+      if (map.size > max) map.delete(map.keys().next().value);
+      return value;
+    }
+  };
+}
+var tableCache = lru(2);
+var annotCache = lru(2);
+var wrapCache = lru(4);
+var figureTextCache = lru(2);
+var PREVIEW_QUALITY = Object.freeze({
+  ...quality_exports,
+  inspectSavedPdf: async () => ({ ok: true, independent: false, method: "preview-skipped", failures: [], warnings: [], pages: [] })
+});
 function checkAbort(signal) {
   if (signal?.aborted) throw new ParagraphPdfError("aborted", "PDF editing cancelled.");
 }
@@ -12936,7 +13018,12 @@ function lazyAnnotationAdapter(signal) {
     checkAbort(signal);
     return result;
   };
-  return Object.freeze({ inspect: invoke("inspect"), transport: invoke("transport"), validate: invoke("validate") });
+  const inspect2 = invoke("inspect");
+  return Object.freeze({
+    inspect: async (input) => annotCache.get(input.sourceSha256) || annotCache.set(input.sourceSha256, await inspect2(input)),
+    transport: invoke("transport"),
+    validate: invoke("validate")
+  });
 }
 function markControlWrap(text3, i, starts, markers, base) {
   if (text3[i] === "" && /\p{L}/u.test(text3[i - 1] || "") && /\s/.test(text3[i + 1] || "") && /\p{L}/u.test(text3[i + 2] || "") && starts.has(i + 2)) markers.set(base + i, "control");
@@ -13014,15 +13101,23 @@ function reconcileSourceWrap(paragraphs, before) {
   const hit = hits2.values().next().value;
   return { before: raw.slice(hit.a, hit.b + 1) };
 }
-async function reconcileEdits(bytes2, edits, engineFactory, signal) {
-  const engine = await engineFactory(bytes2), output = edits.map((e) => ({ ...e })), diagnostics = [];
+async function sourceWrapModel(source2, pageIndex) {
+  const key3 = `${source2.hash}:${pageIndex}`, cached = wrapCache.get(key3);
+  if (cached) return cached;
+  source2.engine ||= await source2.engineFactory(source2.bytes);
+  if (pageIndex >= source2.engine.pageCount) return null;
+  source2.engine.loadPage(pageIndex);
+  source2.engine.normalizeFontsForEdit();
+  return wrapCache.set(key3, source2.engine.buildModel().map((p) => ({ lines: (p.lines || []).map((l) => ({ off: l.off })), runs: p.runs.map((r) => ({ text: r.text })) })));
+}
+async function reconcileEdits(bytes2, hash, edits, engineFactory, signal) {
+  const source2 = { bytes: bytes2, hash, engineFactory, engine: null }, output = edits.map((e) => ({ ...e })), diagnostics = [];
   try {
     for (const pageIndex of new Set(edits.map((e) => e.pageIndex))) {
-      if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= engine.pageCount) continue;
+      if (!Number.isInteger(pageIndex) || pageIndex < 0) continue;
       checkAbort(signal);
-      engine.loadPage(pageIndex);
-      engine.normalizeFontsForEdit();
-      const paragraphs = engine.buildModel();
+      const paragraphs = await sourceWrapModel(source2, pageIndex);
+      if (!paragraphs) continue;
       for (const edit of output.filter((e) => e.pageIndex === pageIndex)) {
         const result = reconcileSourceWrap(paragraphs, edit.before);
         if (result?.unsupported) throw new ParagraphPdfError("MATCH_FAILED", "Mixed source wraps cannot be uniquely reconciled.", { failures: [{ id: edit.id, pageIndex, code: "UNSUPPORTED_WRAP_COMBINATION" }] });
@@ -13034,7 +13129,7 @@ async function reconcileEdits(bytes2, edits, engineFactory, signal) {
       }
     }
   } finally {
-    engine.close();
+    source2.engine?.close();
   }
   return { edits: output, diagnostics };
 }
@@ -13066,19 +13161,20 @@ async function sourceBytesForFigure(bytes2, edits, request) {
     return bytes2;
   }
 }
-async function rejectBrokenFigure(sourceBytes, outputBytes, edits, signal) {
+async function rejectBrokenFigure(sourceBytes, sourceHash, outputBytes, edits, signal) {
   try {
     const mupdf = await import("./browser-pdf-vendor/mupdf.js");
     checkAbort(signal);
-    const problem = assessFigureText(sourceBytes, outputBytes, edits, mupdf);
+    const sourceText = figureTextCache.get(sourceHash) ?? figureTextCache.set(sourceHash, documentText(sourceBytes, mupdf));
+    const problem = assessFigureText(sourceBytes, outputBytes, edits, mupdf, sourceText);
     if (problem) throw new ParagraphPdfError("figure-text-corrupt", FIGURE_TEXT_REFUSAL, problem);
   } catch (error2) {
     checkAbort(signal);
     if (error2?.code === "figure-text-corrupt") throw error2;
   }
 }
-function markerResult(marker, request, hash, fontSnapshot) {
-  const sha2562 = hex(marker.bytes), warnings = [];
+async function markerResult(marker, request, hash, fontSnapshot, isPreview) {
+  const sha2562 = await hexAsync(marker.bytes), warnings = [];
   const pageMap = Array.from({ length: marker.pageCount }, (_, i) => ({ sourcePageIndex: i, outputPageIndex: i, continuationPageIndices: [] }));
   const verification = {
     schema: "falsify.paragraph-pdf.v1",
@@ -13101,6 +13197,10 @@ function markerResult(marker, request, hash, fontSnapshot) {
     reconciliation: [],
     report: { ok: true, method: "source-stream-marker", edits: marker.reports, pagination: { pages: { source: marker.pageCount, output: marker.pageCount }, sourcePageMap: pageMap, addedPages: 0 } }
   };
+  if (isPreview) {
+    verification.preview = true;
+    verification.quality = { ...verification.quality, method: "source-stream-marker-preview" };
+  }
   const name = String(request.file?.name || "document.pdf").replace(/\.pdf$/i, "") + "-edited.pdf";
   return {
     file: new File([marker.bytes], name, { type: "application/pdf" }),
@@ -13110,81 +13210,72 @@ function markerResult(marker, request, hash, fontSnapshot) {
     warnings
   };
 }
-async function prepare(request = {}) {
-  const fontSnapshot = captureFonts(request.fontSnapshot);
-  const { requestedEdits, fileHash } = readEditSnapshot(request);
-  const { bytes: bytes2, hash } = await source({ ...request, fileHash });
-  if (!Array.isArray(requestedEdits)) throw new ParagraphPdfError("invalid", "An edits array or falsify.paper-edits.v1 snapshot is required.");
-  const enabled = requestedEdits.filter((edit) => edit?.enabled !== false);
-  if (!enabled?.length) throw new ParagraphPdfError("no-edits", "At least one enabled edit is required.");
-  const edits = enabled.map((e, index) => ({ id: e?.id || `edit-${index}`, pageIndex: e?.pageIndex, before: e?.before, after: e?.after }));
-  const editBytes = await sourceBytesForFigure(bytes2, edits, request);
-  let marker = null;
+async function trySourceMarker(editBytes, edits, fontSnapshot, signal) {
   try {
     const mupdf = await import("./browser-pdf-vendor/mupdf.js");
-    checkAbort(request.signal);
-    marker = await trySourceMarkerEdits({ bytes: editBytes, edits, fontSnapshot, signal: request.signal }, { mupdf, scanTextShows });
+    checkAbort(signal);
+    return await trySourceMarkerEdits({ bytes: editBytes, edits, fontSnapshot, signal }, { mupdf, scanTextShows });
   } catch {
-    checkAbort(request.signal);
+    checkAbort(signal);
+    return null;
   }
-  checkAbort(request.signal);
-  if (marker) {
-    await rejectBrokenFigure(bytes2, marker.bytes, edits, request.signal);
-    return markerResult(marker, request, hash, fontSnapshot);
-  }
-  const { engineFactory: createEngine, info } = await loadRuntime();
-  let tableProof;
+}
+async function deriveTables(bytes2, sha, signal) {
   try {
     const mupdf = await import("./browser-pdf-vendor/mupdf.js");
-    checkAbort(request.signal);
-    tableProof = await deriveSourceTables(bytes2, hash, mupdf);
+    checkAbort(signal);
+    return await deriveSourceTables(bytes2, sha, mupdf);
   } catch {
-    checkAbort(request.signal);
-    tableProof = { sha: hash, unavailable: true };
+    checkAbort(signal);
+    return { sha, unavailable: true };
   }
-  const proofs = /* @__PURE__ */ new Map([[hash, tableProof]]);
-  const engineFactory = async (input) => {
-    const digest4 = input instanceof Uint8Array ? hex(input) : null;
-    if (digest4 && !proofs.has(digest4)) {
-      let proof;
-      try {
-        const mupdf = await import("./browser-pdf-vendor/mupdf.js");
-        checkAbort(request.signal);
-        proof = await deriveSourceTables(input, digest4, mupdf);
-      } catch {
-        checkAbort(request.signal);
-        proof = { sha: digest4, unavailable: true };
-      }
-      proofs.set(digest4, proof);
-    }
+}
+async function getSourceTables(bytes2, sha, signal) {
+  const cached = tableCache.get(sha);
+  if (cached) return cached;
+  const proof = await deriveTables(bytes2, sha, signal);
+  return proof.unavailable ? proof : tableCache.set(sha, proof);
+}
+async function bindIntermediateTables(engine, input, tableProof, localProofs, signal) {
+  if (!(tableProof.pages && engine.pageCount > tableProof.pages.length)) {
+    bindSourceTables(engine, null, null);
+    return;
+  }
+  const digest4 = await hexAsync(input);
+  if (!localProofs.has(digest4)) localProofs.set(digest4, await deriveTables(input, digest4, signal));
+  bindSourceTables(engine, input, localProofs.get(digest4), digest4);
+}
+function makeEngineFactory(createEngine, fontSnapshot, editBytes, editHash, tableProof, signal) {
+  const localProofs = /* @__PURE__ */ new Map();
+  return async (input) => {
     const engine = await createEngine(input, fontSnapshot);
+    try {
+      if (input === editBytes) bindSourceTables(engine, input, tableProof, editHash);
+      else if (input) await bindIntermediateTables(engine, input, tableProof, localProofs, signal);
+    } catch (error2) {
+      engine.close();
+      throw error2;
+    }
     const open = engine.open.bind(engine);
     engine.open = (data, ...args) => {
       const result = open(data, ...args);
-      bindSourceTables(engine, data, data instanceof Uint8Array ? proofs.get(hex(data)) : null);
+      if (data === editBytes) bindSourceTables(engine, data, tableProof, editHash);
+      else bindSourceTables(engine, null, null);
       return result;
     };
-    if (input) bindSourceTables(engine, input, proofs.get(digest4));
     return engine;
   };
-  checkAbort(request.signal);
-  const reconciled = await reconcileEdits(editBytes, edits, engineFactory, request.signal);
-  const { pdf, report } = await editPdf({ sourceBytes: editBytes, edits: reconciled.edits, reflow: true }, {
-    engineFactory,
-    runtimeInfo: info,
-    draft: true,
-    documentFlow: "compatible-groups",
-    annotationAdapter: lazyAnnotationAdapter(request.signal),
-    limits: { ...LIMITS, maxEdits: Number.MAX_SAFE_INTEGER }
-  });
-  checkAbort(request.signal);
-  const sha2562 = hex(pdf);
+}
+function buildVerification(report, isPreview, { hash, sha256: sha2562, fontSnapshot, info, reconciliation }) {
   const warnings = [
     ...report.warnings || [],
     ...report.selfCheck?.warnings || [],
     { code: "edited_page_color_serialization", severity: "warning" }
   ];
-  const status = report.ok === true && report.selfCheck?.status === "passed" ? warnings.some((w) => w.severity === "warning") ? "warning" : "applied" : "failed";
+  const previewSkipped = isPreview && report.selfCheck?.method === "preview-skipped" && !report.selfCheck.failures?.length;
+  const reportOut = previewSkipped ? { ...report, ok: null, status: "preview-unverified", selfCheck: { ...report.selfCheck, ok: null, status: "skipped" } } : report;
+  const passed = previewSkipped || report.ok === true && report.selfCheck?.status === "passed";
+  const status = passed ? warnings.some((w) => w.severity === "warning") ? "warning" : "applied" : "failed";
   const verification = {
     schema: "falsify.paragraph-pdf.v1",
     engine: RUNTIME.engine,
@@ -13203,10 +13294,49 @@ async function prepare(request = {}) {
     warnings,
     runtime: info,
     quality: { independent: false, method: "PDFium saved-file self-check", limitations: "Same-engine structural checks; independent typography and visual QA are required." },
-    reconciliation: reconciled.diagnostics,
-    report
+    reconciliation,
+    report: reportOut
   };
-  await rejectBrokenFigure(bytes2, pdf, edits, request.signal);
+  if (isPreview) {
+    verification.preview = true;
+    verification.quality.method = "preview-skipped";
+  }
+  return { verification, warnings };
+}
+async function prepare(request = {}) {
+  const fontSnapshot = captureFonts(request.fontSnapshot);
+  const { requestedEdits, fileHash } = readEditSnapshot(request);
+  const { bytes: bytes2, hash } = await source({ ...request, fileHash });
+  const isPreview = request.preview === true;
+  if (!Array.isArray(requestedEdits)) throw new ParagraphPdfError("invalid", "An edits array or falsify.paper-edits.v1 snapshot is required.");
+  const enabled = requestedEdits.filter((edit) => edit?.enabled !== false);
+  if (!enabled?.length) throw new ParagraphPdfError("no-edits", "At least one enabled edit is required.");
+  const edits = enabled.map((e, index) => ({ id: e?.id || `edit-${index}`, pageIndex: e?.pageIndex, before: e?.before, after: e?.after }));
+  const editBytes = await sourceBytesForFigure(bytes2, edits, request);
+  const editHash = editBytes === bytes2 ? hash : await hexAsync(editBytes);
+  const marker = await trySourceMarker(editBytes, edits, fontSnapshot, request.signal);
+  checkAbort(request.signal);
+  if (marker) {
+    if (!isPreview) await rejectBrokenFigure(bytes2, hash, marker.bytes, edits, request.signal);
+    return markerResult(marker, request, hash, fontSnapshot, isPreview);
+  }
+  const [{ engineFactory: createEngine, info }, tableProof] = await Promise.all([loadRuntime(), getSourceTables(editBytes, editHash, request.signal)]);
+  const engineFactory = makeEngineFactory(createEngine, fontSnapshot, editBytes, editHash, tableProof, request.signal);
+  checkAbort(request.signal);
+  const reconciled = await reconcileEdits(editBytes, editHash, edits, engineFactory, request.signal);
+  const { pdf, report } = await editPdf({ sourceBytes: editBytes, edits: reconciled.edits, reflow: true }, {
+    engineFactory,
+    runtimeInfo: info,
+    draft: true,
+    documentFlow: "compatible-groups",
+    annotationAdapter: lazyAnnotationAdapter(request.signal),
+    quality: isPreview ? PREVIEW_QUALITY : void 0,
+    limits: { ...LIMITS, maxEdits: Number.MAX_SAFE_INTEGER }
+  });
+  checkAbort(request.signal);
+  const sha2562 = await hexAsync(pdf);
+  const { verification, warnings } = buildVerification(report, isPreview, { hash, sha256: sha2562, fontSnapshot, info, reconciliation: reconciled.diagnostics });
+  if (!isPreview) await rejectBrokenFigure(bytes2, hash, pdf, edits, request.signal);
   const name = String(request.file?.name || "document.pdf").replace(/\.pdf$/i, "") + "-edited.pdf";
   return {
     file: new File([pdf], name, { type: "application/pdf" }),

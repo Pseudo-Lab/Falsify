@@ -10,9 +10,11 @@ export async function deriveSourceTables(bytes, sha, mupdf) {
   return {sha, pages:model.pages.map(p=>({width:p.width,height:p.height,rotation:p.rotation})),
     cells:model.tables.filter(t=>t.ruled).flatMap(t=>t.cells.map(c=>({pageIndex:t.pageIndex,bbox:[...c.bbox]})))};
 }
-export function bindSourceTables(engine, bytes, provenance) {
+// bytesSha, when given, is the caller's digest of these exact bytes.
+export function bindSourceTables(engine, bytes, provenance, bytesSha) {
   bindings.delete(engine);
-  if(bytes instanceof Uint8Array && provenance && hex(bytes)===provenance.sha) bindings.set(engine,provenance);
+  if(!provenance) return;
+  if(bytes instanceof Uint8Array && (typeof bytesSha==='string' ? bytesSha : hex(bytes))===provenance.sha) bindings.set(engine,provenance);
 }
 export function sourceTableCells(engine) {
   const proof=bindings.get(engine);
