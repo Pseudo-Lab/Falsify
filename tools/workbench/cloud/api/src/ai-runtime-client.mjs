@@ -68,11 +68,22 @@ export function runtimeConfig(env) {
   };
 }
 
-function runtimeFailure(status) {
+function sanitizeRetryAfter(value) {
+  const raw = (value || '').trim();
+  if (/^[1-9][0-9]{0,7}$/.test(raw)) return raw;
+  const httpDate = /^[A-Za-z]{3,9}, (?:\d{2} [A-Za-z]{3} \d{4}|\d{2}-[A-Za-z]{3}-\d{2}) \d{2}:\d{2}:\d{2} GMT$/;
+  const asctime = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+  return (httpDate.test(raw) || asctime.test(raw)) && Number.isFinite(Date.parse(raw)) ? raw : '';
+}
+
+function runtimeFailure(status, headers) {
   if (status === 404) return new AiError(404, 'not_found');
   if (status === 409) return new AiError(409, 'idempotency_conflict');
   if (status === 413) return new AiError(413, 'payload_too_large');
-  if (status === 429) return new AiError(429, 'rate_limited');
+  if (status === 429) {
+    const retry = sanitizeRetryAfter(headers?.get?.('retry-after'));
+    return new AiError(429, 'rate_limited', retry ? { 'Retry-After': retry } : {});
+  }
   if (status === 400 || status === 415 || status === 422) return new AiError(400, 'invalid_request');
   // Includes a rejected service token: the runtime refusing us is our outage, not the user's error.
   return new AiError(503, 'ai_unavailable');
@@ -106,7 +117,7 @@ async function send(env, pathname, { method = 'GET', ownerId, headers = {}, body
 
 async function readRuntimeJson(response) {
   if (response.status >= 300 && response.status < 400) aiFail(503, 'ai_unavailable');
-  if (response.status < 200 || response.status >= 300) throw runtimeFailure(response.status);
+  if (response.status < 200 || response.status >= 300) throw runtimeFailure(response.status, response.headers);
   let text;
   try {
     text = await response.text();
@@ -146,6 +157,9 @@ export async function createRuntimeJob(env, { ownerId, payload }) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
+  if (response.status === 404 && response.headers.get('x-falsify-upload-missing') === '1') {
+    aiFail(404, 'upload_expired');
+  }
   return { status: response.status, snapshot: await readRuntimeJson(response) };
 }
 
@@ -211,6 +225,6 @@ export async function getRuntimeArtifact(env, { ownerId, jobId, artifactId }) {
     headers: { Accept: '*/*' },
   });
   if (response.status >= 300 && response.status < 400) aiFail(503, 'ai_unavailable');
-  if (!response.ok) throw runtimeFailure(response.status);
+  if (!response.ok) throw runtimeFailure(response.status, response.headers);
   return response;
 }

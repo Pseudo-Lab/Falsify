@@ -470,6 +470,7 @@
       return '';
     }
     function describe(error,context){
+      if(error?.code==='upload_expired') return '서버에서 PDF가 만료됐어요. 같은 파일을 다시 선택해 주세요.';
       const closed=operatorOnlyModelText(error);
       if(closed) return closed;
       if(error&&error.kind==='local'&&error.message) return String(error.message);
@@ -1054,9 +1055,9 @@
         name:safeName(upload.name)||name,mime,
         bytes:positiveInt(upload.bytes)||bytes.byteLength,deduplicated:upload.deduplicated===true};
     }
-    async function ensureUpload(){
+    async function ensureUpload(expected){
       /* An upload id restored from the session needs no local file: the server already owns those bytes. */
-      if(state.upload&&(!state.fileSha||state.upload.sha256===state.fileSha)) return state.upload;
+      if(!expected&&state.upload&&(!state.fileSha||state.upload.sha256===state.fileSha)) return state.upload;
       const file=state.file;
       if(!file) throw Object.assign(Error('no file'),{kind:'local',message:'검토할 파일을 먼저 고르세요.'});
       if(!state.fileSha) throw Object.assign(Error('no hash'),{kind:'local'});
@@ -1077,8 +1078,8 @@
       const mime='application/pdf';
       const name=safeName(file.name)||'upload.bin';
       const descriptor=await postUpload(bytes,mime,name);
-      if(descriptor.sha256!==state.fileSha){
-        throw Object.assign(Error('hash mismatch'),{kind:'protocol'});
+      if(descriptor.sha256!==state.fileSha||(expected&&(descriptor.id!==expected.id||descriptor.sha256!==expected.sha256))){
+        throw Object.assign(Error('upload mismatch'),{kind:'protocol'});
       }
       state.upload=descriptor;
       storeUpload(descriptor);
@@ -1228,20 +1229,36 @@
         model:input.model,effort:input.effort
       });
     }
-    async function submitReviewJob(body){
+    async function submitJob(body){
       const data=await jsonCall('/v1/ai/jobs',{
         method:'POST',token:currentToken(),headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(body),timeout:TIMEOUTS.job
+        body,timeout:TIMEOUTS.job
       });
       const job=data.job&&typeof data.job==='object'?data.job:null;
       if(!job||typeof job.id!=='string'||!job.id) throw Object.assign(Error('bad job'),{kind:'protocol'});
       return {job,replayed:data.replayed===true};
     }
+    async function retryOnExpiredUpload(body,upload,wasAmbiguous){
+      const serialized=JSON.stringify(body);
+      for(const retry of [false,true]){
+        try{return await submitJob(serialized);}
+        catch(error){
+          if(error.status!==404||error.code!=='upload_expired') throw Object.assign(error,{stage:'submit'});
+          if(state.upload?.id===upload.id) state.upload=null;
+          if(readUploadStore()?.id===upload.id) dropStore(UPLOAD_KEY);
+          if(wasAmbiguous) throw Object.assign(Error('이전 제출의 접수 여부를 확인하기 전에 PDF가 만료됐어요. 새 작업을 시작할지 결정해 주세요.'),{kind:'local'});
+          if(retry||!state.file||state.fileSha!==upload.sha256) throw error;
+          await ensureUpload(upload);
+        }
+      }
+    }
+    function ambiguousSubmit(error){
+      return error.stage==='submit'&&(['network','timeout','protocol'].includes(error.kind)||error.status>=500);
+    }
     function handleReviewFailure(error,digest,key,input,upload){
       if(sessionEnded(error)) return;
-      if(error&&error.kind==='local'&&error.message){fail(error.message);return;}
-      if(error&&(error.kind==='network'||error.kind==='timeout')){
-        if(key) saveReviewRun(digest,key,input,upload,'',true);
+      if(ambiguousSubmit(error)){
+        saveReviewRun(digest,key,input,upload,'',true);
         fail('제출 응답을 확인하지 못했습니다. 자동으로 다시 보내지 않았습니다. 같은 입력으로 다시 실행하면 기존 요청 키를 재사용합니다.');
         return;
       }
@@ -1274,17 +1291,16 @@
         digest=await digestOf(reviewKeyInput(input.role,upload,input));
         state.activeDigest=digest;
         state.jobKind='review';
-        if(input.role==='red') state.reviewUpload=upload;
         /* Only a run that may still be in progress keeps its key; anything finished gets a fresh one. */
         const existing=readRunsDoc().runs[digest];
         key=existing&&!existing.done?existing.key:newJobKey();
         state.busy='submit';
         setStatus('작업을 접수하는 중…');
         const body=reviewBody(input.role,input,upload,key);
-        const {job,replayed}=await submitReviewJob(body);
+        const {job,replayed}=await retryOnExpiredUpload(body,upload,existing?.pending===true);
         saveReviewRun(digest,key,input,upload,job.id,false);
         state.busy='';
-        if(input.role==='red') resetCandidates();
+        if(input.role==='red'){state.reviewUpload=upload;resetCandidates();}
         applyJob(job,{replayed});
       }catch(error){
         handleReviewFailure(error,digest,key,input,upload);
@@ -1460,19 +1476,13 @@
       }
       return '';
     }
-    function saveApplyRun(digest,key,review,reviewUpload,model,effort,jobId){
+    const unconfirmedApply='이전 적용 요청의 접수 여부를 확인하지 못했습니다. 같은 변경을 선택하고 같은 모델·강도로 다시 적용하면 기존 요청 키를 재사용해 중복 적용을 방지합니다.';
+    function saveApplyRun(digest,key,review,reviewUpload,model,effort,jobId,pending=false){
       saveRun(digest,{
         key,role:'red',uploadId:reviewUpload.id,
-        sha256:reviewUpload.sha256,jobId,pending:false,kind:'apply',
+        sha256:reviewUpload.sha256,jobId:jobId||'',pending:pending===true,kind:'apply',
         reviewJobId:review.id,model,effort
       });
-    }
-    async function submitApplyJob(serialized){
-      const data=await jsonCall('/v1/ai/jobs',{method:'POST',token:currentToken(),
-        headers:{'Content-Type':'application/json'},body:serialized,timeout:TIMEOUTS.job});
-      const job=data.job&&typeof data.job==='object'?data.job:null;
-      if(!job||typeof job.id!=='string'||!job.id) throw Object.assign(Error('bad job'),{kind:'protocol'});
-      return {job,replayed:data.replayed===true};
     }
     function resolvedApplyChoice(){
       const redRole=currentRole()==='red';
@@ -1499,12 +1509,14 @@
       state.busy='apply';state.error='';state.editedStatus='';
       setStatus('선택한 변경을 PDF에 적용하는 작업을 접수하는 중…');
       render();
+      let digest,key;
       try{
-        const digest=await digestOf(applyKeyInput(reviewUpload,model,effort,edits,visualEdits));
+        digest=await digestOf(applyKeyInput(reviewUpload,model,effort,edits,visualEdits));
         state.activeDigest=digest;
-        const key=newJobKey();
+        const existing=readRunsDoc().runs[digest];
+        key=existing&&!existing.done?existing.key:newJobKey();
         const body=applyBody(reviewUpload,key,model,effort,edits,visualEdits);
-        const {job,replayed}=await submitApplyJob(JSON.stringify(body));
+        const {job,replayed}=await retryOnExpiredUpload(body,reviewUpload,existing?.pending===true);
         saveApplyRun(digest,key,review,reviewUpload,model,effort,job.id);
         rememberApplyEdits(job.id,picked.text);
         state.jobKind='apply';
@@ -1512,7 +1524,10 @@
         applyJob(job,{replayed});
         state.status='선택한 변경을 적용하는 작업을 접수했습니다. 완료되면 수정본 PDF를 BLUE로 넘길 수 있습니다.';
       }catch(error){
-        if(!sessionEnded(error)) fail(describe(error,'apply'));
+        if(ambiguousSubmit(error)){
+          saveApplyRun(digest,key,review,reviewUpload,model,effort,'',true);
+          fail(unconfirmedApply);
+        }else if(!sessionEnded(error)) fail(describe(error,'apply'));
       }finally{
         state.busy='';render();
       }
@@ -1749,7 +1764,11 @@
       state.jobKind='apply';
       state.reviewUpload=reviewUploadDescriptor(entry,upload);
       if(upload) state.upload=upload;
-      if(!entry.jobId) return;
+      if(!entry.jobId){
+        if(entry.reviewJobId) await restoreReview(entry.reviewJobId);
+        if(entry.pending) setStatus(unconfirmedApply);
+        return;
+      }
       state.status='이전 적용 작업을 불러오는 중…';
       render();
       await refreshJob(entry.jobId);

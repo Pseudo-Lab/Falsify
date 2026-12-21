@@ -600,3 +600,308 @@ test('the saved batch keeps accepted job ids and labels only and resumes for the
   assert.equal(reload.of('submit').length, 0);
   assert.ok(reload.runner.getRuns().every(r => r.state === 'completed' && r.gradeState === 'graded'));
 });
+
+const expiry = { status: 404, code: 'upload_expired', retryable: false };
+const limited = { status: 429, retryAfter: 5 };
+const rejectWith = fields => Promise.reject(Object.assign(new Error(fields.code), fields));
+const done = call => ({ job: completedJob(call.body.idempotencyKey) });
+
+test('five expired PDFs share one replacement each across cells, the sixth uploads once', async () => {
+  const papers = Array.from({ length: 6 }, (_, i) => ({ hash: sha('paper' + i), label: i + '.pdf' }));
+  const runs = plan({ papers, prompts: [PROMPT_1, PROMPT_2] });
+  const uploads = new Map(), accepted = [];
+  const h = harness({ runs, handlers: {
+    upload: call => {
+      const index = parseInt(call.opts.headers['X-Falsify-File-Name'], 10);
+      const id = 'pdf-' + index;
+      uploads.set(id, (uploads.get(id) || 0) + 1);
+      return { upload: { id, sha256: papers[index].hash, deduplicated: uploads.get(id) > 1 } };
+    },
+    submit: call => {
+      const { uploadId, idempotencyKey } = call.body;
+      if (uploadId !== 'pdf-0' && uploads.get(uploadId) === 1) return rejectWith(expiry);
+      accepted.push(idempotencyKey);
+      return done(call);
+    },
+  } });
+  await h.start();
+  for (const paper of papers) await h.flush();
+  assert.deepEqual([...uploads.values()], [1, 2, 2, 2, 2, 2]);
+  assert.equal(accepted.length, 12);
+  assert.equal(new Set(accepted).size, 12);
+  assert.deepEqual(new Set(h.of('submit').map(c => c.body.idempotencyKey)), new Set(accepted));
+  assert.ok(runs.every(r => r.state === 'completed'));
+});
+
+// Park the original POSTs so a sibling can reply after the replacement has already succeeded or failed.
+async function parkedBatch(repeats, submit = done, replace) {
+  const pending = Array.from({ length: repeats }, () => Promise.withResolvers());
+  const runs = plan({ repeats });
+  const h = harness({ runs, handlers: {
+    upload: (call, calls, defaults) => replace && h.of('upload').length === 2 ? replace() : defaults.upload(),
+    submit: call => pending[h.of('submit').length - 1]?.promise ?? submit(call),
+  } });
+  await h.start();
+  assert.equal(h.of('submit').length, repeats);
+  return { ...h, runs, pending };
+}
+
+for (const outcome of ['success', 'expired again', '415', 'changed id', 'changed hash']) {
+  test('late old 404 shares the replacement after ' + outcome, async () => {
+    const replace = {
+      '415': () => rejectWith({ status: 415 }),
+      'changed id': () => ({ upload: { id: 'new-id', sha256: PAPER_A.hash } }),
+      'changed hash': () => ({ upload: { id: 'upload-1', sha256: PAPER_B.hash } }),
+    }[outcome];
+    const h = await parkedBatch(2, call => outcome === 'expired again' && h.of('upload').length === 2
+      ? rejectWith(expiry) : done(call), replace);
+    for (const post of h.pending) { post.reject(expiry); await h.flush(); }
+    assert.equal(h.of('upload').length, 2);
+    assert.equal(h.of('submit').length, replace ? 2 : outcome === 'success' ? 4 : 3);
+    assert.equal(h.runner.getState().cooldown.upload, null);
+    assert.ok(h.runs.every(r => r.state === (outcome === 'success' ? 'completed' : 'failed')));
+    if (outcome !== 'success') {
+      h.runner.retryFailed();
+      await h.flush();
+      assert.equal(h.of('upload').length, 3);
+      assert.ok(h.runs.every(r => r.state === 'completed'));
+    }
+  });
+}
+
+for (const mode of ['re-expiry', '415', 'retry sibling']) {
+  test('429 waiter cannot restart recovery after ' + mode, async () => {
+    const h = await parkedBatch(3, call => {
+      const first = h.of('submit')[0].body.idempotencyKey;
+      const waiter = h.of('submit')[2].body.idempotencyKey;
+      return call.body.idempotencyKey === (mode === 'retry sibling' ? waiter : first) ? rejectWith(expiry) : done(call);
+    }, mode === '415' ? () => rejectWith({ status: 415 }) : undefined);
+    h.pending[0].reject(expiry);
+    await h.flush();
+    h.pending[2].reject(limited);
+    h.pending[1].resolve({ job: { id: 'failed-job', state: 'failed' } });
+    await h.flush();
+    assert.equal(h.of('upload').length, 2);
+    if (mode === 'retry sibling') {
+      assert.equal(h.runner.summary().counts.completed, 1);
+      assert.equal(h.runner.summary().counts.failed, 1);
+    }
+    h.runner.retryFailed();
+    await h.clock.advance(5000);
+    await h.flush();
+    assert.equal(h.of('upload').length, 2);
+    assert.equal(h.runner.summary().counts.failed, mode === 'retry sibling' ? 1 : 3);
+    assert.equal(h.runs.find(r => r.idempotencyKey === h.of('submit')[2].body.idempotencyKey).error, 'upload_expired');
+  });
+}
+
+for (const action of ['cancelAll', 'pause', 'connection change']) {
+  test(action + ' during replacement preserves the key and stops the job POST', async () => {
+    const upload = Promise.withResolvers();
+    const h = await parkedBatch(1, done, () => upload.promise);
+    h.pending[0].reject(expiry);
+    await h.flush();
+    const [run] = h.runs;
+    const { idempotencyKey, requestHash } = run;
+    if (action === 'connection change') h.gen.value++;
+    else h.runner[action]();
+    upload.resolve({ upload: { id: run.uploadId, sha256: run.paperHash } });
+    await h.flush();
+    assert.equal(h.of('submit').length, 1);
+    assert.equal(run.state, action === 'cancelAll' ? 'cancelled' : 'pending');
+    assert.equal(run.idempotencyKey, idempotencyKey);
+    assert.equal(run.requestHash, requestHash);
+    assert.equal(h.runner.getState().authPaused, action === 'connection change');
+  });
+}
+
+for (const reason of ['server', 'network', 'truncated']) {
+  test(reason + ' followed by expiry never automatically replaces a possibly accepted POST', async () => {
+    const h = await parkedBatch(1, () => rejectWith(expiry));
+    if (reason === 'truncated') h.pending[0].resolve({ job: {} });
+    else h.pending[0].reject(reason === 'server' ? { status: 503 } : new Error('offline'));
+    await h.flush();
+    assert.equal(h.runner.getState().cooldown.submit.reason, reason === 'server' ? 'server' : 'network');
+    h.runner.retryFailed();
+    await h.flush();
+    assert.equal(h.runs[0].error, 'upload_expired');
+    assert.equal(h.runs[0].state, 'failed');
+    assert.equal(h.of('upload').length, 1);
+    assert.deepEqual(h.of('submit').map(c => c.body), Array(2).fill(h.of('submit')[0].body));
+  });
+}
+
+test('429 and 503 preserve the timer and manual block in both arrival orders', async () => {
+  for (const errors of [[limited, { status: 503 }], [{ status: 503 }, limited]]) {
+    for (const earlyRetry of [false, true]) {
+      const h = await parkedBatch(2);
+      for (const [i, error] of errors.entries()) { h.pending[i].reject(error); await h.flush(); }
+      const until = h.clock.now() + 5000;
+      assert.deepEqual(h.runner.getState().cooldown.submit, { blocked: true, reason: 'server', until });
+      if (earlyRetry) {
+        h.runner.retryFailed();
+        assert.deepEqual(h.runner.getState().cooldown.submit, { blocked: false, reason: '', until });
+      }
+      await h.clock.advance(4999);
+      assert.equal(h.of('submit').length, 2);
+      await h.clock.advance(1);
+      assert.equal(h.of('submit').length, earlyRetry ? 4 : 2);
+      if (!earlyRetry) assert.deepEqual(h.runner.getState().cooldown.submit, { blocked: true, reason: 'server', until: 0 });
+    }
+  }
+});
+
+test('retry keeps the longest timer and both pauses', async () => {
+  const h = await parkedBatch(3);
+  h.pending[0].reject(limited);
+  h.pending[1].reject({ status: 429, retryAfter: 1 });
+  h.pending[2].reject({ code: 'auth_required' });
+  await h.flush();
+  h.runner.pause();
+  h.runner.retryFailed();
+  const { paused, authPaused, cooldown } = h.runner.getState();
+  assert.ok(paused && authPaused);
+  assert.equal(cooldown.submit.until, h.clock.now() + 5000);
+  await h.clock.advance(5000);
+  assert.equal(h.of('submit').length, 3);
+});
+
+const missingJob = { status: 404, code: 'not_found' };
+test('a failed status GET keeps its job ID and retries GET only, including after reload', async () => {
+  for (const reload of [false, true]) {
+    const h = harness({ runs: plan(), handlers: { poll: (call, calls, defaults) =>
+      h.of('poll').length === 1 ? rejectWith(missingJob) : defaults.poll(call) } });
+    await h.start();
+    const id = h.runner.getRuns()[0].jobId;
+    await h.clock.advance(2000);
+    const retry = reload ? harness({ storage: h.store }) : h;
+    const [run] = reload ? retry.runner.resumePersisted() : retry.runner.getRuns();
+    if (reload) assert.equal(run.promptText, '');
+    assert.deepEqual([run.state, run.error, run.jobId], ['failed', 'poll_failed', id]);
+    retry.runner.retryFailed();
+    await retry.clock.advance(5000);
+    assert.equal(retry.of('poll').at(-1).path, '/v1/ai/jobs/' + id);
+    assert.equal(retry.of('submit').length, reload ? 0 : 1);
+    assert.deepEqual([run.state, run.error, retry.grades.length], ['completed', '', 1]);
+  }
+});
+
+test('a restored grade retry can read the result again after a 404 and grade once', async () => {
+  const h = harness({ runs: plan(), grade: () => rejectWith({ status: 503 }) });
+  await h.start();
+  await h.clock.advance(2000);
+  const reload = harness({ storage: h.store, handlers: { poll: (call, calls, defaults) =>
+    reload.of('poll').length === 1 ? rejectWith(missingJob) : defaults.poll(call) } });
+  const [run] = reload.runner.resumePersisted();
+  assert.equal(reload.runner.retryGrade(run.runKey), true);
+  await reload.flush();
+  assert.equal(run.error, 'poll_failed');
+  assert.equal(reload.runner.retryGrade(run.runKey), true);
+  await reload.flush();
+  reload.runner.resume();
+  await reload.clock.advance(12000);
+  assert.deepEqual(reload.calls.map(c => c.route), ['poll', 'poll']);
+  assert.deepEqual([run.state, run.error, run.gradeState, reload.grades.length], ['completed', '', 'graded', 1]);
+});
+
+for (const order of ['resume', 'cancel before running', 'cancel before 404', '404 before cancel']) {
+  test('slow status GET settles and grades once: ' + order, async () => {
+    const get = Promise.withResolvers(), cancel = Promise.withResolvers();
+    const h = harness({ runs: plan(), handlers: {
+      poll: (call, calls, defaults) => h.of('poll').length === 1 ? get.promise : defaults.poll(call),
+      cancel: () => cancel.promise,
+    } });
+    await h.start();
+    const [run] = h.runner.getRuns();
+    const result = { job: completedJob(run.jobId) };
+    await h.clock.advance(2000);
+    if (order === 'resume') {
+      h.runner.resume();
+      await h.clock.advance(12000);
+      assert.equal(h.of('poll').length, 1);
+      get.resolve(result);
+    } else {
+      h.runner.cancelAll();
+      if (order === '404 before cancel') {
+        get.reject(missingJob);
+        await h.flush();
+        assert.equal(run.error, 'poll_failed');
+        cancel.resolve(result);
+      } else {
+        cancel.resolve(result);
+        await h.flush();
+        assert.equal(run.state, 'completed');
+        if (order === 'cancel before running') get.resolve({ job: { state: 'running' } });
+        else get.reject(missingJob);
+      }
+    }
+    await h.flush();
+    await h.clock.advance(12000);
+    assert.equal(h.of('poll').length, 1);
+    assert.deepEqual([run.state, run.error, run.gradeState, h.grades.length], ['completed', '', 'graded', 1]);
+  });
+}
+
+test('running polls reschedule and a manual 429 wakes only the unfinished job', async () => {
+  const h = harness({ runs: plan(), handlers: { poll: (call, calls, defaults) => {
+    if (h.of('poll').length === 1) return { job: { state: 'running' } };
+    if (h.of('poll').length === 2) return rejectWith({ status: 429 });
+    return defaults.poll(call);
+  } } });
+  await h.start();
+  await h.clock.advance(2000);
+  await h.clock.advance(3000);
+  assert.equal(h.runner.getState().cooldown.poll.reason, 'rate_limited');
+  h.runner.retryFailed();
+  await h.clock.advance(5000);
+  h.runner.resume();
+  await h.clock.advance(12000);
+  assert.equal(h.of('poll').length, 3);
+  assert.equal(h.grades.length, 1);
+});
+
+test('a 503 during a connection change stays ambiguous after reconnect', async () => {
+  const h = await parkedBatch(1, () => rejectWith(expiry));
+  h.gen.value++;
+  h.pending[0].reject({ status: 503 });
+  await h.flush();
+  assert.equal(h.runner.getState().authPaused, true);
+  h.runner.resume();
+  await h.flush();
+  assert.equal(h.runs[0].state, 'failed');
+  assert.equal(h.runs[0].error, 'upload_expired');
+  assert.equal(h.of('submit').length, 2);
+  assert.equal(h.of('upload').length, 2, 'one upload for each connection, no replacement');
+});
+
+test('a replacement rejected while all cells wait for Retry-After stays failed', async () => {
+  const h = await parkedBatch(2, done, () => rejectWith({ status: 415 }));
+  h.pending[0].reject(limited);
+  await h.flush();
+  h.pending[1].reject(expiry);
+  await h.flush();
+  assert.equal(h.of('upload').length, 2);
+  await h.clock.advance(5000);
+  assert.equal(h.of('upload').length, 2);
+  assert.equal(h.of('submit').length, 2);
+  assert.ok(h.runs.every(r => r.state === 'failed' && r.error === 'upload_expired'));
+});
+
+test('a blocked grade lookup after reload waits for manual retry and skips already graded jobs', async () => {
+  const h = harness({ runs: plan({ repeats: 2 }), grade: n => n === 1 ? rejectWith({ status: 503 }) : GRADED });
+  await h.start();
+  await h.clock.advance(2000);
+  const reload = harness({ storage: h.store, handlers: { poll: (call, calls, defaults) =>
+    reload.of('poll').length === 1 ? rejectWith({ status: 503 }) : defaults.poll(call) } });
+  const run = reload.runner.resumePersisted().find(r => r.gradeState === 'error');
+  reload.runner.retryGrade(run.runKey);
+  await reload.flush();
+  assert.equal(reload.runner.getState().cooldown.poll.reason, 'server');
+  await reload.clock.advance(12000);
+  assert.equal(reload.calls.length, 1);
+  reload.runner.retryFailed();
+  await reload.clock.advance(12000);
+  assert.deepEqual(reload.calls.map(c => c.path), Array(2).fill('/v1/ai/jobs/' + run.jobId));
+  assert.equal(run.gradeState, 'graded');
+  assert.equal(reload.grades.length, 1);
+});

@@ -365,6 +365,7 @@
     const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), slots: maxSlots, autoGrade: true,
       paused: false, authPaused: false, cancelled: false, cooldown: { submit: null, upload: null, poll: null },
       uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: 0, pollTimers: new Map(),
+      uploadRecovery: new Map(), recoveredRuns: new Set(), ambiguousRuns: new Set(), polling: new Set(),
       runFindings: new Map(), teamBatchGen: null, pollAttempts: new Map(), listeners: new Set() };
 
     function changed() {
@@ -384,20 +385,32 @@
     const genChanged = () => usesAiAuth && d.getConnectionGen() !== st.startGen;
     const runByKey = key => st.runs.find(r => r.runKey === key);
 
-    /* Cut #4: one shared cooldown per request kind. A 429 without Retry-After waits for resume(). */
+    const ensureCooldown = kind => st.cooldown[kind] ??= { until: 0, timer: null, blocked: false, reason: '' };
+    const blockCooldown = (kind, reason) => Object.assign(ensureCooldown(kind), { blocked: true, reason });
+    function clearBlockedCooldowns() {
+      for (const [kind, c] of Object.entries(st.cooldown)) if (c?.blocked) {
+        Object.assign(c, { blocked: false, reason: '' });
+        if (!(c.until > d.nowFn())) clearCooldown(kind);
+      }
+    }
     function cooling(kind) {
       const c = st.cooldown[kind];
       return Boolean(c) && (c.blocked || c.until > d.nowFn());
     }
     function coolDown(kind, error) {
       const seconds = Number(error.retryAfter);
-      if (st.cooldown[kind]?.timer) d.clearTimeoutFn(st.cooldown[kind].timer);
-      if (!(seconds > 0)) { st.cooldown[kind] = { blocked: true, until: 0 }; return; }
-      const timer = d.setTimeoutFn(() => { st.cooldown[kind] = null; pump(); }, seconds * 1000);
-      st.cooldown[kind] = { blocked: false, until: d.nowFn() + seconds * 1000, timer };
+      const c = ensureCooldown(kind);
+      if (!(seconds > 0)) return blockCooldown(kind, c.reason || 'rate_limited');
+      c.until = Math.max(c.until, d.nowFn() + seconds * 1000);
+      if (c.timer !== null) d.clearTimeoutFn(c.timer);
+      c.timer = d.setTimeoutFn(() => {
+        Object.assign(c, { until: 0, timer: null });
+        if (!c.blocked) st.cooldown[kind] = null;
+        pump();
+      }, Math.max(0, c.until - d.nowFn()));
     }
     function clearCooldown(kind) {
-      if (st.cooldown[kind]?.timer) d.clearTimeoutFn(st.cooldown[kind].timer);
+      if (st.cooldown[kind]?.timer != null) d.clearTimeoutFn(st.cooldown[kind].timer);
       st.cooldown[kind] = null;
     }
 
@@ -417,7 +430,7 @@
     function uploadKey(run) {
       return [st.batchId, d.authMode, st.startGen, run.paperHash].join('|');
     }
-    function uploadFor(run) {
+    function uploadFor(run, opts = {}) {
       const key = uploadKey(run);
       if (!st.uploads.has(key)) {
         const name = d.authMode === 'public' ? 'paper.pdf' : run.paperLabel || 'paper.pdf';
@@ -426,9 +439,13 @@
             headers: { 'Content-Type': 'application/pdf', 'X-Falsify-File-Name': encodeURIComponent(name) } }))
           .then(data => {
             if (data?.upload?.sha256 !== run.paperHash) throw Object.assign(new Error('upload hash mismatch'), { kind: 'protocol' });
+            if (opts.recoveryEntry && data.upload.id !== opts.expectedUploadId) throw Object.assign(new Error('upload id mismatch'), { kind: 'protocol' });
             return data.upload.id;
           })
-          .catch(error => { st.uploads.delete(key); error.stage = 'upload'; throw error; });
+          .catch(error => {
+            if (opts.recoveryEntry) opts.recoveryEntry.failed = true;
+            st.uploads.delete(key); error.stage = 'upload'; throw error;
+          });
         st.uploads.set(key, pending);
       }
       return st.uploads.get(key);
@@ -450,50 +467,93 @@
       }
       return { ...options, idempotencyKey: run.idempotencyKey, ...budget };
     }
+    const expired = run => Object.assign(run, { state: 'failed', error: 'upload_expired' });
+    function recoverUploadExpired(run, uploadPromise) {
+      if (st.ambiguousRuns.has(run.runKey)) return expired(run);
+      const key = uploadKey(run);
+      let entry = st.uploadRecovery.get(key);
+      if (!entry) {
+        entry = { recovered: true, failed: false, sourcePromise: uploadPromise, replacementPromise: null };
+        st.uploadRecovery.set(key, entry);
+        if (st.uploads.get(key) === uploadPromise) {
+          st.uploads.delete(key);
+          entry.replacementPromise = uploadFor(run, { expectedUploadId: run.uploadId, recoveryEntry: entry });
+          entry.replacementPromise.catch(() => {});
+        }
+      } else if (entry.failed || uploadPromise === entry.replacementPromise || st.recoveredRuns.has(run.runKey)) {
+        entry.failed = true;
+        if (st.uploads.get(key) === uploadPromise) st.uploads.delete(key);
+        return expired(run);
+      }
+      st.recoveredRuns.add(run.runKey);
+      Object.assign(run, { state: st.cancelled ? 'cancelled' : 'pending', error: '' });
+    }
     async function submit(run) {
+      if (st.uploadRecovery.get(uploadKey(run))?.failed) return expired(run);
+      let uploadPromise;
       run.error = '';
       try {
-        run.uploadId = await uploadFor(run);
+        uploadPromise = uploadFor(run);
+        run.uploadId = await uploadPromise;
         const body = await jobBody(run, run.uploadId);
-        if (genChanged()) throw Object.assign(new Error('connection changed'), { status: 401 });
+        if (st.cancelled) { run.state = 'cancelled'; return; }
+        if (genChanged()) { st.authPaused = true; run.error = 'auth'; }
+        if (st.paused || st.authPaused || cooling('submit')) { run.state = 'pending'; return; }
         run.startedAt = run.startedAt || d.nowFn();
         const data = await d.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
-        if (typeof data?.job?.id !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
+        if (typeof data?.job?.id !== 'string' || !data.job.id) throw Object.assign(new Error('bad job'), { kind: 'protocol' });
         run.jobId = data.job.id;
         if (st.cancelled) void requestCancel(run);
         else applyJob(run, data.job);
       } catch (error) {
-        submitFailed(run, error);
-      }
-      pump();
+        submitFailed(run, error, uploadPromise);
+      } finally { pump(); }
     }
-    function submitFailed(run, error) {
+    const authError = error => usesAiAuth && (error.status === 401 || error.code === 'auth_required');
+    const isExpiry = error => error.stage !== 'upload' && error.status === 404 && error.code === 'upload_expired';
+    const shouldBlock = (kind, error) => error.kind === 'protocol' ? kind === 'submit' : !error.status || error.status >= 500;
+    function submitFailed(run, error, uploadPromise) {
       const kind = error.stage === 'upload' ? 'upload' : 'submit';
       const requeue = reason => { run.state = st.cancelled ? 'cancelled' : 'pending'; run.error = reason; };
       // B1: closed deployments never fall back to another identity; unsigned AI runs stay unblocked by Confluence changes.
-      if (usesAiAuth && (error.status === 401 || genChanged())) { st.authPaused = true; return requeue('auth'); }
+      if (authError(error)) { st.authPaused = true; return requeue('auth'); }
       if (error.status === 429) { coolDown(kind, error); return requeue('rate_limited'); }
-      if (!error.status || error.status >= 500) { st.cooldown[kind] = { blocked: true, until: 0 }; return requeue('network'); }
+      if (shouldBlock(kind, error)) {
+        if (kind === 'submit') st.ambiguousRuns.add(run.runKey);
+        blockCooldown(kind, error.status >= 500 ? 'server' : 'network');
+        return requeue('network');
+      }
+      if (genChanged()) return requeue('auth');
+      if (isExpiry(error)) return recoverUploadExpired(run, uploadPromise);
       run.state = 'failed';
       run.error = error.code || 'request_failed';
     }
 
+    const isPollFailure = run => run.state === 'failed' && run.error === 'poll_failed';
+    const isSettled = run => TERMINAL.includes(run.state) && !isPollFailure(run) && (run.state !== 'completed' || st.runFindings.has(run.runKey));
     function applyJob(run, job) {
+      if (isSettled(run)) return;
+      if (isPollFailure(run)) run.error = '';
       if (TERMINAL.includes(job?.state)) return settle(run, job);
       if (run.state !== 'cancelling') run.state = 'running';
       schedulePoll(run);
     }
     function schedulePoll(run) {
-      if (st.pollTimers.has(run.runKey) || st.cooldown.poll?.blocked) return;
+      if (st.cooldown.poll?.blocked && run.gradeState === 'error' && !isSettled(run)) run.gradeState = 'queued';
+      if (st.polling.has(run.runKey) || isSettled(run) || st.pollTimers.has(run.runKey) || st.cooldown.poll?.blocked) return;
       const attempt = st.pollAttempts.get(run.runKey) || 0;
       st.pollAttempts.set(run.runKey, attempt + 1);
       const wait = Math.max(POLL_DELAYS[Math.min(attempt, POLL_DELAYS.length - 1)], (st.cooldown.poll?.until || 0) - d.nowFn());
       st.pollTimers.set(run.runKey, d.setTimeoutFn(() => { st.pollTimers.delete(run.runKey); void poll(run); }, wait));
     }
     async function poll(run) {
+      if (st.polling.has(run.runKey) || isSettled(run)) return;
       if (cooling('poll')) return schedulePoll(run);
+      st.polling.add(run.runKey);
       try {
-        const data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId), { method: 'GET' });
+        let data;
+        try { data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId), { method: 'GET' }); }
+        finally { st.polling.delete(run.runKey); }
         if (typeof data?.job?.state !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
         applyJob(run, data.job);
       } catch (error) {
@@ -502,17 +562,20 @@
       pump();
     }
     function pollFailed(run, error) {
-      if (usesAiAuth && error.status === 401) { st.authPaused = true; return; }
+      if (isSettled(run)) return;
+      if (authError(error)) { st.authPaused = true; return; }
       if (error.status === 429) coolDown('poll', error);
+      if (!error.status || error.status >= 500) blockCooldown('poll', error.status >= 500 ? 'server' : 'network');
       if (error.status >= 400 && error.status < 500 && error.status !== 429) {
         run.state = 'failed';
-        run.error = error.code || 'poll_failed';
+        run.error = 'poll_failed';
         return;
       }
       schedulePoll(run);
     }
     function kickPolls() {
-      for (const run of st.runs) if (run.jobId && ACTIVE.includes(run.state)) schedulePoll(run);
+      for (const run of st.runs) if (run.jobId && (ACTIVE.includes(run.state)
+        || (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)))) schedulePoll(run);
     }
 
     function settle(run, job) {
@@ -590,7 +653,7 @@
         st.paused = false;
         st.authPaused = false;
         st.startGen = d.getConnectionGen();
-        for (const kind of Object.keys(st.cooldown)) if (st.cooldown[kind]?.blocked) st.cooldown[kind] = null;
+        clearBlockedCooldowns();
         kickPolls();
         pump();
       },
@@ -605,12 +668,21 @@
         changed();
       },
       retryFailed() {
-        for (const run of st.runs.filter(r => (r.state === 'failed' || r.state === 'interrupted') && r.promptText)) {
+        clearBlockedCooldowns();
+        const resetKeys = new Set(), busy = new Set(st.runs.filter(r => ['pending', 'submitting'].includes(r.state)).map(uploadKey));
+        for (const run of st.runs) {
+          if (isPollFailure(run) && run.jobId) Object.assign(run, { state: 'running', error: '' });
+          if (!['failed', 'interrupted'].includes(run.state) || !run.promptText || isPollFailure(run)) continue;
           st.gradeInputs.delete(run.runKey);
           st.runFindings.delete(run.runKey);
+          st.ambiguousRuns.delete(run.runKey);
+          st.recoveredRuns.delete(run.runKey);
           Object.assign(run, runDefaults());
+          resetKeys.add(uploadKey(run));
         }
+        for (const key of resetKeys) if (st.uploadRecovery.get(key)?.failed && !busy.has(key)) st.uploadRecovery.delete(key);
         st.cancelled = false;
+        kickPolls();
         pump();
       },
       retryGrade(runKey) {
@@ -640,7 +712,7 @@
       getRunFindings: runKey => st.runFindings.get(runKey) || null,
       getTeamBatchGen: () => st.teamBatchGen,
       getState: () => ({ runs: st.runs, paused: st.paused, authPaused: st.authPaused, cancelled: st.cancelled,
-        cooldown: Object.fromEntries(Object.entries(st.cooldown).map(([k, c]) => [k, c && { blocked: c.blocked, until: c.until }])) }),
+        cooldown: Object.fromEntries(Object.entries(st.cooldown).map(([k, c]) => [k, c && { blocked: c.blocked, until: c.until, reason: c.reason }])) }),
       summary: () => summarizeBatch(st.runs),
       subscribe(fn) { st.listeners.add(fn); return () => st.listeners.delete(fn); },
       destroy() {

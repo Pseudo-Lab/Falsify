@@ -95,8 +95,14 @@ async function stubFetch(url, init, env) {
   }
   if (requestUrl.hostname !== 'runtime.test') return new Response('not found', { status: 404 });
   if (mode === 'runtime-down') return new Response('down', { status: 503 });
+  if (env.AI_STUB_JOB_STATUS && requestUrl.pathname.startsWith('/internal/v1/jobs')) {
+    const extra = env.AI_STUB_RETRY ? { 'Retry-After': env.AI_STUB_RETRY } : {};
+    if (mode === 'missing') extra['X-Falsify-Upload-Missing'] = '1';
+    return reply(Number(env.AI_STUB_JOB_STATUS), { error: { code: 'not_found' } }, extra);
+  }
   if (requestUrl.pathname === '/internal/v1/uploads' && method === 'POST') {
     if (mode === 'upload-down') return new Response('down', { status: 500 });
+    if (mode === 'reupload-down' && await db.prepare('SELECT id FROM ai_uploads').first()) return reply(502, {});
     const rawBody = init.body;
     let bytes;
     if (rawBody instanceof ArrayBuffer) bytes = new Uint8Array(rawBody);
@@ -107,8 +113,8 @@ async function stubFetch(url, init, env) {
     const sha = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
     const owner = headers.get('X-Falsify-Owner-Id') || '';
     const id = `rt-${sha.slice(0, 32)}`;
-    await db.prepare('INSERT INTO ai_stub_uploads (id, owner_id, sha256, bytes) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO NOTHING')
-      .bind(id, owner, sha, bytes.byteLength).run();
+    await db.prepare('INSERT INTO ai_stub_uploads (id, owner_id, sha256, bytes, name, mime) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (id) DO NOTHING')
+      .bind(id, owner, sha, bytes.byteLength, requestUrl.searchParams.get('name'), requestUrl.searchParams.get('mime')).run();
     return reply(201, {
       upload: {
         id,
@@ -126,7 +132,13 @@ async function stubFetch(url, init, env) {
     const owner = headers.get('X-Falsify-Owner-Id') || '';
     const known = await db.prepare('SELECT 1 AS ok FROM ai_stub_uploads WHERE id = ?1 AND owner_id = ?2')
       .bind(payload.uploadId, owner).first();
-    if (!known) return new Response('unknown upload', { status: 404 });
+    if (!known) {
+      if (mode === 'late-miss') {
+        await db.prepare("UPDATE ai_uploads SET runtime_upload_id = 'restored' WHERE runtime_upload_id = ?1")
+          .bind(payload.uploadId).run();
+      }
+      return reply(404, { error: { code: 'not_found' } }, { 'X-Falsify-Upload-Missing': '1' });
+    }
     const at = new Date().toISOString();
     await db.prepare(
       'INSERT INTO ai_stub_jobs (id, owner_id, state, upload_id, model, effort, max_calls, prompt, created_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT (id) DO NOTHING'
@@ -241,7 +253,7 @@ async function stubFetch(url, init, env) {
 
 const STUB_TABLES = [
   'CREATE TABLE ai_stub_calls (seq INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, path TEXT NOT NULL, method TEXT NOT NULL)',
-  'CREATE TABLE ai_stub_uploads (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL)',
+  'CREATE TABLE ai_stub_uploads (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT, mime TEXT)',
   'CREATE TABLE ai_stub_jobs (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, state TEXT NOT NULL, upload_id TEXT NOT NULL, model TEXT, effort TEXT, max_calls INTEGER, prompt TEXT, created_at TEXT NOT NULL, payload TEXT)',
   'CREATE TABLE ai_stub_paper (seq INTEGER PRIMARY KEY AUTOINCREMENT, owner_header TEXT NOT NULL, service_token TEXT NOT NULL, payload TEXT NOT NULL)',
 ];
@@ -2069,6 +2081,145 @@ const GUEST_OPEN = {
   CONFLUENCE_ONLY: 'false',
   AI_MAX_UPLOAD_BYTES: '4096',
 };
+
+const replacement = { name: 'renamed.txt', mime: 'text/plain' };
+const runtimeUploadId = db => db.prepare('SELECT runtime_upload_id FROM ai_uploads').first('runtime_upload_id');
+const slotsUsed = db => db.prepare('SELECT SUM(count) AS used FROM rate_counters').first('used');
+
+test('an expired upload rolls back both slots and restores the original upload for one same-key job', async () => {
+  await withApp(GUEST_OPEN, async (mf, call) => {
+    const db = await mf.getD1Database('DB');
+    const token = (await mintGuest(call)).body.guest.token;
+    const bytes = pdfBytes('expired');
+    const original = (await upload(call, token, bytes)).body.upload;
+    const body = jobBody(original.id);
+    const before = await slotsUsed(db);
+    await db.prepare("UPDATE ai_uploads SET runtime_upload_id = 'rt-stale'").run();
+    await db.prepare("UPDATE ai_stub_uploads SET id = 'rt-old'").run();
+    const expired = await postJob(call, token, body);
+    assert.equal(expired.status, 404);
+    assert.equal(expired.body.error.code, 'upload_expired');
+    assert.equal(expired.body.error.message, 'The uploaded file has expired on the server; upload it again.');
+    assert.equal(expired.body.error.retryable, false);
+    assert.equal(expired.headers.has('X-Falsify-Upload-Missing'), false);
+    assert.doesNotMatch(expired.text, /rt-stale/);
+    assert.equal(await runtimeUploadId(db), '');
+    assert.equal(await db.prepare('SELECT id FROM ai_jobs').first(), null);
+    assert.equal(await slotsUsed(db), before);
+
+    const restored = await upload(call, token, bytes, replacement);
+    assert.equal(restored.status, 200);
+    assert.deepEqual(restored.body.upload, { ...original, deduplicated: true });
+    const forwarded = await db.prepare('SELECT name, mime FROM ai_stub_uploads WHERE id = ?1')
+      .bind(await runtimeUploadId(db)).first();
+    assert.deepEqual(forwarded, { name: original.name, mime: original.mime });
+    const accepted = await postJob(call, token, body);
+    assert.equal(accepted.status, 202);
+    const replay = await postJob(call, token, body);
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.job.id, accepted.body.job.id);
+    assert.equal(replay.body.replayed, true);
+    assert.equal(await stubCalls(mf, '/internal/v1/jobs', 'POST'), 2);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM ai_stub_jobs').first('n'), 1);
+  });
+});
+
+test('at the active cap an empty upload rejects new keys before reservation and still resolves prior keys', async () => {
+  await withApp({ ...GUEST_OPEN, AI_GUEST_ACTIVE_JOBS_PER_OWNER: '1', AI_GUEST_JOBS_PER_OWNER_HOUR: '1' }, async (mf, call) => {
+    const db = await mf.getD1Database('DB');
+    const token = (await mintGuest(call)).body.guest.token;
+    const body = jobBody((await upload(call, token, pdfBytes('at-cap'))).body.upload.id);
+    assert.equal((await postJob(call, token, body)).status, 202);
+    await db.prepare("UPDATE ai_uploads SET runtime_upload_id = ''").run();
+    const calls = () => db.prepare('SELECT COUNT(*) AS n FROM ai_stub_calls').first('n');
+    const before = await calls();
+    const slots = await slotsUsed(db);
+    const expired = await postJob(call, token, { ...body, idempotencyKey: 'op-new-submit' });
+    assert.equal(expired.status, 404);
+    assert.equal(expired.body.error.code, 'upload_expired');
+    assert.equal(await slotsUsed(db), slots);
+    assert.equal(await calls(), before);
+    assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM ai_jobs').first('n'), 1);
+    assert.equal((await postJob(call, token, { ...body, prompt: 'Different review' })).status, 409);
+    assert.equal((await postJob(call, token, body)).status, 200);
+  });
+});
+
+test('concurrent re-uploads converge on one public row and failed restoration refunds upload slots', async () => {
+  for (const mode of ['', 'reupload-down']) {
+    await withApp({ ...GUEST_OPEN, AI_STUB_MODE: mode }, async (mf, call) => {
+      const db = await mf.getD1Database('DB');
+      const token = (await mintGuest(call)).body.guest.token;
+      const bytes = pdfBytes('concurrent');
+      const original = (await upload(call, token, bytes)).body.upload;
+      const live = await runtimeUploadId(db);
+      await db.prepare("UPDATE ai_uploads SET runtime_upload_id = ''").run();
+      const before = await slotsUsed(db);
+      if (mode === 'reupload-down') {
+        assert.equal((await upload(call, token, bytes)).status, 503);
+        assert.equal(await slotsUsed(db), before);
+        assert.equal(await runtimeUploadId(db), '');
+        return;
+      }
+      const results = await Promise.all([upload(call, token, bytes, replacement), upload(call, token, bytes)]);
+      for (const result of results) {
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body.upload, { ...original, deduplicated: true });
+      }
+      assert.equal(await db.prepare('SELECT COUNT(*) AS n FROM ai_uploads').first('n'), 1);
+      assert.equal(await runtimeUploadId(db), live);
+    });
+  }
+});
+
+test('foreign submits, late expiry, plain 404 and 502 preserve live runtime upload IDs', async () => {
+  for (const [status, code] of [['', 'upload_expired'], ['404', 'not_found'], ['502', 'ai_unavailable']]) {
+    await withApp({ ...GUEST_OPEN, AI_STUB_MODE: 'late-miss', AI_STUB_JOB_STATUS: status }, async (mf, call) => {
+      const db = await mf.getD1Database('DB');
+      const token = (await mintGuest(call)).body.guest.token;
+      const body = jobBody((await upload(call, token, pdfBytes('live'))).body.upload.id);
+      const live = await runtimeUploadId(db);
+      const foreign = (await mintGuest(call)).body.guest.token;
+      assert.equal((await postJob(call, foreign, body)).status, 400);
+      assert.equal(await stubCalls(mf, '/internal/v1/jobs', 'POST'), 0);
+      assert.equal(await runtimeUploadId(db), live);
+      if (!status) await db.prepare("UPDATE ai_uploads SET runtime_upload_id = 'rt-stale'").run();
+      const failed = await postJob(call, token, body);
+      assert.equal(failed.status, status === '502' ? 503 : 404);
+      assert.equal(failed.body.error.code, code);
+      assert.equal(await runtimeUploadId(db), status ? live : 'restored');
+    });
+  }
+});
+
+test('JSON and artifact errors expose only valid runtime Retry-After values on 429', async () => {
+  const date = 'Wed, 21 Oct 2037 07:28:00 GMT';
+  for (const [status, retry, expected] of [
+    ['429', '37', '37'], ['429', date, date], ['429', '', null], ['429', '0', null],
+    ['429', 'invalid', null], ['502', '37', null],
+  ]) {
+    await withApp({ ...GUEST_OPEN, AI_STUB_JOB_STATUS: status, AI_STUB_RETRY: retry }, async (mf, call) => {
+      await seedGatewayJob(mf, { ownerId: PUBLIC_OWNER });
+      for (const suffix of ['', '/artifacts/artifact-1']) {
+        const result = await call('GET', `/v1/ai/jobs/${UUID_A}${suffix}`);
+        assert.equal(result.status, status === '429' ? 429 : 503);
+        assert.equal(result.body.error.code, status === '429' ? 'rate_limited' : 'ai_unavailable');
+        assert.equal(result.headers.get('Retry-After'), expected);
+        assert.match(result.headers.get('Access-Control-Expose-Headers'), /Retry-After/i);
+      }
+    });
+  }
+});
+
+test('a missing-upload header on status, cancel or artifact cannot signal upload expiry', async () => {
+  await withApp({ ...GUEST_OPEN, AI_STUB_JOB_STATUS: '404', AI_STUB_MODE: 'missing' }, async (mf, call) => {
+    await seedGatewayJob(mf, { ownerId: PUBLIC_OWNER });
+    const path = `/v1/ai/jobs/${UUID_A}`;
+    assert.equal((await call('GET', path)).body.job.state, 'interrupted');
+    assert.equal((await call('POST', path + '/cancel')).body.job.state, 'interrupted');
+    assert.equal((await call('GET', path + '/artifacts/artifact-1')).body.error.code, 'not_found');
+  });
+});
 
 function applyOnlyBody(uploadId, key) {
   return {

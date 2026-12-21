@@ -948,6 +948,131 @@ test('reload restores the applied job and RED candidates without a second apply 
     'the restored edited PDF can be handed off');
 });
 
+const expiredUpload={status:404,body:{error:{code:'upload_expired',retryable:false}}};
+const uploadKey='falsify.hosted-ai.upload.v1';
+async function submissionFlow(apply,responses,uploads){
+  const posts=[];
+  const flow=editFlow({router:{
+    ...(uploads?{uploads}:{}),
+    jobsPost:record=>{
+      const applying=!!JSON.parse(record.body).applyOnly;
+      if(applying===apply){
+        posts.push(record.body);
+        if(responses.length) return responses.shift();
+      }
+      return {status:202,body:{job:applying?applyJob():reviewJob()}};
+    }
+  }});
+  const {entry}=flow;
+  if(apply){
+    await startReview(entry);
+    checkCandidate(entry,'hosted-ai-candidate-0');
+  }else{
+    await entry.app.ready;
+    await signIn(entry);
+    await selectFile(entry,BYTES);
+    setPrompt(entry,PROMPT);
+  }
+  const click=async()=>{
+    entry.$(apply?'hosted-ai-apply':'hosted-ai-run').click();
+    await until(()=>!entry.app.state().busy,'submit settled');
+    return entry.text('hosted-ai-error');
+  };
+  return {...flow,posts,click};
+}
+for(const apply of [false,true]){
+  const action=apply?'apply':'review';
+  for(const [label,response] of [['503',{status:503}],['missing job id',{status:202,body:{job:{}}}],['truncated 202',{status:202,body:'{"job":'}]]){
+    test(`${action} reuses its key after ${label}`,async()=>{
+      const {entry,posts,click}=await submissionFlow(apply,[response]);
+      assert.match(await click(),/요청 키/);
+      const {active,runs}=runsOf(entry.store);
+      assert.equal(runs[active].pending,true);
+      assert.equal(runs[active].jobId,'');
+      assert.equal(runs[active].key,JSON.parse(posts[0]).idempotencyKey);
+      assert.equal(await click(),'');
+      assert.deepEqual(posts,[posts[0],posts[0]]);
+      assert.equal(runsOf(entry.store).runs[active].done,true);
+    });
+  }
+  test(`fresh ${action} restores identical PDF bytes and repeats exactly one identical POST`,async()=>{
+    const {entry,uploads,posts,click}=await submissionFlow(apply,[expiredUpload]);
+    assert.equal(await click(),'');
+    assert.deepEqual(uploads,[BYTES,BYTES]);
+    assert.deepEqual(posts,[posts[0],posts[0]]);
+    assert.equal(JSON.parse(posts[0]).uploadId,REVIEW_UPLOAD);
+    assert.equal(entry.app.state().jobId,apply?'job-apply':'job-red');
+  });
+  test(`${action} stops at expiry after an unanswered POST`,async()=>{
+    const {entry,uploads,posts,click}=await submissionFlow(apply,[{status:503},{status:429},expiredUpload]);
+    await click();
+    await click();
+    assert.match(await click(),/확인.*만료.*새/);
+    assert.equal(entry.store.has(uploadKey),false);
+    assert.equal(uploads.length,1);
+    assert.deepEqual(posts,[posts[0],posts[0],posts[0]]);
+  });
+}
+test('a second expiry clears the replacement and stops after one retry',async()=>{
+  const {entry,click,posts,uploads}=await submissionFlow(false,[expiredUpload,expiredUpload]);
+  assert.match(await click(),/만료.*다시 선택/);
+  assert.equal(entry.store.has(uploadKey),false);
+  assert.equal(uploads.length,2);
+  assert.deepEqual(posts,[posts[0],posts[0]]);
+  assert.equal(runsOf(entry.store).active,'');
+});
+test('unconfirmed apply reload restores just the review and reuses the same selection key',async()=>{
+  const {entry,posts,click}=await submissionFlow(true,['hang']);
+  assert.match(await click(),/선택.*모델.*강도/);
+  entry.destroy();
+  const restored=editFlow({store:entry.store,router:{jobGet:()=>({status:200,body:{job:reviewJob()}})}});
+  await restored.entry.app.ready;
+  assert.deepEqual(restored.entry.calls.filter(c=>c.path.startsWith('/v1/ai/jobs')).map(c=>c.path),['/v1/ai/jobs/job-red']);
+  assert.match(restored.entry.text('hosted-ai-status'),/적용.*확인.*선택.*모델.*강도.*요청 키/);
+  checkCandidate(restored.entry,'hosted-ai-candidate-0');
+  await applySelected(restored.entry);
+  assert.deepEqual(restored.posts,[JSON.parse(posts[0])]);
+});
+test('a failed review of paper B keeps the selected edits bound to paper A',async()=>{
+  const {entry,posts,click}=await submissionFlow(false,[{status:202,body:{job:reviewJob()}},{status:503}]);
+  await click();
+  checkCandidate(entry,'hosted-ai-candidate-0');
+  await selectFile(entry,EDITED);
+  assert.match(await click(),/요청 키/);
+  assert.equal(JSON.parse(posts[1]).uploadId,EDITED_UPLOAD);
+  assert.equal(entry.$('hosted-ai-candidate-0').checked,true);
+  assert.match(entry.text('hosted-ai-apply-status'),/RED 원본과 다릅니다/);
+  assert.equal(entry.$('hosted-ai-apply').disabled,true);
+  await selectFile(entry,BYTES);
+  await applySelected(entry);
+  assert.equal(JSON.parse(entry.calls.at(-1).body).uploadId,REVIEW_UPLOAD);
+});
+test('restored apply without matching local bytes asks to reselect on expiry',async()=>{
+  const {entry}=editFlow();
+  await startReview(entry);
+  entry.destroy();
+  const restored=editFlow({store:entry.store,router:{
+    jobGet:()=>({status:200,body:{job:reviewJob()}}),jobsPost:()=>expiredUpload
+  }});
+  await restored.entry.app.ready;
+  checkCandidate(restored.entry,'hosted-ai-candidate-0');
+  restored.entry.$('hosted-ai-apply').click();
+  await until(()=>/같은 파일을 다시 선택/.test(restored.entry.text('hosted-ai-error')),'reselect guidance');
+  assert.equal(restored.router.counts().jobsPostCount,1);
+  assert.equal(restored.router.counts().uploadCount,0);
+  assert.equal(entry.store.has(uploadKey),false);
+});
+test('recovery rejects a changed public upload id without saving an ambiguous job',async()=>{
+  const ids=[REVIEW_UPLOAD,EDITED_UPLOAD];
+  const {click,entry,posts}=await submissionFlow(false,[expiredUpload],()=>({
+    status:200,body:{upload:{id:ids.shift(),sha256:SHA,deduplicated:true}}
+  }));
+  assert.match(await click(),/서버 응답/);
+  assert.equal(posts.length,1);
+  assert.equal(runsOf(entry.store).active,'');
+  assert.equal(entry.store.has(uploadKey),false);
+});
+
 test('candidates the gateway would reject are not offered for apply',async()=>{
   const skippedResult={
     schema:'falsify.document-red.v1',status:'ok',

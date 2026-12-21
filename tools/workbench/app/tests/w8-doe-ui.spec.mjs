@@ -821,3 +821,64 @@ test('server-advertised openAccess capabilities also run batches unsigned', asyn
   assert.equal(t.calls.aiRequest.at(-1).opts.auth, false);
   t.view.destroy();
 });
+
+test('queue ticks the longest 429 countdown and prioritizes manual blocks and authentication', async ctx => {
+  const t = await mountView();
+  const runner = t.rec.runners.at(-1);
+  const banner = t.byId('w8-doe-alert'), retry = t.byId('w8-doe-retry');
+  let now = 10000, tick;
+  ctx.mock.method(Date, 'now', () => now);
+  ctx.mock.method(globalThis, 'setInterval', (fn, ms) => { assert.equal(ms, 1000); tick = fn; return 1; });
+  ctx.mock.method(globalThis, 'clearInterval', () => {});
+  const submit = { until: now + 4500 };
+  runner.emit({ runs: [{ state: 'pending' }], cooldown: { submit, upload: { until: now + 1500 } } });
+  assert.match(banner.textContent, /5초 뒤 자동으로/);
+  assert.equal(retry.disabled, true);
+  now += 1000;
+  tick();
+  assert.match(banner.textContent, /4초 뒤 자동으로/);
+  for (const [reason, message] of [
+    ['rate_limited', '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.'],
+    ['server', '서버 오류로 접수 여부를 확인할 수 없어요. 잠시 뒤 [실패만 재시도]를 눌러 주세요.'],
+    ['network', '서버 응답을 받지 못했어요. 잠시 뒤 [실패만 재시도]를 눌러 주세요.'],
+  ]) {
+    runner.emit({ cooldown: { submit, upload: { blocked: true, reason } } });
+    assert.equal(banner.textContent, message);
+    assert.equal(retry.disabled, false);
+  }
+  const before = runner.calls.length;
+  retry.click();
+  runner.emit({ paused: true });
+  assert.equal(retry.disabled, true);
+  retry.click();
+  assert.equal(runner.state.paused, true);
+  runner.emit({ paused: false, authPaused: true });
+  assert.match(banner.textContent, /Confluence/);
+  assert.equal(retry.disabled, true);
+  retry.click();
+  assert.equal(runner.state.authPaused, true);
+  assert.deepEqual(runner.calls.slice(before), [['retryFailed']]);
+  t.view.destroy();
+});
+
+test('the last failed run keeps Resume available and a restored poll failure can retry without a prompt', async () => {
+  const t = await mountView();
+  const runner = t.rec.runners.at(-1);
+  const pause = t.byId('w8-doe-pause'), retry = t.byId('w8-doe-retry'), rows = t.byId('w8-doe-rows');
+  runner.emit({ paused: true, runs: [{ state: 'running' }] });
+  runner.emit({ runs: [{ state: 'failed', error: 'upload_expired', promptText: 'blue' }] });
+  assert.match(rows.textContent, /실패 · PDF 재선택 필요/);
+  assert.equal(retry.disabled, true);
+  assert.equal(pause.textContent, '재개');
+  assert.equal(pause.disabled, false);
+  pause.click();
+  assert.equal(retry.disabled, false);
+  runner.emit({ runs: [{ state: 'failed', error: 'provider_error', promptText: '', jobId: 'job' }] });
+  assert.equal(retry.disabled, true);
+  runner.emit({ runs: [{ state: 'failed', error: 'poll_failed', promptText: '', jobId: 'job' }] });
+  assert.match(rows.textContent, /실패 · 상태 조회 재시도/);
+  assert.equal(retry.disabled, false);
+  retry.click();
+  assert.deepEqual(runner.calls.at(-1), ['retryFailed']);
+  t.view.destroy();
+});

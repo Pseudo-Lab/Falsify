@@ -116,15 +116,26 @@
     if (typeof cool.retryAfterSec === 'number') return cool;
     const entries = Object.values(cool).filter(Boolean);
     if (!entries.length) return null;
-    if (entries.some(c => c.blocked)) return { blocked: true, retryAfterSec: 0 };
+    const block = entries.find(c => c.blocked);
+    if (block) return { blocked: true, reason: block.reason || 'rate_limited', retryAfterSec: 0 };
     const maxUntil = Math.max(...entries.map(c => Number(c.until) || 0));
-    return maxUntil > now ? { blocked: false, retryAfterSec: Math.ceil((maxUntil - now) / 1000) } : null;
+    return maxUntil > now ? { blocked: false, reason: 'rate_limited', retryAfterSec: Math.ceil((maxUntil - now) / 1000) } : null;
   }
   function queueAlert(state) {
     if (state?.authPaused) return 'Confluence 연결이 끊기거나 계정이 바뀌어 새 실행을 멈췄어요. 다시 연결하면 같은 인증으로 이어서 실행해요.';
     const cool = activeCooldown(state?.cooldown, Date.now());
     if (!cool) return '';
+    if (cool.blocked && cool.reason === 'server') return '서버 오류로 접수 여부를 확인할 수 없어요. 잠시 뒤 [실패만 재시도]를 눌러 주세요.';
+    if (cool.blocked && cool.reason === 'network') return '서버 응답을 받지 못했어요. 잠시 뒤 [실패만 재시도]를 눌러 주세요.';
     return cool.retryAfterSec > 0 ? '서버 요청 한도에 도달했어요. ' + cool.retryAfterSec + '초 뒤 자동으로 이어서 실행해요.' : '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.';
+  }
+  function queueControls(state, runs, cool) {
+    const active = runs.some(r => !TERMINAL.has(r.state));
+    const hasRetryableRun = runs.some(r => r.error === 'poll_failed' ? r.state === 'failed' && r.jobId
+      : ['failed', 'interrupted'].includes(r.state) && r.promptText);
+    const hasManualBlock = Boolean(cool && (cool.blocked || !(cool.retryAfterSec > 0)));
+    const canRetry = !state?.authPaused && !state?.paused && (hasRetryableRun || hasManualBlock);
+    return { active, canRetry, canPauseToggle: active || Boolean(state?.paused && (hasRetryableRun || hasManualBlock)) };
   }
   async function callAi(team, aiBase, aiAuth, path, opts = {}) {
     const isUpload = path === '/v1/ai/uploads';
@@ -504,6 +515,8 @@
     }
     function stateLabel(run) {
       const label = RUN_STATES[run.state] || run.state;
+      if (run.state === 'failed' && run.error === 'upload_expired') return label + ' · PDF 재선택 필요';
+      if (run.state === 'failed' && run.error === 'poll_failed') return label + ' · 상태 조회 재시도';
       if (run.gradeState === 'error') return label + ' · 채점 실패';
       return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
     }
@@ -538,19 +551,21 @@
       const state = st.runner?.getState() || null;
       const runs = state?.runs || [];
       const summary = core.summarizeBatch(runs);
-      const active = runs.some(r => !TERMINAL.has(r.state));
+      const { active, canRetry, canPauseToggle } = queueControls(state, runs, activeCooldown(state?.cooldown, Date.now()));
       paintProgress(runs, summary.counts);
       n.start.disabled = active;
-      n.pause.disabled = !active;
+      n.pause.disabled = !canPauseToggle;
       n.pause.textContent = state?.paused ? '재개' : '일시정지';
-      const cool = activeCooldown(state?.cooldown, Date.now());
-      n.retry.disabled = !runs.some(r => r.state === 'failed' || r.state === 'interrupted') && !(cool && !(cool.retryAfterSec > 0));
+      n.retry.disabled = !canRetry;
       n.cancel.disabled = !active;
       n.reconnect.hidden = !(state?.authPaused || (active && st.aiAuth && !team.isConnected()));
       n.alert.textContent = queueAlert(state);
       n.rows.replaceChildren(...runs.flatMap(runRows));
       paintDashboard(summary, runs);
-      if (active && !st.clock) st.clock = root.setInterval(() => paintProgress(currentRuns(), core.summarizeBatch(currentRuns()).counts), 1000);
+      if (active && !st.clock) st.clock = root.setInterval(() => {
+        paintProgress(currentRuns(), core.summarizeBatch(currentRuns()).counts);
+        n.alert.textContent = queueAlert(st.runner?.getState() || null);
+      }, 1000);
       if (!active && st.clock) { root.clearInterval(st.clock); st.clock = 0; }
     }
 
@@ -632,10 +647,7 @@
     function buildQueue() {
       n.start = button('실험 시작', startBatch, { className: 'booth-btn ink slim', id: 'w8-doe-start' });
       n.pause = button('일시정지', togglePause, { id: 'w8-doe-pause', disabled: true });
-      n.retry = button('실패만 재시도', () => {
-        if (activeCooldown(st.runner?.getState()?.cooldown, Date.now())?.blocked) st.runner.resume();
-        st.runner.retryFailed();
-      }, { id: 'w8-doe-retry', disabled: true });
+      n.retry = button('실패만 재시도', () => st.runner.retryFailed(), { id: 'w8-doe-retry', disabled: true });
       n.cancel = button('전체 취소', () => st.runner.cancelAll(), { id: 'w8-doe-cancel', disabled: true });
       n.reconnect = button('Confluence 다시 연결', () => void reconnectAndResume(), { id: 'w8-doe-reconnect', hidden: true });
       n.queueStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status', id: 'w8-doe-queue-status' });

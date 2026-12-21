@@ -87,6 +87,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'no-referrer')
         for key, value in (extra or {}).items():
             self.send_header(key, value)
+        if self.close_connection and not any(key.lower() == 'connection' for key in (extra or {})):
+            self.send_header('Connection', 'close')
         try:
             self.end_headers()
             if self.command != 'HEAD':
@@ -100,7 +102,9 @@ class _Handler(BaseHTTPRequestHandler):
         body = {'error': {'code': error.code, 'message': error.message}}
         if error.retryable is not None:
             body['error']['retryable'] = bool(error.retryable)
-        self._reply(error.status, body)
+        missing = (error.status == 404 and error.code == 'not_found'
+                   and self.command == 'POST' and self._path() == JOBS_PATH)
+        self._reply(error.status, body, extra={'X-Falsify-Upload-Missing': '1'} if missing else None)
 
     # ----------------------------------------------------------------------- auth
     def _token_ok(self):

@@ -60,6 +60,12 @@ part of the request hash/idempotency. `202`: `{ "job": <snapshot>, "replayed": f
 Same owner + idempotencyKey + same request hash: `200` with the existing snapshot and `replayed: true`;
 same key with a different request hash: `409 idempotency_conflict`. A replayed submission never triggers another paid call.
 
+A `404 not_found` with `X-Falsify-Upload-Missing: 1` from `POST /internal/v1/jobs` becomes
+`404 upload_expired` (`retryable: false`). Re-uploading the same bytes restores the original owner's
+`uploadId`, name and MIME type. Only an unambiguous first rejection permits automatic re-upload and
+resubmission with the same key. If the submit response was lost, never auto-resubmit after retention
+expires because the runtime may have already run the job.
+
 ### Job snapshot
 ```json
 { "id": "<uuid>", "role": "red", "state": "queued|running|cancelling|cancelled|completed|failed|interrupted",

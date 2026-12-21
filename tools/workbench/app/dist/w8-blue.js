@@ -605,6 +605,7 @@
     return Array.isArray(job.result.findings);
   }
   function describeHostedError(error, context){
+    if(error?.code === 'upload_expired') return '서버에서 PDF가 만료됐어요. 다시 실행해 주세요.';
     if(!error) return '요청을 처리하지 못했습니다.';
     if(error.kind === 'local' && error.message) return String(error.message);
     if(error.code && FAILURE_LABELS[error.code]) return FAILURE_LABELS[error.code];
@@ -1513,8 +1514,8 @@
       }
       return bytes;
     }
-    async function ensureHostedUpload(art){
-      const cached = readCachedUpload(art.sha256);
+    async function ensureHostedUpload(art, expectedId){
+      const cached = !expectedId && readCachedUpload(art.sha256);
       if(cached) return cached;
       const bytes = await readVerifiedPdfBytes(art);
       const data = await jsonCall('/v1/ai/uploads', {
@@ -1522,7 +1523,7 @@
         headers: { 'Content-Type': 'application/pdf', 'X-Falsify-File-Name': encodeURIComponent(art.name) }
       });
       const upload = isObj(data.upload) && typeof data.upload.id === 'string' ? data.upload : null;
-      if(!upload || upload.sha256 !== art.sha256) throw Object.assign(new Error('업로드 해시 불일치'), { kind: 'protocol' });
+      if(!upload || upload.sha256 !== art.sha256 || (expectedId && upload.id !== expectedId)) throw Object.assign(new Error('업로드 정보 불일치'), { kind: 'protocol' });
       const desc = {
         id: upload.id, sha256: upload.sha256, apiBase: st.apiBase,
         name: safeName(upload.name) || art.name, mime: 'application/pdf',
@@ -1701,11 +1702,35 @@
         ...meta, createdAt: retry ? reusePending.createdAt : nowIso, updatedAt: nowIso
       });
       st.activePending = pending;
-      return { body, pending };
+      return { body, pending, reused: retry };
+    }
+    function clearStaleHostedUpload(art, prep){
+      st.uploadByHash.delete(art.sha256);
+      const stored = readJson(d.ss, HOSTED_UPLOAD_KEY);
+      if(stored?.apiBase === st.apiBase && stored.id === prep.body.uploadId) removeJson(d.ss, HOSTED_UPLOAD_KEY);
+      st.activePending = prep.pending = upsertPending({ ...prep.pending, uploadId: '' });
+    }
+    async function submitHostedJob(art, prep){
+      const body = JSON.stringify(prep.body);
+      for(const retry of [false, true]){
+        try{
+          return await jsonCall('/v1/ai/jobs', {
+            method: 'POST', token: currentToken(), headers: { 'Content-Type': 'application/json' },
+            body, timeout: TIMEOUTS.job
+          });
+        }catch(error){
+          if(error.status !== 404 || error.code !== 'upload_expired') throw Object.assign(error, { stage: 'submit' });
+          clearStaleHostedUpload(art, prep);
+          if(prep.reused) throw Object.assign(new Error('이전 제출의 접수 여부를 확인하기 전에 PDF가 만료됐어요. 새 작업을 원할 때만 다시 실행해 주세요.'), { kind: 'local' });
+          if(retry) throw error;
+          const upload = await ensureHostedUpload(art, prep.body.uploadId);
+          st.activePending = prep.pending = upsertPending({ ...prep.pending, uploadId: upload.id });
+        }
+      }
     }
     async function handleHostedSubmitResponse(data, pending){
       const job = isObj(data.job) && typeof data.job.id === 'string' ? data.job : null;
-      if(!job) throw Object.assign(new Error('bad job'), { kind: 'protocol' });
+      if(!job?.id) throw Object.assign(new Error('bad job'), { kind: 'protocol', stage: 'submit' });
       st.activeJob = job;
       st.busy = '';
       if(TERMINAL_STATES.includes(job.state)){
@@ -1716,16 +1741,16 @@
       st.hostedStatus = data.replayed ? '기존 내장 BLUE 작업을 이어서 확인합니다.' : '내장 BLUE 검수를 시작했습니다.';
       schedulePoll(job.id, st.activePending);
     }
-    function handleHostedSubmitError(error, pending){
+    function handleHostedSubmitError(error, pending, wasUnanswered){
       stopClock();
       st.jobStartedAt = 0;
       if(handleSessionEnded(error)) return;
       st.lastTerminalState = 'failed';
       st.hostedStatus = '';
-      if(error?.kind === 'network' || error?.kind === 'timeout'){
-        st.hostedError = '네트워크 오류로 접수 응답을 받지 못했습니다. 같은 설정으로 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다. 지시문이나 실행 옵션을 바꾸면 새 요청을 보냅니다.';
+      if(error?.stage === 'submit' && (['network', 'timeout', 'protocol'].includes(error.kind) || error.status >= 500)){
+        st.hostedError = '접수 응답을 확인하지 못했습니다. 같은 설정으로 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다. 지시문이나 실행 옵션을 바꾸면 새 요청을 보냅니다.';
       }else{
-        if(pending && !pending.jobId) dropPending(pending.id);
+        if(pending?.uploadId && !pending.jobId && !(error.status === 429 && wasUnanswered)) dropPending(pending.id);
         st.hostedError = describeHostedError(error, 'submit');
       }
     }
@@ -1743,18 +1768,14 @@
       st.busy = 'submit'; st.hostedError = ''; st.lastTerminalState = ''; st.jobStartedAt = d.nowFn(); st.hostedStatus = 'PDF 업로드 확인 중…'; render();
       // Reuse the upload for this PDF. Only an unchanged request also reuses its key.
       const unanswered = st.activePending && !st.activePending.jobId && st.activePending.fileHash === art.sha256 ? st.activePending : null;
-      let pending = unanswered;
+      let prep;
       try{
-        const prep = await prepareHostedPending(art, unanswered);
-        pending = prep.pending;
+        prep = await prepareHostedPending(art, unanswered);
         st.hostedStatus = '내장 BLUE 작업 접수 중…'; render();
-        const data = await jsonCall('/v1/ai/jobs', {
-          method: 'POST', token: currentToken(), headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(prep.body), timeout: TIMEOUTS.job
-        });
-        await handleHostedSubmitResponse(data, pending);
+        const data = await submitHostedJob(art, prep);
+        await handleHostedSubmitResponse(data, prep.pending);
       }catch(error){
-        handleHostedSubmitError(error, pending);
+        handleHostedSubmitError(error, prep?.pending, prep?.reused);
       }finally{
         st.busy = ''; render();
       }

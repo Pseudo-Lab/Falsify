@@ -60,6 +60,7 @@ const MESSAGES = {
   unauthorized: 'A valid Falsify session is required.',
   membership_required: 'An active team membership is required.',
   not_found: 'Not found.',
+  upload_expired: 'The uploaded file has expired on the server; upload it again.',
   method_not_allowed: 'Method not allowed.',
   payload_too_large: 'The request body exceeds the hosted limit.',
   unsupported_media_type: 'The upload type is not supported.',
@@ -525,6 +526,10 @@ async function insertUpload(input, created) {
     .bind(id, ctx.ownerId, sha256, name, mime, bytes.byteLength, created.upload.id, at)
     .run();
   if (inserted.meta.changes !== 1) {
+    await db
+      .prepare("UPDATE ai_uploads SET runtime_upload_id = ?1 WHERE owner_id = ?2 AND sha256 = ?3 AND runtime_upload_id = ''")
+      .bind(created.upload.id, ctx.ownerId, sha256)
+      .run();
     const row = await db
       .prepare(`SELECT ${UPLOAD_COLUMNS} FROM ai_uploads WHERE owner_id = ?1 AND sha256 = ?2`)
       .bind(ctx.ownerId, sha256)
@@ -573,15 +578,17 @@ async function createUpload(ctx) {
   const sha256 = await sha256Bytes(bytes);
   const bucket = await bucketKey('ai-upload:', ctx.rateKey);
   const slot = await deps.rateLimit(db, bucket, settings.uploadsPerOwnerHour);
-  // Same owner + same bytes reuses the stored upload and never forwards the file again.
+  // Reuse the public upload even when its runtime copy needs to be restored.
   const existing = await db
-    .prepare(`SELECT ${UPLOAD_COLUMNS} FROM ai_uploads WHERE owner_id = ?1 AND sha256 = ?2`)
+    .prepare(`SELECT ${UPLOAD_COLUMNS}, runtime_upload_id FROM ai_uploads WHERE owner_id = ?1 AND sha256 = ?2`)
     .bind(ctx.ownerId, sha256)
     .first();
-  if (existing) return json(200, { upload: uploadView(existing, true) });
-  // New runtime uploads only. The claim is after the dedup lookup and before the forward.
+  if (existing?.runtime_upload_id) return json(200, { upload: uploadView(existing, true) });
   const guestSlot = await takeGuestUploadSlot(db, deps, settings, bucket, slot);
-  return storeRuntimeUpload({ ctx, db, env, deps, bucket, slot, guestSlot, name, mime, bytes, sha256 });
+  return storeRuntimeUpload({
+    ctx, db, env, deps, bucket, slot, guestSlot, bytes, sha256,
+    name: existing?.name ?? name, mime: existing?.mime ?? mime,
+  });
 }
 
 function capabilitiesResponse(settings) {
@@ -1231,7 +1238,7 @@ async function releaseGuestJobSlot(db, deps, guestSlot) {
   await deps.releaseSlot(db, guestSlot.bucket, guestSlot.slot);
 }
 
-async function reserveJob(db, env, ctx, deps, settings, job) {
+async function reserveJob(db, env, ctx, deps, settings, job, upload) {
   const requestHash = await sha256Hex(JSON.stringify(jobHashParts(job)));
   // A duplicate key is a read, not a new job. Resolve it before either hourly slot is taken,
   // so a full guest or owner cap still returns the existing job.
@@ -1240,6 +1247,7 @@ async function reserveJob(db, env, ctx, deps, settings, job) {
     .bind(ctx.ownerId, job.idempotencyKey)
     .first();
   if (prior) return { replay: await replayJob(db, env, deps, settings, ctx.ownerId, prior, requestHash) };
+  if (!upload.runtime_upload_id) aiFail(404, 'upload_expired');
   const bucket = await bucketKey('ai-job:', ctx.rateKey);
   // An apply-only job from pub:open makes no model call and takes no hourly slot (slot stays null).
   const free = settings.publicScope === true && job.applyOnly;
@@ -1367,10 +1375,16 @@ async function submitJobToRuntime(db, env, ctx, deps, job, upload, reservation) 
       payload: runtimeJobPayload(job, reservation, upload, ctx.ownerId),
     });
   } catch (error) {
-    // No accepted job is reported as accepted. The gateway index row is rolled back so the client
-    // can retry; the runtime deduplicates (ownerId, idempotencyKey) and the same hash, so a retry
-    // cannot buy a second paid call.
+    // Runtime deduplication covers a lost response only while the job is retained.
     await rollbackReservation(db, deps, ctx.ownerId, reservation);
+    if (error instanceof AiError && error.code === 'upload_expired' && upload.runtime_upload_id) {
+      try {
+        await db
+          .prepare("UPDATE ai_uploads SET runtime_upload_id = '' WHERE id = ?1 AND owner_id = ?2 AND runtime_upload_id = ?3")
+          .bind(job.uploadId, ctx.ownerId, upload.runtime_upload_id)
+          .run();
+      } catch { /* runtime remains source of truth */ }
+    }
     throw error;
   }
   const snapshot = publicSnapshot(result.snapshot, {
@@ -1401,7 +1415,7 @@ async function createJob(ctx) {
     .bind(job.uploadId, ctx.ownerId)
     .first();
   if (!upload) aiFail(400, 'invalid_request');
-  const reserved = await reserveJob(db, env, ctx, deps, settings, job);
+  const reserved = await reserveJob(db, env, ctx, deps, settings, job, upload);
   if (reserved.replay) return reserved.replay;
   await applyJobPolicy(db, env, ctx, deps, settings, job, reserved.reservation);
   return submitJobToRuntime(db, env, ctx, deps, job, upload, reserved.reservation);

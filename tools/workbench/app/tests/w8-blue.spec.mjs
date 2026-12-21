@@ -865,6 +865,81 @@ test('network failure on hosted submit keeps the idempotencyKey for the next run
   assert.equal(h.calls.every(c => !(c.headers && c.headers.Authorization)), true);
 });
 
+const expiredUpload = { status: 404, body: { error: { code: 'upload_expired', retryable: false } } };
+async function hostedAttempts(responses, recoveryUpload){
+  const uploads = [], posts = [];
+  const h = createHarness({ routes: rec => {
+    if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
+    if(rec.path === '/v1/ai/uploads'){
+      uploads.push(Buffer.from(rec.body));
+      if(uploads.length === 2 && recoveryUpload) return recoveryUpload;
+      return { status: 200, body: { upload: { id: UPLOAD_UUID, sha256: PDF_V1_SHA, deduplicated: true } } };
+    }
+    if(rec.path === '/v1/ai/jobs'){
+      posts.push(rec.body);
+      return responses.shift() || { status: 202, body: { job: {
+        id: 'blue-recovered', role: 'blue', state: 'completed', result: { status: 'ok', findings: [] }
+      } } };
+    }
+    return { status: 404 };
+  } });
+  await h.handle.ready;
+  async function click(){
+    const before = h.calls.length;
+    h.host.querySelector('#w8-blue-hosted-run').click();
+    for(let i = 0; i < 100 && (h.calls.length === before || h.handle.state().busy); i++) await tick(5);
+    assert.ok(h.calls.length > before && !h.handle.state().busy);
+    return h.host.querySelector('#w8-blue-hosted-error').textContent;
+  }
+  const pending = () => JSON.parse(h.ls.getItem('falsify.w8-blue.pending.v1')).jobs[0];
+  return { h, click, pending, uploads, posts };
+}
+for(const [label, reply] of [['503', { status: 503 }], ['missing job id', { status: 202, body: { job: {} } }],
+  ['truncated 202', { status: 202, body: '{"job":' }]]){
+  test(`BLUE keeps one key through ${label}, 429 and expiry`, async () => {
+    const { h, click, pending, posts, uploads } = await hostedAttempts([reply, { status: 429 }, expiredUpload]);
+    assert.match(await click(), /같은 요청/);
+    const first = pending();
+    assert.ok(first.requestHash && first.idempotencyKey && !first.jobId);
+    assert.match(await click(), /너무 많/);
+    assert.equal(pending().requestHash, first.requestHash);
+    assert.match(await click(), /확인.*만료.*새/);
+    assert.deepEqual(posts, [posts[0], posts[0], posts[0]]);
+    assert.equal(uploads.length, 1);
+    assert.equal(pending().uploadId, '');
+    assert.equal(pending().idempotencyKey, first.idempotencyKey);
+    assert.equal(h.ss.getItem('falsify.hosted-ai.upload.v1'), null);
+  });
+}
+test('BLUE drops a fresh 429 and recovers one fresh expiry with identical bytes and body', async () => {
+  const { h, click, pending, posts, uploads } = await hostedAttempts([{ status: 429 }, expiredUpload]);
+  await click();
+  assert.equal(pending(), undefined);
+  await click();
+  assert.deepEqual(uploads, [PDF_V1_BYTES, PDF_V1_BYTES]);
+  assert.equal(posts.length, 3);
+  assert.notEqual(JSON.parse(posts[0]).idempotencyKey, JSON.parse(posts[1]).idempotencyKey);
+  assert.equal(posts[1], posts[2]);
+  assert.equal(h.handle.runs().length, 1);
+});
+for(const [reason, failure] of [['second expiry', null], ['upload failure', { status: 503 }],
+  ['changed id', { status: 200, body: { upload: { id: 'other', sha256: PDF_V1_SHA } } }]]){
+  test(`BLUE clears the upload shortcut after ${reason} and retries only on click`, async () => {
+    const { h, click, pending, posts, uploads } = await hostedAttempts(failure ? [expiredUpload] : [expiredUpload, expiredUpload], failure);
+    assert.ok(await click());
+    assert.equal(uploads.length, 2);
+    assert.equal(posts.length, failure ? 1 : 2);
+    assert.equal(h.ss.getItem('falsify.hosted-ai.upload.v1'), null);
+    assert.equal(pending().uploadId, '');
+    assert.ok(pending().requestHash);
+    assert.equal(pending().idempotencyKey, JSON.parse(posts[0]).idempotencyKey);
+    await click();
+    assert.equal(uploads.length, 3);
+    assert.equal(new Set(posts).size, 1);
+    assert.equal(h.handle.runs().length, 1);
+  });
+}
+
 test('empty doc bootstrap catches thrown artifact error cleanly and recovers on refresh', async () => {
   const ls = makeStorage();
   const h = createHarness({

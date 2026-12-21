@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import quote
@@ -942,6 +943,7 @@ class HttpTests(BaseRuntimeTest):
             for stage in ('headers', 'body'):
                 with self.subTest(error=error, stage=stage):
                     handler = object.__new__(_Handler)
+                    handler.close_connection = False
                     handler.command, handler.path = 'GET', '/internal/v1/health'
                     handler._authenticate, handler._owner = Mock(return_value=True), Mock(return_value=OWNER)
                     handler.server = Mock()
@@ -983,6 +985,44 @@ class HttpTests(BaseRuntimeTest):
             return response.status, dict(response.getheaders()), data
         finally:
             connection.close()
+
+    def test_keep_alive_ends_after_missing_upload(self):
+        _, port = self._serve(self.service(FakeRunner()))
+        headers = {'X-Falsify-Service-Token': TOKEN, 'X-Falsify-Owner-Id': OWNER,
+                   'Content-Type': 'application/json'}
+        with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
+            conn.request('GET', '/internal/v1/health', headers=headers)
+            health = conn.getresponse()
+            self.assertEqual(health.status, 200)
+            self.assertNotEqual(health.getheader('Connection'), 'close')
+            health.read()
+            sock = conn.sock
+            with sock.dup() as peer:
+                conn.request('POST', '/internal/v1/jobs', json.dumps(self.body({'id': 'expired'})), headers)
+                self.assertIs(conn.sock, sock)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 404)
+                self.assertEqual(response.getheader('Connection'), 'close')
+                self.assertEqual(response.getheader('X-Falsify-Upload-Missing'), '1')
+                self.assertEqual(json.loads(response.read())['error']['code'], 'not_found')
+                self.assertEqual(peer.recv(1), b'')
+
+    def test_other_errors_close_without_missing_upload_signal(self):
+        _, port = self._serve(self.service(FakeRunner(), paper_tools=False))
+        for method, path, expected, options in (
+            ('POST', 'jobs', 401, {'token': None}),
+            ('PUT', 'jobs', 405, {}),
+            ('POST', 'jobs', 413, {'headers': {'Content-Length': '1048577'}, 'content_type': 'application/json'}),
+            ('POST', 'paper', 404, {}),
+            ('POST', 'jobz', 404, {}),
+            ('GET', 'jobs/missing', 404, {}),
+            ('POST', 'jobs/missing/cancel', 404, {}),
+        ):
+            with self.subTest(method=method, path=path, expected=expected):
+                status, headers, _ = self._request(port, method, '/internal/v1/' + path, **options)
+                self.assertEqual(status, expected)
+                self.assertEqual(headers.get('Connection'), 'close')
+                self.assertNotIn('X-Falsify-Upload-Missing', headers)
 
     def test_service_token_owner_and_fixed_errors(self):
         service = self.service(FakeRunner())
