@@ -31,6 +31,15 @@
     return pending;
   }
 
+  function formatServerQueue(q) {
+    const valid = q && [q.running, q.queued].every(n => Number.isInteger(n) && n >= 0) && Number.isInteger(q.capacity) && q.capacity > 0;
+    if (!valid) return '';
+    const busy = q.queued > 0 || q.running >= q.capacity;
+    const level = busy ? '혼잡' : q.running >= Math.ceil(q.capacity * 0.7) ? '보통' : '여유';
+    const models = Object.entries(q.byModel || {}).filter(([, c]) => Number.isInteger(c) && c > 0)
+      .sort((a, b) => b[1] - a[1]).map(([m, c]) => m + ' ' + c);
+    return '서버 현황 · 실행 중 ' + q.running + ' / ' + q.capacity + ' · 대기 ' + q.queued + ' (' + level + ')' + (models.length ? ' · ' + models.join(', ') : '');
+  }
   function el(doc, tag, props, ...kids) {
     const node = doc.createElement(tag);
     for (const [key, value] of Object.entries(props || {})) {
@@ -529,6 +538,7 @@
       void st.runner.start(plan.runs, { concurrency: Math.min(positiveInt(n.concurrency.value, 1), cap), autoGrade: n.autoGrade.checked,
         ...(needsTeam() ? { teamBatchGen: team.connectionGeneration() } : {}) });
       paintQueue();
+      void refreshServerQueue();
     }
     const teamBatchStale = () => Boolean(st.runner && st.runner.getTeamBatchGen() !== null && !teamDetailAllowed());
     function togglePause() {
@@ -736,6 +746,7 @@
         n.preview, n.notes, n.limits);
     }
     function buildQueue() {
+      n.serverQueue = el(doc, 'p', { className: 'w8-doe-note', id: 'w8-doe-server-queue', 'aria-live': 'polite', hidden: true });
       n.start = button('실험 시작', startBatch, { className: 'booth-btn ink slim', id: 'w8-doe-start' });
       n.pause = button('일시정지', togglePause, { id: 'w8-doe-pause', disabled: true });
       n.retry = button('실패만 재시도', () => st.runner.retryFailed(), { id: 'w8-doe-retry', disabled: true });
@@ -746,7 +757,7 @@
       n.progress = el(doc, 'progress', { className: 'w8-doe-progress', 'aria-labelledby': 'w8-doe-progress-text', max: 1, value: 0 });
       n.progressText = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-progress-text' });
       n.rows = el(doc, 'tbody', { id: 'w8-doe-rows' });
-      return section('3 · 실시간 실행 큐', el(doc, 'div', { className: 'w8-doe-actions' }, n.start, n.pause, n.retry, n.cancel, n.reconnect),
+      return section('3 · 실시간 실행 큐', n.serverQueue, el(doc, 'div', { className: 'w8-doe-actions' }, n.start, n.pause, n.retry, n.cancel, n.reconnect),
         n.queueStatus, n.alert, n.progress, n.progressText,
         table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', '동작'], n.rows, '실시간 실행 큐 표'),
         el(doc, 'p', { className: 'booth-small', text: '2P=2단계 검증 · V=시각 첨부 · O=외부 조회 · U=미매칭 지적 · 가중재현율=Weighted Recall' }));
@@ -793,9 +804,22 @@
     function onSync(event) {
       if (['connected', 'disconnected', 'expired'].includes(event?.detail?.status)) void refreshTeam();
     }
+    async function refreshServerQueue() {
+      if (st.destroyed || !aiBase) return;
+      try {
+        const text = formatServerQueue(await team.aiRequest(aiBase, '/v1/ai/queue', { auth: false }));
+        if (st.destroyed) return;
+        n.serverQueue.textContent = text;
+        n.serverQueue.hidden = !text;
+      } catch {}
+    }
     function show() {
       n.backPaper.hidden = !options.hasPaper?.();
       n.title.focus?.();
+      void refreshServerQueue();
+      if (!st.queueClock && typeof root.requestAnimationFrame === 'function') {
+        st.queueClock = root.setInterval(() => { if (doc.visibilityState !== 'hidden' && st.shown) void refreshServerQueue(); }, 20000);
+      }
       if (st.shown) return;
       st.shown = true;
       void loadAttachments(false);
@@ -807,6 +831,7 @@
       root.removeEventListener?.('storage', onStorage);
       doc.removeEventListener('falsify:w8-paper-sync', onSync);
       if (st.clock) root.clearInterval(st.clock);
+      if (st.queueClock) root.clearInterval(st.queueClock);
       st.runner?.destroy();
       host.replaceChildren();
     }

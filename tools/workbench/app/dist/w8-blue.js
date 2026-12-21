@@ -627,6 +627,15 @@
     if(!model) return false;
     return /^(gemini-|agy(?:-|$))/i.test(model) || caps?.modelProviders?.[model] === 'agy-cli';
   }
+  function formatServerQueue(q){
+    const valid = isObj(q) && [q.running, q.queued].every(n => Number.isInteger(n) && n >= 0) && Number.isInteger(q.capacity) && q.capacity > 0;
+    if(!valid) return '';
+    const busy = q.queued > 0 || q.running >= q.capacity;
+    const level = busy ? '혼잡' : q.running >= Math.ceil(q.capacity * 0.7) ? '보통' : '여유';
+    const models = Object.entries(isObj(q.byModel) ? q.byModel : {}).filter(([, c]) => Number.isInteger(c) && c > 0)
+      .sort((a, b) => b[1] - a[1]).map(([m, c]) => m + ' ' + c);
+    return '서버 현황 · 실행 중 ' + q.running + ' / ' + q.capacity + ' · 대기 ' + q.queued + ' (' + level + ')' + (models.length ? ' · ' + models.join(', ') : '');
+  }
   function effortsForModel(model, caps){
     const efforts = Array.isArray(caps?.efforts) ? caps.efforts : [];
     return isLocalGeminiModel(model, caps) ? efforts.filter(e => GEMINI_FLEX_EFFORTS.includes(e)) : efforts;
@@ -827,6 +836,7 @@
       pollAttempt: 0,
       pollFailures: 0,
       clockTimer: null,
+      queueTimer: null,
       jobStartedAt: 0,
       lastTerminalState: '',
       model: '',
@@ -899,6 +909,25 @@
     }
     function stopClock(){
       if(st.clockTimer !== null){ cancelLater(st.clockTimer); st.clockTimer = null; }
+    }
+    async function refreshServerQueue(){
+      if(st.destroyed || !st.apiBase || st.hostedGate !== 'ready' || !nodes.serverQueue) return;
+      try{
+        const text = formatServerQueue(await jsonCall('/v1/ai/queue', { timeout: 5000 }));
+        if(st.destroyed) return;
+        nodes.serverQueue.textContent = text;
+        nodes.serverQueue.hidden = !text;
+      }catch{}
+    }
+    function scheduleQueueRefresh(){
+      if(st.queueTimer !== null || st.destroyed || typeof root.requestAnimationFrame !== 'function') return;
+      const tick = () => {
+        st.queueTimer = null;
+        if(st.destroyed || st.hostedGate !== 'ready') return;
+        if(d.doc.visibilityState !== 'hidden') void refreshServerQueue();
+        st.queueTimer = later(tick, 20000);
+      };
+      st.queueTimer = later(tick, 20000);
     }
     function syncTicketElapsed(){
       if(!nodes.ticketElapsed) return;
@@ -1327,6 +1356,8 @@
       nodes.hostedBudgetLabel.textContent = '최대 호출 수 (1–' + caps.maxCallsPerJob + ')';
       if(!caps.modelJobs || !caps.blueJobs) st.hostedStatus = '내장 BLUE 실행이 제한되어 있습니다.';
       else st.hostedStatus = (openMode() || st.session) ? '내장 BLUE 준비됨' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
+      void refreshServerQueue();
+      scheduleQueueRefresh();
     }
     function handleCapabilitiesError(error){
       if(error?.status === 401 || error?.status === 403){
@@ -2310,8 +2341,9 @@
         hostedOption('useVisual', 'visual', '그림·수식 이미지 함께 검토'),
         hostedOption('externalOracle', 'external-oracle', '외부 서지·임상시험 오라클'));
 
+      nodes.serverQueue = createEl(d.doc, 'p', { id: 'w8-blue-server-queue', className: 'muted booth-small', 'aria-live': 'polite', hidden: true });
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
-        nodes.geminiNote, nodes.hostedSendNote, nodes.p2OracleWarn, nodes.p2OracleEnable,
+        nodes.geminiNote, nodes.hostedSendNote, nodes.p2OracleWarn, nodes.p2OracleEnable, nodes.serverQueue,
         createEl(d.doc, 'div', { className: 'button-row' },
           nodes.hostedRunBtn, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
         nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.hostedRetryCapBtn, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);

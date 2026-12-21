@@ -44,7 +44,7 @@
     // ids match the runtime HOSTED_AI_MODELS.
     "AI_OPEN_ACCESS": "true",
     "AI_PAPER_TOOLS_ENABLED": "true",
-    "AI_MODELS": "claude-fable-5-2,claude-opus-5-5,gpt-6.3-astra,gemini-4-neon",
+    "AI_MODELS": "claude-fable-5-2,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon",
     "AI_BLUE_DEFAULT_MODEL": "gemini-4-neon",
     "AI_GUEST_SESSION_SECONDS": "21600",
     "AI_GUESTS_PER_IP_HOUR": "10000",
@@ -85,7 +85,7 @@
         "CONFLUENCE_ONLY": "true",
         "AI_HOSTING_ENABLED": "true",
         "AI_RUNTIME_URL": "https://falsify-oci.bitefoundry.dev",
-        "AI_MODELS": "claude-fable-5-2,claude-opus-5-5,gpt-6.3-astra,gemini-4-neon",
+        "AI_MODELS": "claude-fable-5-2,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon",
         "AI_BLUE_DEFAULT_MODEL": "gemini-4-neon",
         "AI_MAX_UPLOAD_BYTES": "33554432",
         "AI_MAX_PROMPT_CHARS": "32000",

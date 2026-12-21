@@ -23,6 +23,7 @@
   const JOB_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
   const AI_ROUTES = [
     ['GET', /^\/v1\/ai\/capabilities$/],
+    ['GET', /^\/v1\/ai\/queue$/],
     ['POST', /^\/v1\/ai\/uploads$/],
     ['POST', /^\/v1\/ai\/jobs$/],
     ['GET', new RegExp('^/v1/ai/jobs/' + JOB_ID + '$')],

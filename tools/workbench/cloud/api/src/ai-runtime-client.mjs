@@ -163,6 +163,14 @@ export async function createRuntimeJob(env, { ownerId, payload }) {
   return { status: response.status, snapshot: await readRuntimeJson(response) };
 }
 
+export async function getRuntimeHealth(env, { timeoutMs = 4000 } = {}) {
+  const response = await send(env, '/internal/v1/health', {
+    ownerId: 'system:queue-status',
+    timeoutMs,
+  });
+  return readRuntimeJson(response);
+}
+
 export async function getRuntimeJob(env, { ownerId, jobId }) {
   const response = await send(env, `/internal/v1/jobs/${encodeURIComponent(jobId)}`, { ownerId });
   return readRuntimeJson(response);

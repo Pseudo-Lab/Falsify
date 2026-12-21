@@ -2759,3 +2759,27 @@ test('a delayed external import cannot clear the next paper’s draft or update 
   assert.equal(h.handle.runs().length, 0);
   assert.equal(h.handle.runs(PDF_V1_SHA).length, 0);
 });
+
+test('single BLUE displays anonymous server queue load and hides silently when unavailable', async () => {
+  const h = createHarness({
+    routes: rec => {
+      if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
+      if(rec.path === '/v1/ai/queue') return { status: 200, body: { running: 4, queued: 1, capacity: 15, byModel: { 'gpt-6.3-astra': 3, 'claude-opus-5': 1 } } };
+      return { status: 404, body: {} };
+    }
+  });
+  await h.handle.ready;
+  for(let i = 0; i < 50 && h.host.querySelector('#w8-blue-server-queue').hidden; i++) await tick(5);
+  assert.equal(h.host.querySelector('#w8-blue-server-queue').hidden, false);
+  assert.equal(h.host.querySelector('#w8-blue-server-queue').textContent,
+    '서버 현황 · 실행 중 4 / 15 · 대기 1 (혼잡) · gpt-6.3-astra 3, claude-opus-5 1');
+  h.handle.destroy();
+
+  const hErr = createHarness({
+    routes: rec => rec.path === '/v1/ai/capabilities' ? { status: 200, body: CAPS } : 'network-error'
+  });
+  await hErr.handle.ready;
+  await tick(5);
+  assert.equal(hErr.host.querySelector('#w8-blue-server-queue').hidden, true);
+  hErr.handle.destroy();
+});

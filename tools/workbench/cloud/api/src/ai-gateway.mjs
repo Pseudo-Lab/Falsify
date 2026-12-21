@@ -10,6 +10,7 @@ import {
   createRuntimeJob,
   createRuntimeUpload,
   getRuntimeArtifact,
+  getRuntimeHealth,
   getRuntimeJob,
   postRuntimePaper,
 } from './ai-runtime-client.mjs';
@@ -1686,6 +1687,7 @@ function paperRouteOpen(template, settings) {
 
 const AI_ROUTES = {
   '/v1/ai/capabilities': { GET: ctx => capabilitiesResponse(ctx.settings) },
+  '/v1/ai/queue': { GET: ctx => publicQueue(ctx, ctx.settings) },
   '/v1/ai/guest': { POST: ctx => createGuest(ctx) },
   '/v1/ai/uploads': { POST: ctx => createUpload(ctx) },
   '/v1/ai/jobs': { POST: ctx => createJob(ctx) },
@@ -1708,7 +1710,9 @@ export function matchAi(pathname) {
 }
 
 function allowMethods(template) {
-  return template === '/v1/ai/guest' ? 'POST, OPTIONS' : AI_ALLOW_METHODS;
+  if (template === '/v1/ai/guest') return 'POST, OPTIONS';
+  if (template === '/v1/ai/queue') return 'GET, OPTIONS';
+  return AI_ALLOW_METHODS;
 }
 
 function bearerToken(request) {
@@ -1729,6 +1733,28 @@ async function optionalGuestOwner(ctx, settings) {
   } catch {
     return null;
   }
+}
+
+function sanitizeQueue(raw, allowedModels) {
+  if (!isObject(raw)) aiFail(503, 'ai_unavailable');
+  const running = raw.running, queued = raw.queued, capacity = raw.capacity;
+  if (!Number.isSafeInteger(running) || running < 0 || !Number.isSafeInteger(queued) || queued < 0
+    || !Number.isSafeInteger(capacity) || capacity <= 0) aiFail(503, 'ai_unavailable');
+  const byModel = {};
+  if (isObject(raw.byModel)) {
+    for (const model of allowedModels) {
+      const count = raw.byModel[model];
+      if (Number.isSafeInteger(count) && count > 0) byModel[model] = count;
+    }
+  }
+  return { running, queued, capacity, byModel };
+}
+
+async function publicQueue(ctx, settings) {
+  if (ctx.request.method !== 'GET') aiFail(405, 'method_not_allowed', { Allow: 'GET' });
+  if (!settings.enabled) aiFail(404, 'not_found');
+  const health = await getRuntimeHealth(ctx.env, { timeoutMs: 4000 });
+  return json(200, sanitizeQueue(health?.queue, settings.models));
 }
 
 async function publicCapabilities(ctx, settings) {
@@ -1770,7 +1796,8 @@ export async function handleAiRequest(ctx) {
     // Capabilities stay public. Unsigned and non-guest callers get the deployment catalog and do
     // not touch D1. A valid guest bearer is the one case that reads the session, and only to
     // report that guest's upload cap through the existing limits object.
-    if (ctx.match.template === '/v1/ai/capabilities') return publicCapabilities(ctx, settings);
+    if (ctx.match.template === '/v1/ai/capabilities') return await publicCapabilities(ctx, settings);
+    if (ctx.match.template === '/v1/ai/queue') return await publicQueue(ctx, settings);
     // Paper tools have their own kill switch and do not spend a model budget, so hosting can stay off.
     // Off: 404 before auth and before any runtime call. On: the same owner resolution as /v1/ai/jobs.
     const paperOpen = paperRouteOpen(ctx.match.template, settings);

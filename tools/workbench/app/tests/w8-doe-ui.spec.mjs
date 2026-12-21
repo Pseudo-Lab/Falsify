@@ -1105,3 +1105,17 @@ test('DOE scroll regions and queue controls have accessible names', async () => 
   assert.equal(regions[0].all().filter(n => n.tagName === 'TH')[11].textContent, '동작');
   assert.equal(host.all().find(n => n.tagName === 'PROGRESS').getAttribute('aria-labelledby'), 'w8-doe-progress-text');
 });
+
+test('DOE view displays anonymous server queue load on open and stays hidden when unavailable', async () => {
+  const t = await mountView();
+  const baseAi = t.team.aiRequest.bind(t.team);
+  t.team.aiRequest = async (base, path, opts) => path === '/v1/ai/queue'
+    ? { running: 3, queued: 0, capacity: 15, byModel: { 'claude-opus-5': 2, 'gemini-4-neon': 1 } }
+    : baseAi(base, path, opts);
+  assert.equal(t.byId('w8-doe-server-queue').hidden, true);
+  t.view.show();
+  await until(() => !t.byId('w8-doe-server-queue').hidden, 'DOE server queue shown');
+  assert.equal(t.byId('w8-doe-server-queue').textContent,
+    '서버 현황 · 실행 중 3 / 15 · 대기 0 (여유) · claude-opus-5 2, gemini-4-neon 1');
+  t.view.destroy();
+});

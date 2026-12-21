@@ -600,6 +600,24 @@ class Store:
                 except OSError:
                     pass
 
+    def queue_counts(self):
+        with self._read() as conn:
+            rows = conn.execute(
+                "SELECT state, model, count(*) AS cnt FROM jobs "
+                "WHERE state IN ('queued', 'running', 'cancelling') GROUP BY state, model"
+            ).fetchall()
+        running = queued = 0
+        by_model = {}
+        for row in rows:
+            cnt = int(row['cnt'])
+            if row['state'] == 'queued':
+                queued += cnt
+            else:
+                running += cnt
+            if row['model']:
+                by_model[row['model']] = by_model.get(row['model'], 0) + cnt
+        return {'running': running, 'queued': queued, 'byModel': by_model}
+
     def ping(self):
         try:
             with self._read() as conn:

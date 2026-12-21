@@ -773,6 +773,7 @@ class RuntimeService:
 
     def health(self):
         payload = self.config.public_health(self.store.ping())
+        payload['queue'] = {**self.store.queue_counts(), 'capacity': self.config.max_concurrency}
         if self.config.paper_tools:
             payload['paperTools'] = self.paper.health()
         return payload

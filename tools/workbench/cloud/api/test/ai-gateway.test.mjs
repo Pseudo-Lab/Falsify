@@ -95,6 +95,11 @@ async function stubFetch(url, init, env) {
   }
   if (requestUrl.hostname !== 'runtime.test') return new Response('not found', { status: 404 });
   if (mode === 'runtime-down') return new Response('down', { status: 503 });
+  if (requestUrl.pathname === '/internal/v1/health' && method === 'GET') {
+    const queue = env.AI_STUB_QUEUE ? JSON.parse(env.AI_STUB_QUEUE)
+      : { running: 2, queued: 1, capacity: 15, byModel: { 'claude-opus-5': 2, 'unknown-secret': 9 }, ownerId: 'secret' };
+    return reply(200, { ok: true, ready: true, queue });
+  }
   if (env.AI_STUB_JOB_STATUS && requestUrl.pathname.startsWith('/internal/v1/jobs')) {
     const extra = env.AI_STUB_RETRY ? { 'Retry-After': env.AI_STUB_RETRY } : {};
     if (mode === 'missing') extra['X-Falsify-Upload-Missing'] = '1';
@@ -3089,6 +3094,7 @@ test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MOD
   const wranglerRaw = readFileSync(path.join(apiRoot, 'wrangler.jsonc'), 'utf8');
   const wranglerJson = JSON.parse(wranglerRaw.split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'));
   assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon'));
+  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('claude-opus-5'));
   assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
   assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
   assert.equal(wranglerJson.env.staging.vars.AI_MODELS, wranglerJson.vars.AI_MODELS);
@@ -3416,5 +3422,27 @@ test('an unsigned caller is still 401 when open access is off', async () => {
     const job = await publicJob(call, jobBody(UUID_A), IP_A);
     assert.equal(job.status, 401);
     assert.equal(await stubCalls(mf, '/internal/v1/uploads', 'POST'), 0);
+  });
+});
+
+test('GET /v1/ai/queue returns anonymous server load counts and filters non-allowlisted models', async () => {
+  await withApp({
+    AI_HOSTING_ENABLED: 'true',
+    AI_MODELS: 'claude-opus-5,gemini-4-neon',
+  }, async (_mf, call) => {
+    const res = await call('GET', '/v1/ai/queue', { headers: { Origin: ORIGIN } });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { running: 2, queued: 1, capacity: 15, byModel: { 'claude-opus-5': 2 } });
+    assert.equal('ownerId' in res.body, false);
+    const bad = await call('POST', '/v1/ai/queue', { headers: { Origin: ORIGIN } });
+    assert.equal(bad.status, 405);
+  });
+
+  await withApp({ AI_HOSTING_ENABLED: 'false' }, async (_mf, call) => {
+    assert.equal((await call('GET', '/v1/ai/queue')).status, 404);
+  });
+
+  await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_MODE: 'runtime-down' }, async (_mf, call) => {
+    assert.equal((await call('GET', '/v1/ai/queue')).status, 503);
   });
 });

@@ -1109,6 +1109,7 @@ class HttpTests(BaseRuntimeTest):
         self.assertEqual(health, {'ok': True, 'provider': 'anthropic',
                                   'providers': ['anthropic'],
                                   'models': [MODEL], 'version': health['version'],
+                                  'queue': {'running': 0, 'queued': 0, 'capacity': 2, 'byModel': {}},
                                   'ready': True})
         status, _, _ = self._request(port, 'HEAD', '/internal/v1/health')
         self.assertEqual(status, 405)
@@ -1427,6 +1428,31 @@ class ProviderRoutingTests(BaseRuntimeTest):
         self.assertEqual(done['provider'], 'openai')
         self.assertNotIn('test-only-key', json.dumps(done))
         broker.assert_not_called()
+
+    def test_health_reports_anonymous_queue_counts_only(self):
+        service = RuntimeService(self.config(
+            models=(MODEL, 'gpt-5'), default_model=MODEL, max_concurrency=4))
+        self.addCleanup(service.close)
+        store = service.store
+        up, _ = store.put_upload('owner-secret-1', 'private-paper.pdf', 'application/pdf', b'%PDF-1.7 a')
+        store.create_job(owner_id='owner-secret-1', job_id='job-q-1', idempotency_key='k-q-1',
+                         request_hash='h-q-1', role='blue', provider='anthropic', model=MODEL,
+                         effort='high', upload_id=up['id'], progress={})
+        store.create_job(owner_id='owner-secret-2', job_id='job-q-2', idempotency_key='k-q-2',
+                         request_hash='h-q-2', role='blue', provider='openai', model='gpt-5',
+                         effort='high', upload_id=None, progress={})
+        store.transition('owner-secret-2', 'job-q-2', ('queued',), 'running')
+        store.create_job(owner_id='owner-secret-2', job_id='job-q-3', idempotency_key='k-q-3',
+                         request_hash='h-q-3', role='blue', provider='openai', model='gpt-5',
+                         effort='high', upload_id=None, progress={})
+        store.transition('owner-secret-2', 'job-q-3', ('queued',), 'completed', completed=True)
+        health = service.health()
+        self.assertEqual(health['queue'], {
+            'running': 1, 'queued': 1, 'capacity': 4, 'byModel': {MODEL: 1, 'gpt-5': 1},
+        })
+        raw = json.dumps(health)
+        for secret in ('owner-secret-1', 'owner-secret-2', 'private-paper.pdf', 'job-q-1', 'job-q-2'):
+            self.assertNotIn(secret, raw)
 
 
 if __name__ == '__main__':

@@ -741,6 +741,7 @@ test('aiRequest reaches only the configured AI origin and the five DOE routes', 
     [AI_BASE, '/v1/w8/submit', { method: 'POST' }],
     [AI_BASE, '/v1/ai/uploads', {}],
     [AI_BASE, '/v1/ai/capabilities', { method: 'POST' }],
+    [AI_BASE, '/v1/ai/queue', { method: 'POST' }],
     [AI_BASE, '/v1/ai/jobs/' + JOB_ID, { method: 'DELETE' }],
   ];
   for (const [aiBase, path, opts] of refused) {
@@ -749,6 +750,7 @@ test('aiRequest reaches only the configured AI origin and the five DOE routes', 
   assert.equal(t.calls.filter(c => c.path.startsWith('/v1/ai/')).length, 0, 'refused routes never reach the network');
 
   assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/capabilities', { auth: false })).enabled, true);
+  assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/queue', { auth: false })).enabled, true);
   assert.equal(new URL(t.calls.at(-1).url).origin, AI_BASE);
   assert.equal(t.calls.at(-1).headers.authorization, undefined, 'public reads carry no bearer');
   await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/capabilities'), e => e.code === 'auth_required');
