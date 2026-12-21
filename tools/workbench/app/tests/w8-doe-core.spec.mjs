@@ -905,3 +905,136 @@ test('a blocked grade lookup after reload waits for manual retry and skips alrea
   assert.equal(run.gradeState, 'graded');
   assert.equal(reload.grades.length, 1);
 });
+
+function restoredRun(gradeState, poll) {
+  const h = harness({ handlers: { poll } });
+  const run = { ...plan()[0], jobId: 'job', state: 'completed', gradeState, observed: { findingCount: 8 },
+    startedAt: 100, completedAt: 2100, durationSec: 2, usage: { inputTokens: 77 } };
+  h.store.set(Doe.STORAGE_KEY, JSON.stringify({ version: 1, authMode: 'atl', apiBase: 'https://api.example.test',
+    connectionGen: 1, runs: [run], teamBatchGen: 1 }));
+  const [saved] = h.runner.resumePersisted();
+  return { ...h, run: saved, key: saved.runKey };
+}
+
+test('reading a completed result only hydrates memory and a later grade reuses the projection', async () => {
+  const { runner, key, run, calls, grades, store, flush } = restoredRun('error');
+  assert.equal(calls.length, 0);
+  store.set(Doe.STORAGE_KEY, 'another batch');
+  const res = await runner.loadRunFindings(key);
+  assert.ok(res.ok);
+  assert.equal((await runner.loadRunFindings(key)).detail, res.detail);
+  assert.deepEqual(run.observed, { findingCount: 8 });
+  assert.equal(store.get(Doe.STORAGE_KEY), 'another batch');
+  assert.deepEqual([run.gradeState, grades.length], ['error', 0]);
+  assert.ok(runner.retryGrade(key));
+  await flush();
+  assert.deepEqual([calls.length, grades.length, run.gradeState], [1, 1, 'graded']);
+});
+
+for (const state of ['error', 'queued', 'grading']) {
+  test('detail and grade recovery share one GET and one grade for ' + state, async () => {
+    const get = Promise.withResolvers();
+    const h = restoredRun(state, () => get.promise);
+    const detail = h.runner.loadRunFindings(h.key);
+    if (state === 'error') assert.ok(h.runner.retryGrade(h.key));
+    get.resolve({ job: completedJob('job') });
+    assert.ok((await detail).ok);
+    await h.flush();
+    assert.deepEqual([h.calls.length, h.grades.length, h.run.gradeState], [1, 1, 'graded']);
+  });
+}
+
+test('missing results preserve observed data, time, usage and final grading without inventing empty details', async () => {
+  for (const state of ['none', 'error', 'queued', 'grading', 'graded', 'skipped']) {
+    const h = restoredRun(state, () => ({ job: { ...completedJob('job'), result: null } }));
+    const recovering = ['queued', 'grading'].includes(state);
+    if (!recovering) h.store.set(Doe.STORAGE_KEY, 'another batch');
+    assert.deepEqual(await h.runner.loadRunFindings(h.key), { ok: false, reason: 'expired' });
+    await h.flush();
+    if (!recovering) assert.equal(h.store.get(Doe.STORAGE_KEY), 'another batch');
+    const { completedAt, durationSec, observed, usage, gradeState, gradeError } = h.run;
+    assert.deepEqual([completedAt, durationSec, observed, usage], [2100, 2, { findingCount: 8 }, { inputTokens: 77 }]);
+    const final = ['graded', 'skipped'].includes(state);
+    assert.deepEqual([gradeState, gradeError], final ? [state, ''] : ['none', 'result_expired']);
+    assert.equal(h.runner.getRunFindings(h.key), null);
+    const { partial, ungraded } = h.runner.summary().counts;
+    assert.deepEqual([partial, ungraded, h.grades.length], [Number(state === 'skipped'), Number(!final), 0]);
+  }
+});
+
+test('empty findings and abstentions are available results, and only complete reviews can be graded', async () => {
+  for (const result of [{ findings: [] }, { status: 'abstain', findings: undefined }]) {
+    const h = restoredRun('error', () => ({ job: { state: 'completed', result } }));
+    const res = await h.runner.loadRunFindings(h.key);
+    assert.deepEqual(res.detail.findings, []);
+    assert.equal(res.detail.status, result.status || 'ok');
+    h.runner.retryGrade(h.key);
+    await h.flush();
+    assert.equal(h.run.gradeState, result.status ? 'skipped' : 'graded');
+    assert.equal(h.calls.length, 1);
+  }
+});
+
+test('detail errors leave the run and cooldowns intact and only authentication pauses work', async () => {
+  for (const [status, reason] of [[401, 'auth'], [429, 'rate_limited'], [503, 'error']]) {
+    const h = restoredRun('error', () => rejectWith({ status, retryAfter: 5 }));
+    assert.deepEqual(await h.runner.loadRunFindings(h.key), { ok: false, reason });
+    const { authPaused, cooldown } = h.runner.getState();
+    assert.equal(authPaused, status === 401);
+    assert.deepEqual(cooldown, { submit: null, upload: null, poll: null });
+    assert.deepEqual([h.run.state, h.run.gradeState], ['completed', 'error']);
+  }
+});
+
+test('destroy discards late shared reads, submission and grading without persisting over another batch', async () => {
+  for (const stage of ['poll', 'submit', 'grade']) {
+    const pending = Promise.withResolvers();
+    const runs = plan();
+    const h = stage === 'poll' ? restoredRun('queued', () => pending.promise)
+      : harness({ runs, handlers: { submit: stage === 'submit' ? () => pending.promise : done }, grade: () => pending.promise });
+    if (stage !== 'poll') await h.start();
+    const key = h.key || runs[0].runKey;
+    const detail = stage === 'poll' && h.runner.loadRunFindings(key);
+    const before = structuredClone(h.runner.getRuns());
+    h.runner.destroy();
+    h.store.set(Doe.STORAGE_KEY, 'replacement');
+    pending.resolve(stage === 'grade' ? GRADED : { job: completedJob('job') });
+    if (detail) assert.deepEqual(await detail, { ok: false, reason: 'destroyed' });
+    await h.flush();
+    assert.deepEqual(h.runner.getRuns(), before);
+    assert.equal(h.runner.getRunFindings(key), null);
+    assert.equal(h.grades.length, Number(stage === 'grade'));
+    assert.equal(h.store.get(Doe.STORAGE_KEY), 'replacement');
+  }
+});
+
+test('15-column findings CSV retains page, confidence, references and every verdict only in the detailed export', async () => {
+  const findings = [{ id: 'F1', pageIndex: 2, page: 7, confidence: '높음', references: ['PRIVATE_REF'], verdictLabel: '맞음' },
+    { id: 'F2', page: 4, zeroDropRecovered: true }, { id: 'F3', verdictLabel: '아님', quote: 'PRIVATE_QUOTE' }];
+  const h = restoredRun('none', () => ({ job: { state: 'completed', result: { findings } } }));
+  const { detail } = await h.runner.loadRunFindings(h.key);
+  const [a, b] = detail.findings;
+  assert.deepEqual([a.page, a.pageIndex, a.confidence, a.references, b.zeroDropRecovered], [7, 2, '높음', ['PRIVATE_REF'], true]);
+  const runs = [{ ...h.run, twoPass: true, useVisual: true, externalOracle: true }];
+  const csv = Doe.exportFindingsCsv(runs, h.runner.getRunFindings, { participant: '이름' });
+  assert.equal(csv.charCodeAt(0), 0xfeff);
+  const lines = csv.split('\r\n');
+  assert.deepEqual(lines.map(line => line.split(',').length), [15, 15, 15, 15, 1]);
+  assert.match(lines[1], /^이름,P1 · 기본 지시 · 2P·V·O,내장 BLUE \(배치 DOE\),claude-opus-5-5 \(high\),1,F1,3,.*맞음.*PRIVATE_REF,높음,/);
+  assert.match(lines[2], /,F2,4,.*확인필요/);
+  assert.match(lines[3], /아님.*PRIVATE_QUOTE/);
+  h.runner.pause();
+  for (const text of [h.store.get(Doe.STORAGE_KEY), Doe.exportRunsCsv(runs), Doe.exportBatchJson(runs, h.runner.summary())])
+    assert.doesNotMatch(text, /PRIVATE_/);
+});
+
+test('grade retry alone settles a missing result without replacing the measured statistics', async () => {
+  const h = restoredRun('error', () => ({ job: { state: 'completed' } }));
+  assert.ok(h.runner.retryGrade(h.key));
+  await h.flush();
+  const [saved] = JSON.parse(h.store.get(Doe.STORAGE_KEY)).runs;
+  assert.deepEqual([saved.gradeState, saved.gradeError, saved.observed.findingCount, saved.durationSec], ['none', 'result_expired', 8, 2]);
+  assert.equal(h.runner.getRunFindings(h.key), null);
+  assert.equal(h.grades.length, 0);
+  assert.equal(h.runner.retryGrade(h.key), false);
+});

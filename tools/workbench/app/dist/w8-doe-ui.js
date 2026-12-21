@@ -177,7 +177,7 @@
     const aiBase = config.hostedAi?.apiBase || '';
     const presetText = tier => presets.find(p => p.tier === tier)?.prompt || '';
     const st = {
-      openRuns: new Set(),
+      openRuns: new Set(), loadingRuns: new Set(), exportingFindings: false,
       caps: null, papers: [], localSeq: 0, attachments: [], attCursor: '', teamPrompts: [], promptCursor: '', customSeq: 0,
       prompts: [
         { id: 'p0', label: '기본 BLUE (P0 v8.1)', text: presetText('P0'), selected: true, privatePrompt: false },
@@ -465,7 +465,11 @@
         // Closed deployments keep the auth mode they started with; open-access AI runs unsigned.
         aiRequest: (path, opts) => callAi(team, aiBase, aiAuth, path, opts),
         getPdfBytes: hash => bytesByHash.get(hash),
-        gradeWithPublishedKey: (fileHash, findings) => team.gradeWithPublishedKey(fileHash, findings),
+        gradeWithPublishedKey: (fileHash, findings) => {
+          if (st.destroyed || st.runner !== runner || !teamDetailAllowed())
+            return Promise.reject(Object.assign(new Error('auth'), { status: 401, code: 'auth_required' }));
+          return team.gradeWithPublishedKey(fileHash, findings);
+        },
         caps: st.caps, apiBase: aiBase, authMode, aiAuth,
         getConnectionGen: () => team.connectionGeneration(),
         storage,
@@ -494,7 +498,7 @@
       n.queueStatus.textContent = problem;
       if (problem) return;
       st.runner?.destroy();
-      st.openRuns.clear();
+      clearDetailUi();
       st.authMode = team.isConnected() ? 'atl' : 'public';
       st.aiAuth = aiNeedsAuth();
       st.runner = createRunner(st.authMode, new Map(readyPapers().map(p => [p.hash, p.bytes])), st.aiAuth);
@@ -513,10 +517,13 @@
       if (team.isConnected() && st.runner?.getState()?.authPaused) st.runner.resume();
       paintQueue();
     }
+    function clearDetailUi() { st.openRuns.clear(); st.loadingRuns.clear(); st.exportingFindings = false; }
+    function onStorage() { if (!teamDetailAllowed()) { clearDetailUi(); paintQueue(); } }
     function stateLabel(run) {
       const label = RUN_STATES[run.state] || run.state;
       if (run.state === 'failed' && run.error === 'upload_expired') return label + ' · PDF 재선택 필요';
       if (run.state === 'failed' && run.error === 'poll_failed') return label + ' · 상태 조회 재시도';
+      if (run.state === 'completed' && run.gradeState === 'none' && run.gradeError === 'result_expired') return label + ' · 보관 만료';
       if (run.gradeState === 'error') return label + ' · 채점 실패';
       return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
     }
@@ -524,20 +531,42 @@
       const tgen = st.runner ? st.runner.getTeamBatchGen() : null;
       return tgen === null || (Number.isInteger(tgen) && team.isConnected() && team.connectionGeneration() === tgen);
     }
-    function runRows(run) {
-      const m = run.metrics || {};
-      const regrade = run.gradeState === 'error' ? button('재채점', () => st.runner.retryGrade(run.runKey)) : null;
-      const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
-      const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m.weightedRecall), pct(m.effectivePrecision), num(m.U_count), secs(run.durationSec)];
-      const detail = teamDetailAllowed() ? st.runner?.getRunFindings(run.runKey) : null;
-      const open = st.openRuns.has(run.runKey);
-      const toggle = detail && button('결과 (' + detail.findings.length + ')', () => {
-        if (open) st.openRuns.delete(run.runKey);
-        else st.openRuns.add(run.runKey);
+    const detailErrorText = reason => ({ expired: '결과 보관 기간이 만료됐어요.', auth: 'Confluence에 다시 연결해 주세요.',
+      rate_limited: '요청이 많아요. 잠시 후 다시 시도해 주세요.' })[reason] || '결과를 불러오지 못했어요. 다시 시도해 주세요.';
+    async function openDetail(runKey) {
+      const runner = st.runner;
+      if (!runner || st.destroyed || !teamDetailAllowed() || st.loadingRuns.has(runKey)) return;
+      st.loadingRuns.add(runKey); n.queueStatus.textContent = ''; paintQueue();
+      const res = await runner.loadRunFindings(runKey);
+      if (st.destroyed || st.runner !== runner) return;
+      st.loadingRuns.delete(runKey);
+      if (!teamDetailAllowed()) { clearDetailUi(); return paintQueue(); }
+      if (res.ok) st.openRuns.add(runKey);
+      else n.queueStatus.textContent = detailErrorText(res.reason);
+      paintQueue();
+    }
+    function detailToggleButton(run, detail) {
+      const key = run.runKey, open = st.openRuns.has(key);
+      if (detail) return button('결과 (' + detail.findings.length + ')', () => {
+        if (!teamDetailAllowed()) { clearDetailUi(); return paintQueue(); }
+        if (open) st.openRuns.delete(key);
+        else st.openRuns.add(key);
         paintQueue();
       }, { 'aria-expanded': String(open) });
-      const row = el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade, toggle));
-      return detail && open ? [row, detailRow(doc, detail)] : [row];
+      if (run.state !== 'completed' || !run.jobId) return null;
+      const loading = st.loadingRuns.has(key), count = run.observed?.findingCount;
+      const label = Number.isInteger(count) ? '결과 (' + count + ')' : '결과 불러오기';
+      return button(loading ? '불러오는 중…' : label, () => void openDetail(key), { disabled: loading });
+    }
+    function runRows(run) {
+      const m = run.metrics;
+      const allowed = teamDetailAllowed();
+      const regrade = allowed && run.gradeState === 'error' && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
+      const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
+      const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m?.weightedRecall), pct(m?.effectivePrecision), num(m?.U_count), secs(run.durationSec)];
+      const detail = allowed && st.runner?.getRunFindings(run.runKey);
+      const row = el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade, allowed && detailToggleButton(run, detail)));
+      return detail && st.openRuns.has(run.runKey) ? [row, detailRow(doc, detail)] : [row];
     }
     function paintProgress(runs, counts) {
       n.progress.max = counts.total || 1;
@@ -548,6 +577,7 @@
     }
     function paintQueue() {
       if (st.destroyed) return;
+      if (!teamDetailAllowed() && (st.openRuns.size || st.loadingRuns.size)) clearDetailUi();
       const state = st.runner?.getState() || null;
       const runs = state?.runs || [];
       const summary = core.summarizeBatch(runs);
@@ -590,12 +620,40 @@
       return el(doc, 'section', { className: 'w8-doe-stat' }, el(doc, 'h5', { text: title }),
         table(keys.map(key => KEY_LABELS[key] || key), el(doc, 'tbody', {}, ...rows.map(row => el(doc, 'tr', {}, ...keys.map(key => td(cellValue(key, row[key]))))))));
     }
+    const hasDetailSource = r => r.state === 'completed' && (st.runner?.getRunFindings(r.runKey) || r.jobId);
     function paintDashboard(summary, runs) {
+      n.exportFindings.disabled = !teamDetailAllowed() || st.exportingFindings || !runs.some(hasDetailSource);
+      n.exportFindings.textContent = st.exportingFindings ? '지적 불러오는 중…' : '지적 CSV (15열)';
       n.dashboard.hidden = !runs.length;
       n.effects.replaceChildren(...summary.mainEffects.map(effectCard));
       n.cells.replaceChildren(...summary.cells.map(cellRow));
       n.perPaper.replaceChildren(...summary.cells.flatMap(paperRows));
       n.types.replaceChildren(...[statTable('공식 결함 유형별', summary.byType), statTable('난이도별', summary.byDifficulty), statTable('외부 조회 여부별', summary.byExternal)].filter(Boolean));
+    }
+    async function exportFindings() {
+      const runner = st.runner, details = new Map();
+      const current = () => !st.destroyed && st.runner === runner && teamDetailAllowed();
+      if (!runner || !current() || st.exportingFindings) return;
+      st.exportingFindings = true; n.queueStatus.textContent = ''; paintQueue();
+      const targets = currentRuns().filter(hasDetailSource);
+      let reason;
+      try {
+        for (const run of targets) {
+          const cached = runner.getRunFindings(run.runKey);
+          const res = cached ? { ok: true, detail: cached } : await runner.loadRunFindings(run.runKey);
+          if (!current()) return;
+          if (res.ok) details.set(run.runKey, res.detail);
+          else reason = res.reason;
+        }
+        if (!details.size) { n.queueStatus.textContent = detailErrorText(reason); return; }
+        const { participant } = csv.loadProfile(storage);
+        const text = core.exportFindingsCsv(targets.filter(r => details.has(r.runKey)), k => details.get(k), { participant });
+        if (!current()) return;
+        csv.triggerDownload(doc, text, 'falsify-doe-findings.csv');
+        if (reason) n.queueStatus.textContent = '보관 만료 또는 조회 실패로 ' + (targets.length - details.size) + '건 제외했어요.';
+      } finally {
+        if (!st.destroyed && st.runner === runner) { st.exportingFindings = false; paintQueue(); }
+      }
     }
     const exportRuns = () => csv.triggerDownload(doc, core.exportRunsCsv(currentRuns()), 'falsify-doe-runs.csv');
     const exportSummary = () => csv.triggerDownload(doc, core.exportSummaryCsv(core.summarizeBatch(currentRuns())), 'falsify-doe-summary.csv');
@@ -660,6 +718,7 @@
         table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', ''], n.rows));
     }
     function buildDashboard() {
+      n.exportFindings = button('지적 CSV (15열)', () => void exportFindings(), { id: 'w8-doe-export-findings', disabled: true });
       n.effects = el(doc, 'div', { className: 'w8-doe-effects', id: 'w8-doe-effects' });
       n.cells = el(doc, 'tbody', { id: 'w8-doe-cells' });
       n.perPaper = el(doc, 'tbody');
@@ -668,7 +727,7 @@
         el(doc, 'h4', { text: '조건별 요약' }), table(['조건', '채점 n', 'Weighted Recall (mean±sd)', 'Strict Recall', 'Precision', 'U', '소요시간'], n.cells),
         el(doc, 'details', {}, el(doc, 'summary', { text: '논문별 반복 SD' }), table(['조건', '논문', 'Weighted Recall (mean±sd)', 'n'], n.perPaper)),
         n.types,
-        el(doc, 'div', { className: 'w8-doe-actions' }, button('런별 CSV', exportRuns, { id: 'w8-doe-export-runs' }),
+        el(doc, 'div', { className: 'w8-doe-actions' }, n.exportFindings, button('런별 CSV', exportRuns, { id: 'w8-doe-export-runs' }),
           button('요약 CSV', exportSummary, { id: 'w8-doe-export-summary' }), button('JSON 내보내기', exportJson, { id: 'w8-doe-export-json' })));
       n.dashboard.hidden = true;
       return n.dashboard;
@@ -685,7 +744,7 @@
     /* ---------- lifecycle ---------- */
     async function refreshTeam() {
       if (!team.isConnected() || team.connectionGeneration() !== st.sessionGen) {
-        if (!teamDetailAllowed()) { st.openRuns.clear(); paintQueue(); }
+        onStorage();
         dropStaleTeamPapers();
         for (const p of st.papers) if (p.source === 'local') p.answerKey = team.isConnected() ? undefined : null;
         st.sessionGen = team.connectionGeneration();
@@ -711,7 +770,8 @@
     }
     function destroy() {
       st.destroyed = true;
-      st.openRuns.clear();
+      clearDetailUi();
+      root.removeEventListener?.('storage', onStorage);
       doc.removeEventListener('falsify:w8-paper-sync', onSync);
       if (st.clock) root.clearInterval(st.clock);
       st.runner?.destroy();
@@ -719,6 +779,7 @@
     }
 
     host.replaceChildren(buildHead(), buildPapers(), buildFactors(), buildQueue(), buildDashboard());
+    root.addEventListener?.('storage', onStorage);
     doc.addEventListener('falsify:w8-paper-sync', onSync);
     paintPrompts();
     const ready = loadCaps().then(() => {

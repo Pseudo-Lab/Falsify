@@ -1596,6 +1596,48 @@ test('a runtime 404 for an indexed job becomes terminal interrupted, not a perma
   });
 });
 
+for (const variant of ['intact', 'missing state', 'invalid JSON']) {
+  test(`runtime expiry preserves a completed D1 job on read and cancel (snapshot: ${variant})`, async () => {
+    await withApp({ CONFLUENCE_ONLY: 'false' }, async (mf, call) => {
+      const { body: { token } } = await register(mf, call, 'expiredjob');
+      const up = await upload(call, token, pdfBytes('expired-job'));
+      const created = await postJob(call, token, jobBody(up.body.upload.id));
+      assert.equal(created.status, 202);
+      const id = created.body.job.id;
+      const d1 = await mf.getD1Database('DB');
+      await d1.prepare("UPDATE ai_stub_jobs SET state = 'completed' WHERE id = ?1").bind(id).run();
+      const done = await call('GET', `/v1/ai/jobs/${id}`, { token });
+      const job = done.body.job;
+      assert.equal(job.state, 'completed');
+      assert.ok(job.result && job.usage && job.completedAt && job.model);
+      await d1.prepare('DELETE FROM ai_stub_jobs WHERE id = ?1').bind(id).run();
+
+      if (variant !== 'intact') {
+        const snapshot = variant === 'invalid JSON' ? '{' : JSON.stringify({ ...job, state: undefined });
+        await d1.prepare('UPDATE ai_jobs SET snapshot = ?1 WHERE id = ?2').bind(snapshot, id).run();
+      }
+      const readRow = () => d1.prepare('SELECT * FROM ai_jobs WHERE id = ?1').bind(id).first();
+      const before = await readRow();
+      assert.equal(before.state, 'completed');
+      assert.equal(before.completed_at, job.completedAt);
+      assert.ok(before.usage_recorded_at && before.updated_at);
+      for (const [method, suffix, status] of [['GET', '', 200], ['POST', '/cancel', 202]]) {
+        const response = await call(method, `/v1/ai/jobs/${id}${suffix}`, { token });
+        assert.equal(response.status, status);
+        const restored = response.body.job;
+        assert.equal(restored.state, 'completed');
+        assert.equal(restored.result, undefined);
+        if (variant !== 'invalid JSON') {
+          assert.deepEqual(restored.usage, job.usage);
+          assert.equal(restored.completedAt, job.completedAt);
+          assert.equal(restored.model, job.model);
+        }
+        assert.deepEqual(await readRow(), before, `${method} preserves the entire D1 row`);
+      }
+    });
+  });
+}
+
 test('long prompts and larger job bodies are accepted within the configured cap', async () => {
   await withApp({
     AI_HOSTING_ENABLED: 'true',
@@ -3120,8 +3162,15 @@ test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MOD
     assert.equal(blueClaude.body.job.effort, 'medium');
     assert.equal(blueClaude.body.job.provider, 'anthropic');
 
-    // Mark active jobs terminal in stub so active cap stays free for remaining checks.
     const d1 = await mf.getD1Database('DB');
+    // Lost agy-cli job preserves provider 'agy-cli' when runtime 404s.
+    await d1.prepare('DELETE FROM ai_stub_jobs WHERE id = ?1').bind(blueDefault.body.job.id).run();
+    const lost = await call('GET', `/v1/ai/jobs/${blueDefault.body.job.id}`, { token: ada.body.token });
+    assert.equal(lost.status, 200);
+    assert.equal(lost.body.job.state, 'interrupted');
+    assert.equal(lost.body.job.provider, 'agy-cli');
+
+    // Mark active jobs terminal in stub so active cap stays free for remaining checks.
     await d1.prepare("UPDATE ai_stub_jobs SET state = 'completed'").run();
 
     const blueGpt = await postJob(call, ada.body.token, {
@@ -3170,12 +3219,13 @@ test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MOD
     assert.equal(redApply.body.job.model, 'claude-opus-5-5');
     assert.equal(redApply.body.job.applyOnly, true);
 
-    // Lost agy-cli job preserves provider 'agy-cli' when runtime 404s.
-    await d1.prepare('DELETE FROM ai_stub_jobs WHERE id = ?1').bind(blueDefault.body.job.id).run();
-    const lost = await call('GET', `/v1/ai/jobs/${blueDefault.body.job.id}`, { token: ada.body.token });
-    assert.equal(lost.status, 200);
-    assert.equal(lost.body.job.state, 'interrupted');
-    assert.equal(lost.body.job.provider, 'agy-cli');
+    // The GPT submission already reconciled the completed Gemini job into D1.
+    await d1.prepare('DELETE FROM ai_stub_jobs WHERE id = ?1').bind(blueLow.body.job.id).run();
+    const expired = await call('GET', `/v1/ai/jobs/${blueLow.body.job.id}`, { token: ada.body.token });
+    assert.equal(expired.status, 200);
+    assert.equal(expired.body.job.state, 'completed');
+    assert.equal(expired.body.job.provider, 'agy-cli');
+    assert.equal(expired.body.job.effort, 'low');
   });
 });
 

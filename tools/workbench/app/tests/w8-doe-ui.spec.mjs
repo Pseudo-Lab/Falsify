@@ -882,3 +882,141 @@ test('the last failed run keeps Resume available and a restored poll failure can
   assert.deepEqual(runner.calls.at(-1), ['retryFailed']);
   t.view.destroy();
 });
+
+const detailJob = (findings = [{ id: 'F1', quote: 'TEAM_QUOTE' }]) => ({ job: { state: 'completed', result: { findings } } });
+const expiredJob = { job: { state: 'completed' } };
+
+async function restoredView(readJob, count = 1) {
+  const core = require('../dist/w8-doe-core.js'), csv = require('../dist/w8-csv.js');
+  const doc = makeDoc(), host = doc.createElement('section'), storage = makeStorage();
+  const { team } = makeTeam(), reads = [], grades = [], downloads = [];
+  const runs = Array.from({ length: count }, (_, i) => ({ seq: i + 1, runKey: 'r' + i, jobId: 'job' + i, state: 'completed',
+    gradeState: 'error', paperIndex: 0, paperHash: sha(PDF_TEAM), model: CAPS.models[0], promptLabel: 'P0', repeatIndex: i + 1,
+    observed: i ? null : { findingCount: 1 } }));
+  storage.setItem(core.STORAGE_KEY, JSON.stringify({ version: 1, apiBase: AI, authMode: 'atl', connectionGen: team.gen,
+    teamBatchGen: team.gen, batchId: 'previous', runs }));
+  storage.setItem(csv.STORAGE_KEY, JSON.stringify({ participant: 'Kim', condition: 'W12-A' }));
+  team.aiRequest = async (_, path) => {
+    if (path.endsWith('/capabilities')) return { ...CAPS, models: [CAPS.models[0]] };
+    if (path.endsWith('/uploads')) return { upload: { id: 'up', sha256: sha(PDF_A) } };
+    if (path.endsWith('/jobs')) return { job: { id: 'new', state: 'completed', result: { findings: [] } } };
+    reads.push(path);
+    return readJob(path);
+  };
+  team.gradeWithPublishedKey = async (...args) => { grades.push(args); return {}; };
+  const events = new EventTarget();
+  const context = { addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events),
+    setInterval, clearInterval, setTimeout, clearTimeout, TextEncoder, Uint8Array };
+  require('node:vm').runInNewContext(SRC, context);
+  const view = context.FalsifyW8DoeUi.mount(host, { doc, storage, core, team, prompts: PROMPTS, crypto: globalThis.crypto,
+    blue: require('../dist/w8-blue.js'), grading: { canScore: () => true }, config: { hostedAi: { apiBase: AI } },
+    csv: { ...csv, triggerDownload: (_, text, name) => downloads.push({ text, name }) } });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(n => n.id === id);
+  const button = text => host.all().find(n => n.tagName === 'BUTTON' && n.textContent === text);
+  assert.equal(reads.length, 0);
+  return { view, byId, button, team, reads, grades, downloads, events, storage, rows: byId('w8-doe-rows'),
+    status: byId('w8-doe-queue-status'), download: byId('w8-doe-export-findings') };
+}
+
+test('restored count and unknown count both load on demand, expand, then toggle synchronously', async () => {
+  const pending = gate();
+  const t = await restoredView(() => pending.promise, 2);
+  for (const label of ['결과 (1)', '결과 불러오기']) {
+    const button = t.button(label);
+    button.click();
+    assert.equal(t.button('불러오는 중…').disabled, true);
+    pending.open(detailJob());
+    await until(() => t.rows.textContent.includes('TEAM_QUOTE'), 'opened');
+    t.rows.all().find(n => n.getAttribute('aria-expanded') === 'true').click();
+    assert.doesNotMatch(t.rows.textContent, /TEAM_QUOTE/);
+  }
+  assert.equal(t.reads.length, 2);
+  assert.equal(t.grades.length, 0);
+});
+
+test('expired detail and all-expired CSV immediately remove retry and show the expiry label', async () => {
+  for (const label of ['결과 (1)', '지적 CSV (15열)']) {
+    const t = await restoredView(() => expiredJob);
+    assert.ok(t.button('재채점'));
+    t.button(label).click();
+    await until(() => t.status.textContent.includes('만료'), 'expiry reason');
+    assert.match(t.rows.textContent, /완료 · 보관 만료/);
+    assert.equal(t.button('재채점'), undefined);
+    assert.equal(t.downloads.length, 0);
+  }
+});
+
+test('findings CSV reads sequentially, uses profile name, omits expired jobs and keeps zero-finding reviews', async () => {
+  const pending = gate();
+  const t = await restoredView(path => path.endsWith('job0') ? pending.promise : expiredJob, 2);
+  t.download.click();
+  assert.equal(t.download.disabled, true);
+  assert.equal(t.download.textContent, '지적 불러오는 중…');
+  assert.deepEqual(t.reads, ['/v1/ai/jobs/job0']);
+  pending.open(detailJob());
+  await until(() => t.downloads.length, 'partial download');
+  assert.equal(t.downloads[0].name, 'falsify-doe-findings.csv');
+  assert.match(t.downloads[0].text, /\r\nKim,P1 · P0,.*TEAM_QUOTE/);
+  assert.match(t.status.textContent, /1건 제외/);
+  assert.match(t.rows.textContent, /완료 · 보관 만료/);
+  assert.equal(t.grades.length, 0);
+  const empty = await restoredView(() => detailJob([]));
+  empty.download.click();
+  await until(() => empty.downloads.length, 'header only');
+  assert.equal(empty.downloads[0].text.split('\r\n').length, 2);
+});
+
+test('account switch while retry GET is pending blocks actual grading and stale buttons', async () => {
+  const pending = gate();
+  const t = await restoredView(() => pending.promise);
+  const retry = t.button('재채점'), detail = t.button('결과 (1)');
+  retry.click();
+  assert.equal(t.reads.length, 1);
+  t.team.gen++;
+  pending.open(detailJob());
+  await settle();
+  assert.equal(t.grades.length, 0);
+  assert.doesNotMatch(t.rows.textContent, /재채점|결과 \(|TEAM_QUOTE/);
+  assert.equal(t.download.disabled, true);
+  retry.click(); detail.click();
+  assert.equal(t.reads.length, 1);
+});
+
+test('cross-tab storage event hides open details and drops pending export without loading the next job', async () => {
+  const pending = gate();
+  const t = await restoredView(path => path.endsWith('job0') ? detailJob() : pending.promise, 3);
+  t.button('결과 (1)').click();
+  await until(() => t.rows.textContent.includes('TEAM_QUOTE'), 'first job opened');
+  t.button('결과 불러오기').click();
+  t.download.click();
+  assert.equal(t.reads.length, 2);
+  t.team.connected = false;
+  t.events.dispatchEvent(new Event('storage'));
+  assert.doesNotMatch(t.rows.textContent, /재채점|결과|TEAM_QUOTE/);
+  assert.equal(t.download.disabled, true);
+  assert.doesNotMatch(t.rows.textContent, /불러오는 중/);
+  pending.open(detailJob());
+  await settle();
+  assert.equal(t.reads.length, 2);
+  assert.equal(t.downloads.length, 0);
+  assert.doesNotMatch(t.rows.textContent, /TEAM_QUOTE/);
+});
+
+test('starting another batch discards late detail and CSV responses', async () => {
+  const pending = gate();
+  const t = await restoredView(() => pending.promise);
+  await addLocal(t, [new File([PDF_A], 'local.pdf')]);
+  t.button('결과 (1)').click();
+  t.download.click();
+  assert.equal(t.reads.length, 1);
+  t.byId('w8-doe-start').click();
+  await until(() => t.rows.textContent.includes('결과 (0)'), 'new job completed');
+  pending.open(detailJob());
+  await settle();
+  assert.equal(t.downloads.length, 0);
+  assert.equal(t.status.textContent, '');
+  assert.doesNotMatch(t.rows.textContent, /TEAM_QUOTE|재채점/);
+  t.view.destroy();
+});

@@ -448,8 +448,18 @@
     }
 
     function bumpConnectionGen() {
-      state.connectionGen++;
+      state.connectionGen = Math.max(state.connectionGen, readConnectionGen()) + 1;
       try { storage?.setItem(CONNECTION_GEN_KEY, String(state.connectionGen)); } catch {}
+    }
+
+    function syncSharedConnection() {
+      const storedGen = readConnectionGen();
+      try {
+        if (storedGen !== state.connectionGen || (state.session && storage && !storage.getItem(SESSION_KEY))) {
+          Object.assign(state, { connectionGen: Math.max(state.connectionGen, storedGen), session: null, authBase: '', restored: false });
+          state.stamp++;
+        }
+      } catch {}
     }
 
     function readReceipts() {
@@ -487,6 +497,7 @@
     }
 
     async function restoreSession() {
+      syncSharedConnection();
       if (state.restored && isConnected()) return state.session;
       state.restored = true;
       const raw = storage?.getItem(SESSION_KEY);
@@ -511,6 +522,7 @@
     }
 
     function isConnected() {
+      syncSharedConnection();
       return !!(state.session && Date.parse(state.session.expiresAt) > Date.now());
     }
 
@@ -587,6 +599,7 @@
       const headers = buildHeaders(body, auth);
       if (pdf) headers.accept = 'application/pdf';
       const { res, text, blob } = await fetchPayload(method, path, headers, body, targetBase, pdf);
+      syncSharedConnection();
       const replacement = getHeader(res, SESSION_HEADER);
       if (replacement && stamp === state.stamp && state.session?.expiresAt) {
         await rememberSession(replacement, state.session.expiresAt, stamp).catch(() => {});
@@ -644,6 +657,7 @@
       const sentToken = headers.authorization ? state.session.token : '';
       const sentGen = state.connectionGen;
       const { res, text } = await sendAi(target + path, { method, headers, body }, path === '/v1/ai/uploads' ? SUBMIT_MS : READ_MS);
+      syncSharedConnection();
       const replacement = getHeader(res, SESSION_HEADER);
       if (replacement && sentToken && state.connectionGen === sentGen && state.session?.token === sentToken) {
         await rememberSession(replacement, state.session.expiresAt, state.stamp).catch(() => {});
@@ -785,6 +799,8 @@
         if (err?.status !== 401 || stamp !== state.stamp) throw err;
         try {
           await refreshSession();
+          syncSharedConnection();
+          if (stamp !== state.stamp) throw err;
           result = await send(true);
         } catch (retryErr) {
           if (stamp === state.stamp && (retryErr?.status === 401 || ['unauthorized', 'session_expired', 'auth_required'].includes(retryErr?.code))) clearCachedSession();
@@ -1177,7 +1193,7 @@
       disconnect,
       isConnected,
       aiRequest,
-      connectionGeneration: () => state.connectionGen,
+      connectionGeneration() { syncSharedConnection(); return state.connectionGen; },
       restoreSession,
       refreshSession,
       listPapers,

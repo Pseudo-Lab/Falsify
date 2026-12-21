@@ -129,8 +129,7 @@ function sampleRuns() {
   ];
 }
 
-function setup({ routes, config, autoPopup = true, blockPopup = false } = {}) {
-  const store = new Map();
+function setup({ routes, config, autoPopup = true, blockPopup = false, store = new Map() } = {}) {
   const initialLedger = '{"schema":"falsify.experiment-ledger.v1","runs":[{"id":"local-keep"}]}';
   store.set(LEDGER_KEY, initialLedger);
 
@@ -830,3 +829,62 @@ test('aiRequest keeps a rotated session from success and error replies only on t
   assert.equal(t.api.connectionGeneration(), gen2 + 2);
   assert.equal(t.api.isConnected(), true, 'an AI 401 does not sign the workbench out');
 });
+
+async function sharedTabs(routes) {
+  const first = setup({ routes, config: { apiBase: BASE, provider: 'confluence', hostedAi: { apiBase: AI_BASE } } });
+  const other = setup({ store: first.store, autoPopup: () => 'second-account-synthetic-session' });
+  await first.api.connect();
+  await other.api.restoreSession();
+  return { ...first, other: other.api, token: () => JSON.parse(first.store.get(SESSION_KEY)).session };
+}
+
+test('disconnect and login in another tab invalidate the previous connection and advance its generation', async () => {
+  const { api, other, store } = await sharedTabs();
+  const initial = api.connectionGeneration();
+  other.disconnect();
+  assert.equal(api.isConnected(), false);
+  assert.equal(api.connectionGeneration(), initial + 1);
+  await other.connect();
+  assert.equal(api.connectionGeneration(), initial + 2);
+  assert.equal(api.isConnected(), false);
+  assert.equal((await api.restoreSession()).token, 'second-account-synthetic-session');
+  store.delete(SESSION_KEY);
+  assert.equal(api.isConnected(), false);
+});
+
+test('a late AI token rotation cannot replace a different tab’s new session', async () => {
+  const pending = Promise.withResolvers();
+  const { api, other, token, calls } = await sharedTabs((m, p, init, defaults) =>
+    p.startsWith('/v1/ai/') ? pending.promise : defaults(m, p, init));
+  const read = api.aiRequest(AI_BASE, '/v1/ai/jobs/' + JOB_ID);
+  await until(() => calls.at(-1).path.endsWith(JOB_ID), 'old GET sent');
+  other.disconnect();
+  await other.connect();
+  pending.resolve({ status: 200, body: {}, headers: { 'x-falsify-confluence-session': 'stale' } });
+  await read;
+  assert.equal(token(), 'second-account-synthetic-session');
+  assert.equal(api.isConnected(), false);
+});
+
+for (const waitForRefresh of [false, true]) {
+  test('cross-tab login prevents grade replay and session deletion during ' + (waitForRefresh ? 'refresh' : '401'), async () => {
+    const pending = Promise.withResolvers();
+    const unauthorized = { status: 401, body: { error: { code: 'unauthorized' } } };
+    const { api, calls, other, token } = await sharedTabs((m, p, init, defaults) => {
+      if (p === '/v1/w8/grade') return waitForRefresh ? unauthorized : pending.promise;
+      if (p === '/v1/w8/auth/refresh') return pending.promise;
+      return defaults(m, p, init);
+    });
+    const grade = api.gradeWithPublishedKey('a'.repeat(64), [{ id: 'private' }]);
+    const path = waitForRefresh ? '/v1/w8/auth/refresh' : '/v1/w8/grade';
+    await until(() => calls.at(-1).path === path, 'old request pending');
+    other.disconnect();
+    await other.connect();
+    if (waitForRefresh) await api.restoreSession();
+    pending.resolve(waitForRefresh ? { status: 200, body: { session: 'old-refresh', expiresAt: FUTURE } } : unauthorized);
+    await assert.rejects(grade, e => e.status === 401);
+    assert.deepEqual(calls.filter(c => c.path === '/v1/w8/grade').map(c => c.headers.authorization), ['Bearer ' + SEALED_TOKEN]);
+    assert.equal(calls.filter(c => c.path === '/v1/w8/auth/refresh').length, Number(waitForRefresh));
+    assert.equal(token(), 'second-account-synthetic-session');
+  });
+}

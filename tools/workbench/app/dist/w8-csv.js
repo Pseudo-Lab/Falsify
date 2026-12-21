@@ -94,16 +94,19 @@
     return cleaned || DEFAULT_FILENAME_NAME;
   }
 
+  function parseRoundTag(value) {
+    const match = /^W(\d{1,3})(?:$|[-_\s(·:])/i.exec(cleanString(value));
+    return match ? 'W' + match[1] : '';
+  }
+  const extractRoundTag = (round, condition) => parseRoundTag(round) || parseRoundTag(condition) || 'W8';
   function extractStudyConditionCode(condition) {
-    const text = cleanString(condition);
-    if (!text) return '';
-    const direct = /^(?:W8[-_\s]*)?([ABC])(?:\b|[\s(·:-]|$)/i.exec(text);
+    const direct = /^(?:W\d{1,3}[-_\s]*)?([ABC])(?:$|[\s(·:_-])/i.exec(cleanString(condition));
     return direct ? direct[1].toUpperCase() : '';
   }
 
-  function buildFilename(participant, condition) {
+  function buildFilename(participant, condition, round) {
     const condCode = extractStudyConditionCode(condition);
-    return 'Blue_W8_' + sanitizeFilenamePart(participant) + (condCode ? '_' + condCode : '') + '.csv';
+    return 'Blue_' + extractRoundTag(round, condition) + '_' + sanitizeFilenamePart(participant) + (condCode ? '_' + condCode : '') + '.csv';
   }
 
   function pageFromSegmentId(segmentId) {
@@ -353,14 +356,10 @@
     return serializeRows(buildRows(runs, options));
   }
 
-  function resolveExportCondition(condition, selectedRuns) {
-    if (condition) return condition;
-    for (let i = 0; i < selectedRuns.length; i++) {
-      const code = extractStudyConditionCode(selectedRuns[i]?.condition);
-      if (code) return code;
-    }
-    return '';
-  }
+  const studyRun = runs => runs.find(r => extractStudyConditionCode(r?.condition));
+  const resolveExportCondition = (condition, runs) => condition || extractStudyConditionCode(studyRun(runs)?.condition);
+  const resolveExportRound = (round, condition, runs) => parseRoundTag(round) || parseRoundTag(condition)
+    || parseRoundTag(runs.find(r => parseRoundTag(r?.condition))?.condition) || 'W8';
 
   function buildExport(runs, options) {
     const opts = options || {};
@@ -370,7 +369,7 @@
     const rows = buildRows(selectedRuns, { participant, condition });
     return {
       csv: serializeRows(rows),
-      filename: buildFilename(participant, resolveExportCondition(condition, selectedRuns)),
+      filename: buildFilename(participant, resolveExportCondition(condition, selectedRuns), resolveExportRound(opts.round, condition, selectedRuns)),
       participant,
       condition,
       runs: selectedRuns,
@@ -628,15 +627,10 @@
     return '선택 실행 ' + selectedCount + '건 · 지적 ' + stats.findingCount + '건' + unmatched + ' · 파일명 ' + filename;
   }
 
-  function formatDisclosureText(selectedCount, findingCount) {
-    return (
-      '선택한 실행 ' +
-      selectedCount +
-      '건의 지적 ' +
-      findingCount +
-      '건(CSV·원문 인용·근거)을 Falsify 팀 공간과 FLS-18에 제출합니다. ' +
-      '개인 PDF 원본·RED 정답지·인증 키는 전송하지 않고 이 기기에만 남습니다.'
-    );
+  function formatDisclosureText(selectedCount, findingCount, issueKey) {
+    return '선택한 실행 ' + selectedCount + '건의 지적 ' + findingCount +
+      '건(CSV·원문 인용·근거)을 Falsify 팀 공간과 ' + (cleanString(issueKey) || 'FLS-18') + '에 제출합니다. ' +
+      '개인 PDF 원본·RED 정답지·인증 키는 전송하지 않고 이 기기에만 남습니다.';
   }
 
   function readRunsFromSource(runsOption, eventDetail) {
@@ -689,20 +683,19 @@
 
     const getSelectedNorm = () => state.runs.filter(r => state.selectedKeys.has(r.key));
     const getSelectedRuns = () => getSelectedNorm().map(r => r.raw);
-    const persistInputs = () => saveProfile(storage, { participant: ui.participantInput.value, condition: ui.conditionInput.value });
+    function syncAutoCondition() {
+      if (state.conditionTouched) return;
+      ui.conditionInput.value = studyRun(getSelectedNorm())?.condition || '';
+    }
+    const persistInputs = () => saveProfile(storage, { participant: ui.participantInput.value,
+      condition: !state.conditionTouched && parseRoundTag(ui.conditionInput.value) ? '' : ui.conditionInput.value });
 
     function getPayload() {
-      const built = buildExport(getSelectedRuns(), {
-        participant: ui.participantInput.value,
-        condition: ui.conditionInput.value,
+      const { csv, filename, participant, runs, condition } = buildExport(getSelectedRuns(), {
+        participant: ui.participantInput.value, condition: ui.conditionInput.value, round: opts.round,
       });
-      return {
-        csv: built.csv,
-        filename: built.filename,
-        participant: built.participant,
-        runs: built.runs,
-        condition: built.condition,
-      };
+      const issueKey = cleanString(opts.issueKey);
+      return { csv, filename, participant, runs, condition, ...(issueKey && { issueKey }) };
     }
 
     function updateView() {
@@ -710,16 +703,17 @@
       ui.section.hidden = !hasRuns;
       const selected = getSelectedNorm();
       const stats = countSelectionStats(selected);
-      const fileCond = resolveExportCondition(cleanString(ui.conditionInput.value), selected.map(r => r.raw));
+      const inputCond = cleanString(ui.conditionInput.value), selectedRaw = selected.map(r => r.raw);
+      const filename = buildFilename(ui.participantInput.value, resolveExportCondition(inputCond, selectedRaw), resolveExportRound(opts.round, inputCond, selectedRaw));
       if (ui.detailsSummary) {
         ui.detailsSummary.textContent = hasRuns
           ? 'CSV 내보내기 · 실행 ' + selected.length + '건 · 지적 ' + stats.findingCount + '건'
           : 'CSV 내보내기';
       }
-      ui.summary.textContent = hasRuns ? formatSummaryText(selected.length, stats, buildFilename(ui.participantInput.value, fileCond)) : '';
+      ui.summary.textContent = hasRuns ? formatSummaryText(selected.length, stats, filename) : '';
       ui.downloadBtn.disabled = selected.length === 0;
       if (ui.submitBtn) ui.submitBtn.disabled = state.submitting || selected.length === 0;
-      if (ui.disclosure) ui.disclosure.textContent = formatDisclosureText(selected.length, stats.findingCount);
+      if (ui.disclosure) ui.disclosure.textContent = formatDisclosureText(selected.length, stats.findingCount, opts.issueKey);
     }
 
     function renderRunCheckboxes() {
@@ -736,6 +730,7 @@
         box.addEventListener('change', () => {
           if (box.checked) state.selectedKeys.add(norm.key);
           else state.selectedKeys.delete(norm.key);
+          syncAutoCondition();
           updateView();
         });
         row.append(box, makeEl(doc, 'span', formatRunLabel(norm)));
@@ -749,10 +744,7 @@
       state.selectedKeys = reconcileSelection(nextNorm, state.knownKeys, state.selectedKeys);
       state.knownKeys = new Set(nextNorm.map(r => r.key));
       state.runs = nextNorm;
-      if (!state.conditionTouched && nextNorm.length && extractStudyConditionCode(nextNorm[0].condition)) {
-        ui.conditionInput.value = nextNorm[0].condition;
-        state.conditionTouched = true;
-      }
+      syncAutoCondition();
       renderRunCheckboxes();
       updateView();
     }
@@ -850,6 +842,7 @@
     EVENTS: Object.freeze({ RUNS_CHANGE: RUNS_CHANGE_EVENT }),
     csvCell,
     triggerDownload,
+    loadProfile,
     buildFilename,
     dedupeRuns,
     normalizeRun,

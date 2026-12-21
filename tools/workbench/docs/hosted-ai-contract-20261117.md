@@ -95,6 +95,9 @@ return `503 ai_unavailable` rather than a fabricated state.
 Owner-only, idempotent. `202 { "job": <snapshot> }` with `cancelling` (or the terminal state if already finished).
 In-flight provider calls are not aborted mid-request; results after cancellation are discarded.
 
+If OCI returns `404` after retention expires, `GET /v1/ai/jobs/:id` (200) and `POST /v1/ai/jobs/:id/cancel` (202) return the
+terminal D1 snapshot (`completed`, `failed`, `cancelled`, or `interrupted`) without `result`. Only active jobs change to `interrupted`.
+
 ### `GET /v1/ai/jobs/:id/artifacts/:artifactId`
 Owner-only. Raw bytes with the stored content type and `Content-Disposition: attachment; filename="..."`,
 `Cache-Control: no-store`. A missing/foreign artifact is `404 not_found`.

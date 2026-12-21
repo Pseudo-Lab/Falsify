@@ -924,3 +924,57 @@ test('dynamic CSV fields carry deterministic names and the CSV column header kee
   assert.ok(W8.toCsv([], {}).includes(',물리 페이지,'));
   ctrl.destroy();
 });
+
+test('round and issue overrides agree across preview, download, profile and payload', () => {
+  for (const [condition, suffix] of [['W12-A', '_A'], ['W12-Custom', ''], ['W12_A', '_A']]) {
+    const { doc, host, storage } = createDom();
+    const runs = [makeSampleRun({ condition })];
+    assert.equal(W8.buildExport(runs, { participant: 'Kim' }).filename, 'Blue_W12_Kim' + suffix + '.csv');
+    let downloaded;
+    const ctrl = W8.mount(host, { document: doc, storage, runs, round: 'W13', issueKey: ' FLS-24 ',
+      onSubmit: async () => ({}), download: payload => { downloaded = payload; } });
+    const participant = ctrl.element.find(n => n.getAttribute('data-w8-field') === 'participant');
+    participant.value = 'Kim';
+    participant.dispatchEvent(new Event('input'));
+    const payload = ctrl.getPayload();
+    assert.equal(payload.filename, 'Blue_W13_Kim' + suffix + '.csv');
+    assert.equal(payload.issueKey, 'FLS-24');
+    assert.ok(ctrl.element.find(n => n.getAttribute('data-w8-summary')).textContent.includes(payload.filename));
+    assert.match(ctrl.element.find(n => n.getAttribute('data-w8-disclosure')).textContent, /FLS-24/);
+    ctrl.element.find(n => n.getAttribute('data-w8-action') === 'download').click();
+    assert.deepEqual(downloaded, payload);
+    assert.deepEqual(W8.loadProfile(storage), { participant: 'Kim', condition: '' });
+    ctrl.destroy();
+  }
+});
+
+test('automatic conditions follow selection, replacement and remount after download', () => {
+  const { doc, host, storage } = createDom();
+  const run = condition => makeSampleRun({ id: condition, condition });
+  let runs = [run('W12-A'), run('W12-Custom')], downloaded;
+  const mount = () => W8.mount(host, { document: doc, storage, runs: () => runs, download: p => { downloaded = p; } });
+  let ctrl = mount();
+  const check = (expected, filename) => {
+    assert.equal(ctrl.element.find(n => n.getAttribute('data-w8-field') === 'condition').value, expected);
+    assert.ok(ctrl.element.find(n => n.getAttribute('data-w8-summary')).textContent.includes(filename));
+    ctrl.element.find(n => n.getAttribute('data-w8-action') === 'download').click();
+    assert.equal(downloaded.filename, filename);
+    assert.deepEqual(downloaded, ctrl.getPayload());
+    assert.equal(W8.loadProfile(storage).condition, '');
+  };
+  const box = ctrl.element.find(n => n.type === 'checkbox');
+  box.checked = false;
+  box.dispatchEvent(new Event('change'));
+  check('', 'Blue_W12_참가자.csv');
+  assert.match(downloaded.csv, /W12-Custom/);
+  box.checked = true;
+  box.dispatchEvent(new Event('change'));
+  check('W12-A', 'Blue_W12_참가자_A.csv');
+  runs = [run('W13-B')];
+  ctrl.refresh();
+  check('W13-B', 'Blue_W13_참가자_B.csv');
+  runs = [run('W14-C')];
+  ctrl = mount();
+  check('W14-C', 'Blue_W14_참가자_C.csv');
+  ctrl.destroy();
+});

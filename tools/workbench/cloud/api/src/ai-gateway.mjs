@@ -786,7 +786,7 @@ function queuedSnapshot({ id, role, model, effort, maxCalls, at, applyOnly, useE
   };
 }
 
-// A runtime 404 for a job this gateway owns means the runtime lost its worker/state. The contract's
+// A runtime 404 for an active job means the runtime lost its worker/state. The contract's
 // "interrupted" state is exactly that: terminal, not complete, and never automatically replayed.
 function lostSnapshot(id, role, at, { fallbackApplyOnly = false, fallbackUseEvidence = true, provider = null } = {}) {
   const snapshot = {
@@ -1424,7 +1424,7 @@ async function createJob(ctx) {
 async function ownedJob(db, ctx) {
   if (!UUID.test(ctx.params.id)) aiFail(404, 'not_found');
   const row = await db
-    .prepare('SELECT id, role, snapshot FROM ai_jobs WHERE id = ?1 AND owner_id = ?2')
+    .prepare('SELECT id, role, state, snapshot FROM ai_jobs WHERE id = ?1 AND owner_id = ?2')
     .bind(ctx.params.id, ctx.ownerId)
     .first();
   // Foreign and missing jobs are indistinguishable.
@@ -1432,47 +1432,57 @@ async function ownedJob(db, ctx) {
   return row;
 }
 
-// A runtime 404 for a job this gateway owns lost its state. Persist the terminal "interrupted"
-// snapshot so status and cancel stop retrying, and return it instead of a permanent 503. An
-// unreachable runtime is still a 503.
+function storedTerminalSnapshot(row) {
+  let parsed;
+  try { parsed = JSON.parse(row?.snapshot); } catch { parsed = null; }
+  const state = isObject(parsed) && TERMINAL_STATES.has(parsed.state) ? parsed.state
+    : TERMINAL_STATES.has(row?.state) ? row.state : '';
+  if (!state) return null;
+  const source = isObject(parsed) ? { ...parsed, state } : { id: row.id, role: row.role, state, ...storedCatalog(row) };
+  return publicSnapshot(source, { fallbackId: row.id, fallbackRole: row.role, includeResult: false, ...storedFlags(row) });
+}
+
+// Runtime retention can expire after D1 recorded the terminal state. Only interrupt active jobs.
 async function runtimeJobSnapshot(db, ownerId, row, call) {
   try {
-    return await call();
+    return { runtime: await call(), preserved: false };
   } catch (error) {
     if (!(error instanceof AiError) || error.code !== 'not_found') throw error;
+    const preserved = storedTerminalSnapshot(row);
+    if (preserved) return { runtime: preserved, preserved: true };
     const snapshot = lostSnapshot(row.id, row.role, nowIso(), { ...storedFlags(row), ...storedCatalog(row) });
     await persistSnapshot(db, ownerId, snapshot);
-    return snapshot;
+    return { runtime: snapshot, preserved: true };
   }
 }
 
 async function getJob(ctx) {
   const db = ctx.deps.getDb();
   const row = await ownedJob(db, ctx);
-  const runtime = await guestRuntime(db, ctx.deps, ctx.settings, ctx.ownerId, guestFollowSpec(ctx.settings, 'read'), () =>
+  const { runtime, preserved } = await guestRuntime(db, ctx.deps, ctx.settings, ctx.ownerId, guestFollowSpec(ctx.settings, 'read'), () =>
     runtimeJobSnapshot(db, ctx.ownerId, row, () => getRuntimeJob(ctx.env, { ownerId: ctx.ownerId, jobId: row.id })));
-  const snapshot = publicSnapshot(runtime, {
+  const snapshot = preserved ? runtime : publicSnapshot(runtime, {
     fallbackId: row.id,
     fallbackRole: row.role,
     includeResult: true,
     ...storedFlags(row),
   });
-  await persistSnapshot(db, ctx.ownerId, snapshot);
+  if (!preserved) await persistSnapshot(db, ctx.ownerId, snapshot);
   return json(200, { job: snapshot });
 }
 
 async function cancelJob(ctx) {
   const db = ctx.deps.getDb();
   const row = await ownedJob(db, ctx);
-  const runtime = await guestRuntime(db, ctx.deps, ctx.settings, ctx.ownerId, guestFollowSpec(ctx.settings, 'read'), () =>
+  const { runtime, preserved } = await guestRuntime(db, ctx.deps, ctx.settings, ctx.ownerId, guestFollowSpec(ctx.settings, 'read'), () =>
     runtimeJobSnapshot(db, ctx.ownerId, row, () => cancelRuntimeJob(ctx.env, { ownerId: ctx.ownerId, jobId: row.id })));
-  const snapshot = publicSnapshot(runtime, {
+  const snapshot = preserved ? runtime : publicSnapshot(runtime, {
     fallbackId: row.id,
     fallbackRole: row.role,
     includeResult: true,
     ...storedFlags(row),
   });
-  await persistSnapshot(db, ctx.ownerId, snapshot);
+  if (!preserved) await persistSnapshot(db, ctx.ownerId, snapshot);
   return json(202, { job: snapshot });
 }
 

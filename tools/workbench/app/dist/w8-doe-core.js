@@ -245,6 +245,19 @@
     };
   }
 
+  const runOptionFlags = run => [run.twoPass && '2P', run.useVisual && 'V', run.externalOracle && 'O'].filter(Boolean).join('·');
+  function exportFindingsCsv(runs, getDetail, options = {}) {
+    const csvApi = options.csv || root.FalsifyW8Csv || (typeof require === 'function' ? require('./w8-csv.js') : null);
+    const projected = [];
+    for (const run of runs) {
+      const detail = getDetail(run.runKey);
+      if (Array.isArray(detail?.findings)) projected.push({ id: run.runKey, detector: '내장 BLUE (배치 DOE)',
+        condition: [run.paperLabel || paperTag(run.paperIndex), run.promptLabel, runOptionFlags(run)].filter(Boolean).join(' · '),
+        model: run.effort ? run.model + ' (' + run.effort + ')' : (run.model || ''), runNumber: run.repeatIndex, findings: detail.findings });
+    }
+    return csvApi.toCsv(projected, { participant: options.participant || '' });
+  }
+
   /* ---------- de-identified exports: sequence numbers, factor labels, numbers and flags only ---------- */
   function csvValue(value) {
     if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
@@ -339,8 +352,11 @@
     };
   }
   function detailFinding(norm, raw) {
-    const { id, findingType, verdictLabel, severity, segmentId, locationLabel, rationale, uncertainty } = norm;
+    const { id, findingType, verdictLabel, severity, segmentId, locationLabel, rationale, uncertainty, pageIndex, confidence } = norm;
     return { id, findingType, verdictLabel, severity, segmentId, locationLabel, rationale, uncertainty,
+      ...(Number.isInteger(pageIndex) && { pageIndex }), ...(confidence !== undefined && { confidence }),
+      ...(raw?.page !== undefined && { page: raw.page }), ...(raw?.references !== undefined && { references: raw.references }),
+      ...((raw?.zeroDropRecovered === true || norm?.zeroDropRecovered === true) && { zeroDropRecovered: true }),
       quote: typeof raw?.quote === 'string' ? raw.quote : (norm.quote || ''),
       evidence: Array.isArray(raw?.evidence) ? raw.evidence.map(e => ({
         segmentId: e?.segmentId || '', relation: e?.relation || '', quote: typeof e?.quote === 'string' ? e.quote : '',
@@ -364,14 +380,13 @@
     const maxSlots = Math.max(1, Number(d.caps?.limits?.activeJobsPerOwner) || 1);
     const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), slots: maxSlots, autoGrade: true,
       paused: false, authPaused: false, cancelled: false, cooldown: { submit: null, upload: null, poll: null },
-      uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: 0, pollTimers: new Map(),
+      uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: new Set(), pollTimers: new Map(),
       uploadRecovery: new Map(), recoveredRuns: new Set(), ambiguousRuns: new Set(), polling: new Set(),
+      destroyed: false, jobReads: new Map(), gradeRetries: new Set(),
       runFindings: new Map(), teamBatchGen: null, pollAttempts: new Map(), listeners: new Set() };
 
-    function changed() {
-      persist();
-      for (const fn of st.listeners) fn();
-    }
+    function notify() { for (const fn of st.listeners) fn(); }
+    function changed() { if (st.destroyed) return; persist(); notify(); }
     function persist() {
       if (!d.storage) return;
       const runs = st.runs.filter(r => r.jobId).map(persistable);
@@ -415,6 +430,7 @@
     }
 
     function pump() {
+      if (st.destroyed) return;
       if (genChanged()) st.authPaused = true;
       const free = () => !st.paused && !st.authPaused && !st.cancelled && !cooling('submit');
       while (free() && st.runs.filter(r => ACTIVE.includes(r.state)).length < st.slots) {
@@ -494,13 +510,17 @@
       run.error = '';
       try {
         uploadPromise = uploadFor(run);
-        run.uploadId = await uploadPromise;
+        const uploadId = await uploadPromise;
+        if (st.destroyed) return;
+        run.uploadId = uploadId;
         const body = await jobBody(run, run.uploadId);
+        if (st.destroyed) return;
         if (st.cancelled) { run.state = 'cancelled'; return; }
         if (genChanged()) { st.authPaused = true; run.error = 'auth'; }
         if (st.paused || st.authPaused || cooling('submit')) { run.state = 'pending'; return; }
         run.startedAt = run.startedAt || d.nowFn();
         const data = await d.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+        if (st.destroyed) return;
         if (typeof data?.job?.id !== 'string' || !data.job.id) throw Object.assign(new Error('bad job'), { kind: 'protocol' });
         run.jobId = data.job.id;
         if (st.cancelled) void requestCancel(run);
@@ -513,6 +533,7 @@
     const isExpiry = error => error.stage !== 'upload' && error.status === 404 && error.code === 'upload_expired';
     const shouldBlock = (kind, error) => error.kind === 'protocol' ? kind === 'submit' : !error.status || error.status >= 500;
     function submitFailed(run, error, uploadPromise) {
+      if (st.destroyed) return;
       const kind = error.stage === 'upload' ? 'upload' : 'submit';
       const requeue = reason => { run.state = st.cancelled ? 'cancelled' : 'pending'; run.error = reason; };
       // B1: closed deployments never fall back to another identity; unsigned AI runs stay unblocked by Confluence changes.
@@ -530,7 +551,18 @@
     }
 
     const isPollFailure = run => run.state === 'failed' && run.error === 'poll_failed';
-    const isSettled = run => TERMINAL.includes(run.state) && !isPollFailure(run) && (run.state !== 'completed' || st.runFindings.has(run.runKey));
+    const isGrading = run => st.grading.has(run.runKey) || st.gradeQueue.includes(run);
+    const needsGradeRecovery = run => run.state === 'completed' &&
+      (['queued', 'grading'].includes(run.gradeState) || st.gradeRetries.has(run.runKey)) && !isGrading(run);
+    const isSettled = run => TERMINAL.includes(run.state) && !isPollFailure(run) &&
+      (run.state !== 'completed' || (st.runFindings.has(run.runKey) && !needsGradeRecovery(run)));
+    function readJob({ runKey, jobId }) {
+      if (st.jobReads.has(runKey)) return st.jobReads.get(runKey);
+      const read = d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(jobId), { method: 'GET' }).then(data => data?.job)
+        .finally(() => { if (st.jobReads.get(runKey) === read) st.jobReads.delete(runKey); });
+      st.jobReads.set(runKey, read);
+      return read;
+    }
     function applyJob(run, job) {
       if (isSettled(run)) return;
       if (isPollFailure(run)) run.error = '';
@@ -539,6 +571,7 @@
       schedulePoll(run);
     }
     function schedulePoll(run) {
+      if (st.destroyed) return;
       if (st.cooldown.poll?.blocked && run.gradeState === 'error' && !isSettled(run)) run.gradeState = 'queued';
       if (st.polling.has(run.runKey) || isSettled(run) || st.pollTimers.has(run.runKey) || st.cooldown.poll?.blocked) return;
       const attempt = st.pollAttempts.get(run.runKey) || 0;
@@ -551,12 +584,14 @@
       if (cooling('poll')) return schedulePoll(run);
       st.polling.add(run.runKey);
       try {
-        let data;
-        try { data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId), { method: 'GET' }); }
+        let job;
+        try { job = await readJob(run); }
         finally { st.polling.delete(run.runKey); }
-        if (typeof data?.job?.state !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
-        applyJob(run, data.job);
+        if (st.destroyed) return;
+        if (typeof job?.state !== 'string') throw Object.assign(new Error('bad job'), { kind: 'protocol' });
+        applyJob(run, job);
       } catch (error) {
+        if (st.destroyed) return;
         pollFailed(run, error);
       }
       pump();
@@ -568,6 +603,7 @@
       if (!error.status || error.status >= 500) blockCooldown('poll', error.status >= 500 ? 'server' : 'network');
       if (error.status >= 400 && error.status < 500 && error.status !== 429) {
         run.state = 'failed';
+        st.gradeRetries.delete(run.runKey);
         run.error = 'poll_failed';
         return;
       }
@@ -578,48 +614,67 @@
         || (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)))) schedulePoll(run);
     }
 
+    const hasResult = job => Boolean(job?.result && typeof job.result === 'object');
+    function markResultExpired(run, job) {
+      run.completedAt ||= d.nowFn();
+      run.durationSec ??= jobDuration(job, run);
+      run.usage ??= job.usage || null;
+      if (['queued', 'grading', 'error'].includes(run.gradeState)) run.gradeState = 'none';
+      if (run.gradeState === 'none') run.gradeError = 'result_expired';
+    }
     function settle(run, job) {
+      st.gradeRetries.delete(run.runKey);
       run.state = job.state;
+      st.pollAttempts.delete(run.runKey);
+      if (job.state === 'completed' && !hasResult(job)) return markResultExpired(run, job);
       run.completedAt = d.nowFn();
       run.durationSec = jobDuration(job, run);
       run.usage = job.usage || null;
-      st.pollAttempts.delete(run.runKey);
       if (job.state === 'completed') receiveResult(run, job.result);
       else run.error = job.failure?.code || job.state;
     }
     // B3: the same normalisation, canScore gate and grading projection as the single-run BLUE path.
-    function receiveResult(run, result) {
+    function hydrateRunResult(run, result, updateObserved = false) {
       const findings = Array.isArray(result?.findings) ? result.findings.map((f, i) => d.normalizeFinding(f, i)) : null;
-      run.observed = observe(result, findings);
-      const view = { findings, partial: run.observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };
-      st.runFindings.set(run.runKey, { status: view.status, partial: view.partial,
+      const observed = observe(result, findings);
+      if (updateObserved) run.observed = observed;
+      const view = { findings, partial: observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };
+      const detail = { status: view.status, partial: view.partial,
         findings: (findings || []).map((f, i) => detailFinding(f, result.findings[i])),
-        rejectedCount: view.coverage?.resultCoverage?.rejected || 0 });
+        rejectedCount: view.coverage?.resultCoverage?.rejected || 0 };
+      st.runFindings.set(run.runKey, detail);
+      const scorable = Boolean(findings && d.canScore?.(view));
+      if (scorable && typeof d.projectGradeFindings === 'function') st.gradeInputs.set(run.runKey, d.projectGradeFindings(findings));
+      return { detail, scorable };
+    }
+    function receiveResult(run, result) {
+      const { scorable } = hydrateRunResult(run, result, true);
       if (d.authMode === 'public' || !d.gradeWithPublishedKey || !st.autoGrade || run.hasAnswerKey === false) return;
-      if (!findings || !d.canScore(view)) { run.gradeState = 'skipped'; return; }
-      st.gradeInputs.set(run.runKey, d.projectGradeFindings(findings));
-      queueGrade(run);
+      scorable ? queueGrade(run) : (run.gradeState = 'skipped');
     }
     function queueGrade(run) {
+      if (st.destroyed || isGrading(run)) return;
       run.gradeState = 'queued';
       st.gradeQueue.push(run);
-      while (st.grading < GRADE_SLOTS && st.gradeQueue.length) void grade(st.gradeQueue.shift());
+      while (st.grading.size < GRADE_SLOTS && st.gradeQueue.length) void grade(st.gradeQueue.shift());
     }
     async function grade(run) {
-      st.grading++;
+      st.grading.add(run.runKey);
       run.gradeState = 'grading';
       run.gradeError = '';
       const findings = st.gradeInputs.get(run.runKey);
       try {
         const data = await d.gradeWithPublishedKey(run.paperHash, findings);
+        if (st.destroyed) return;
         run.metrics = computeRunMetrics(findings, data.answerKey, data.grading);
         run.gradeResult = { model: data.grading?.model || '' };
         run.gradeState = 'graded';
       } catch (error) {
+        if (st.destroyed) return;
         if (error?.status === 404 || error?.code === 'not_found') { run.gradeState = 'skipped'; }
         else { run.gradeState = 'error'; run.gradeError = error?.code || 'grade_failed'; }
       }
-      st.grading--;
+      st.grading.delete(run.runKey);
       if (st.gradeQueue.length) void grade(st.gradeQueue.shift());
       changed();
     }
@@ -628,6 +683,7 @@
       run.state = 'cancelling';
       try {
         const data = await d.aiRequest('/v1/ai/jobs/' + encodeURIComponent(run.jobId) + '/cancel', { method: 'POST' });
+        if (st.destroyed) return;
         applyJob(run, data?.job);
       } catch {
         schedulePoll(run);
@@ -687,9 +743,10 @@
       },
       retryGrade(runKey) {
         const run = runByKey(runKey);
-        if (run?.gradeState !== 'error') return false;
+        if (st.destroyed || run?.gradeState !== 'error') return false;
         if (st.gradeInputs.has(runKey)) queueGrade(run);
-        else void poll(run); // After a reload the findings are read back from the finished job, not re-run.
+        else if (st.runFindings.has(runKey)) run.gradeState = 'skipped';
+        else { st.gradeRetries.add(runKey); void poll(run); }
         changed();
         return true;
       },
@@ -708,6 +765,26 @@
         changed();
         return st.runs;
       },
+      async loadRunFindings(runKey) {
+        if (st.destroyed) return { ok: false, reason: 'destroyed' };
+        const cached = st.runFindings.get(runKey);
+        if (cached) return { ok: true, detail: cached };
+        const run = runByKey(runKey);
+        if (!run || run.state !== 'completed' || !run.jobId) return { ok: false, reason: 'unavailable' };
+        try {
+          const job = await readJob(run);
+          if (st.destroyed) return { ok: false, reason: 'destroyed' };
+          if (job?.state !== 'completed') return { ok: false, reason: 'error' };
+          if (!hasResult(job)) { markResultExpired(run, job); notify(); return { ok: false, reason: 'expired' }; }
+          const detail = st.runFindings.get(runKey) || hydrateRunResult(run, job.result).detail;
+          notify();
+          return { ok: true, detail };
+        } catch (error) {
+          if (st.destroyed) return { ok: false, reason: 'destroyed' };
+          if (authError(error)) { st.authPaused = true; notify(); return { ok: false, reason: 'auth' }; }
+          return { ok: false, reason: error?.status === 429 ? 'rate_limited' : 'error' };
+        }
+      },
       getRuns: () => st.runs,
       getRunFindings: runKey => st.runFindings.get(runKey) || null,
       getTeamBatchGen: () => st.teamBatchGen,
@@ -716,7 +793,9 @@
       summary: () => summarizeBatch(st.runs),
       subscribe(fn) { st.listeners.add(fn); return () => st.listeners.delete(fn); },
       destroy() {
-        st.runFindings.clear();
+        st.destroyed = true;
+        st.runFindings.clear(); st.gradeInputs.clear(); st.gradeQueue.length = 0;
+        st.jobReads.clear(); st.gradeRetries.clear(); st.grading.clear();
         for (const timer of st.pollTimers.values()) d.clearTimeoutFn(timer);
         st.pollTimers.clear();
         for (const kind of Object.keys(st.cooldown)) clearCooldown(kind);
@@ -728,6 +807,6 @@
 
   return Object.freeze({
     STORAGE_KEY, expandMatrix, computeRunMetrics, summarizeBatch, exportRunsCsv, exportSummaryCsv, exportBatchJson,
-    createBatchRunner,
+    createBatchRunner, exportFindingsCsv,
   });
 });
