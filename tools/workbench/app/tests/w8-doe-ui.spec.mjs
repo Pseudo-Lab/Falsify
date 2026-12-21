@@ -109,6 +109,8 @@ function makeCore() {
       const runner = {
         deps, calls: [], state: { runs: [], paused: false, authPaused: false, cooldown: null },
         getState: () => runner.state,
+        getRunFindings: () => null,
+        getTeamBatchGen: () => null,
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
         emit(patch) { Object.assign(runner.state, patch); for (const fn of listeners) fn(runner.state); },
         start(runs, opts) { runner.calls.push(['start', opts]); runner.emit({ runs: runs.map(r => ({ ...r, state: 'running', startedAt: Date.now() })) }); return Promise.resolve(); },
@@ -185,6 +187,14 @@ test('static hygiene: safe DOM only, no inline style, dialogs, run events, beare
   assert.match(WORKBENCH, /session\.hidden = step !== 'edit' && step !== 'review';/);
   assert.match(WORKBENCH, /byId\('w8-doe'\)\.hidden = step !== 'doe';/);
   assert.match(WORKBENCH, /doeView \|\|= Promise\.resolve\(paperSync\?\.ready\)/);
+});
+
+test('BLUE P0 and P2 keep the field order and require Korean explanations and verbatim quotes', () => {
+  const { PRESETS } = require('../dist/prompt-instructions.js');
+  for (const tier of ['P0', 'P2']) {
+    const { prompt } = PRESETS.blue.find(p => p.tier === tier);
+    assert.match(prompt, /findingType.*\nverdictLabel은 원문 대조나 재계산만으로 오류가 확정되면 "아님", 추가 자료나 해석이 필요하면 "확인필요"로 쓰세요\.\nseverity.*\nrationale, evidence\.relation, uncertainty는 한국어로 작성하되, quote와 evidence\.quote는 해당 segment의 원문을 변형 없이 그대로 복사하고 evidence\.quote는 2,000자를 넘기지 마세요\./);
+  }
 });
 
 test('team PDFs are downloaded and hashed only when selected, then show the answer-key badge from one index read', async () => {
@@ -366,6 +376,22 @@ test('queue shows cooldowns and regrade, dashboard renders effects, and CSV/JSON
   t.view.destroy();
 });
 
+test('zero findings distinguish abstention, refusal, partial coverage and a complete review', async () => {
+  const t = await mountView();
+  const runner = t.rec.runners[0];
+  const cases = [{ status: 'abstain' }, { status: 'refusal' }, { partial: true, rejectedCount: 2 }, { status: 'ok' }];
+  runner.getRunFindings = key => ({ findings: [], ...cases[key] });
+  runner.emit({ runs: cases.map((_, runKey) => ({ runKey, state: 'completed' })) });
+  const rows = t.byId('w8-doe-rows');
+  for (const [i, expected] of [/유보\(abstain\)/, /거절\(refusal\)/, /부분 검토.*제외 2건/, /^탐지 0건/].entries()) {
+    rows.all().filter(n => n.tagName === 'BUTTON')[i].click();
+    const detail = rows.children[2 * i + 1];
+    assert.match(detail.textContent, expected);
+    assert.match(detail.textContent, /탐지된 결함이 없어요\./);
+  }
+  t.view.destroy();
+});
+
 test('real core + ui integration: single dedup upload, unstringified job body, auto-grade, paired delta, clean cooldown', async () => {
   const vm = require('node:vm');
   const nodeFs = require('node:fs');
@@ -411,7 +437,9 @@ test('real core + ui integration: single dedup upload, unstringified job body, a
           submitted.push(opts.body);
           const id = '00000000-0000-4000-8000-00000000000' + (++jobSeq);
           const findings = opts.body.twoPass
-            ? [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }]
+            ? [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: '  q1  ', rationale: 'r1',
+              locationLabel: '표 1', severity: '불일치', uncertainty: '추가 자료',
+              evidence: [{ segmentId: 'p3-b7', relation: '수치 대조', quote: '  <근거>\n ' }] }]
             : [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q1', rationale: 'r1' }, { id: 'F2', segmentId: 'p1-b2', verdictLabel: '아님', findingType: 'D2', quote: 'q2', rationale: 'r2' }];
           return { job: { id, state: 'completed', createdAt: '2026-12-15T00:00:00Z', completedAt: '2026-12-15T00:00:10Z', result: { status: 'ok', findings, coverage: { complete: true } } } };
         }
@@ -434,6 +462,7 @@ test('real core + ui integration: single dedup upload, unstringified job body, a
   await view.ready;
   const byId = id => host.all().find(node => node.id === id);
   assert.equal(byId('w8-doe-alert').textContent, '', 'idle cooldown object must not show 429 banner');
+  assert.equal(byId('w8-doe-concurrency').value, '8');
   const picker = byId('w8-doe-files');
   picker.files = [new File([PDF_A], 'SECRET_LOCAL_NAME.pdf')];
   picker.dispatchEvent(new Event('change'));
@@ -454,6 +483,20 @@ test('real core + ui integration: single dedup upload, unstringified job body, a
   assert.match(byId('w8-doe-rows').textContent, /claude-fable-5-2 \(max\)/);
   assert.deepEqual(submitted.map(b => b.twoPass).sort(), [false, true]);
   assert.match(byId('w8-doe-effects').textContent, /-50\.0%p/, 'paired twoPass delta rendered');
+  const rows = byId('w8-doe-rows');
+  const toggleResult = count => rows.all().find(n => n.tagName === 'BUTTON' && n.textContent === '결과 (' + count + ')');
+  assert.equal(toggleResult(1).getAttribute('aria-expanded'), 'false');
+  toggleResult(1).click();
+  toggleResult(2).click();
+  const details = rows.children.filter(n => n.className === 'w8-doe-detail-row');
+  assert.equal(details.length, 2);
+  assert.ok(details.every(row => row.children[0].colSpan === 12));
+  assert.match(details[0].textContent, /p1-b2.*q2.*r2/);
+  for (const part of ['F1', 'D1', '아님', '불일치', 'p1-b1', '표 1', '  q1  ', 'r1', '추가 자료', 'p3-b7', '수치 대조', '  <근거>\n '])
+    assert.ok(details[1].textContent.includes(part), part);
+  toggleResult(1).click();
+  assert.equal(toggleResult(2).getAttribute('aria-expanded'), 'true');
+  assert.doesNotMatch(rows.textContent, /p3-b7/);
   byId('w8-doe-export-runs').click();
   byId('w8-doe-export-json').click();
   assert.doesNotMatch(downloads[0].text, /up-real-1|00000000-0000-4000|SECRET_LOCAL_NAME|REAL P0 BODY|q1|r1/);
@@ -479,6 +522,59 @@ const settle = () => new Promise(r => setTimeout(r, 20));
 const gate = () => { let open; const promise = new Promise(r => { open = r; }); return { promise, open }; };
 const sync = (t, status) => t.doc.dispatchEvent(new CustomEvent('falsify:w8-paper-sync', { detail: { status } }));
 const ONE_ATT = [{ attachmentId: 'a1', title: 'one.pdf' }];
+
+test('team details close synchronously across connection changes, including resumed and legacy batches', async () => {
+  const doe = require('../dist/w8-doe-core.js');
+  const blue = require('../dist/w8-blue.js');
+  let accepted;
+  for (const mode of ['new', 'restored', 'disconnect', 'legacy']) {
+    const doc = makeDoc(), host = doc.createElement('section'), storage = makeStorage();
+    if (mode !== 'new') {
+      const saved = JSON.parse(accepted);
+      if (mode === 'legacy') delete saved.teamBatchGen;
+      storage.setItem(doe.STORAGE_KEY, JSON.stringify(saved));
+    }
+    const { team } = makeTeam({ attachments: ONE_ATT });
+    team.aiRequest = async (_, path) => {
+      if (path === '/v1/ai/capabilities') return { ...CAPS, models: [CAPS.models[0]] };
+      if (path === '/v1/ai/uploads') return { upload: { id: 'up', sha256: sha(PDF_TEAM) } };
+      if (path === '/v1/ai/jobs') return { job: { id: 'job', state: 'queued' } };
+      assert.equal(path, '/v1/ai/jobs/job');
+      return { job: { id: 'job', state: 'completed', result: { findings: [{ quote: 'TEAM_QUOTE' }] } } };
+    };
+    let poll;
+    const core = { ...doe, createBatchRunner: deps => doe.createBatchRunner({ ...deps, setTimeoutFn: fn => { poll = fn; } }) };
+    const view = mount(host, { doc, storage, core, team, blue, prompts: PROMPTS, config: { hostedAi: { apiBase: AI } } });
+    mounted.push(view);
+    await view.ready;
+    const byId = id => host.all().find(n => n.id === id);
+    if (mode === 'new') {
+      view.show();
+      await until(() => byId('w8-doe-att-list').children.length, 'attachment listed');
+      toggle(byId('w8-doe-att-list').all().find(n => n.tagName === 'INPUT'));
+      await until(() => byId('w8-doe-att-list').textContent.includes('정답지 없음'), 'team PDF ready');
+      byId('w8-doe-repeats').value = '1';
+      byId('w8-doe-start').click();
+      await until(() => poll, 'team job accepted');
+      accepted = storage.getItem(doe.STORAGE_KEY);
+      assert.equal(JSON.parse(accepted).teamBatchGen, team.gen);
+    }
+    poll();
+    const rows = byId('w8-doe-rows');
+    await until(() => rows.textContent.includes('완료'), 'accepted job completed');
+    if (mode !== 'legacy') {
+      rows.all().find(n => n.textContent === '결과 (1)' && n.tagName === 'BUTTON').click();
+      assert.match(rows.textContent, /TEAM_QUOTE/);
+      if (mode === 'disconnect') team.connected = false;
+      else team.gen++;
+      sync({ doc }, team.connected ? 'connected' : 'disconnected');
+    }
+    assert.doesNotMatch(rows.textContent, /결과 \(|TEAM_QUOTE/);
+    assert.equal(rows.children.length, 1);
+    view.destroy();
+  }
+});
+
 function pickLocal(t, files) {
   const picker = t.byId('w8-doe-files');
   picker.files = files;

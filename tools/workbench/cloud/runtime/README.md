@@ -38,11 +38,23 @@ repository):
 ## CLI broker
 
 - `systemd/falsify-cli-broker.service`: runs `python -m cli_broker --socket /run/falsify-cli/broker.sock
-  --socket-group falsify-production --socket-mode 0660 --max-concurrency 20` as the operator account that
+  --socket-group falsify-production --socket-mode 0660 --max-concurrency 20 --max-timeout-seconds 1200` as the operator account that
   holds the CLI logins. It serves `claude-cli`, `codex-cli` and `agy-cli` from one worker pool with a
   server-side model/effort allowlist; clients cannot supply an executable, argv, cwd, env or settings.
 - `systemd/falsify-cli-tmp.mount`: the `/run/falsify-cli-tmp` tmpfs (`FALSIFY_CLI_TMP_ROOT`) for the
   per-call isolated HOME. Install it as `/etc/systemd/system/run-falsify\x2dcli\x2dtmp.mount`.
+
+For a 1,200-second call, set `HOSTED_AI_TIMEOUT_SECONDS=1200` in the runtime environment and
+`--max-timeout-seconds 1200` in the broker's `ExecStart`. The shorter timeout wins.
+After `sudo systemctl daemon-reload` and restarting both units, check the running processes
+(use `falsify-runtime` for the standalone runtime).
+
+```sh
+runtime=$(systemctl show -p MainPID --value falsify-production)
+broker=$(systemctl show -p MainPID --value falsify-cli-broker)
+sudo grep -azx 'HOSTED_AI_TIMEOUT_SECONDS=1200' "/proc/$runtime/environ" | tr '\0' '\n'
+ps -ww -p "$broker" -o args= | grep -o -- '--max-timeout-seconds 1200'
+```
 
 ## systemd + venv deployment
 

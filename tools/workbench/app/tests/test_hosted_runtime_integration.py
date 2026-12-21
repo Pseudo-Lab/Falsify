@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -100,6 +101,17 @@ class RuntimeHttpTests(unittest.TestCase):
     def json_request(self, method, path, body=None, owner=OWNER):
         status, raw, headers = self.request(method, path, body, owner)
         return status, (json.loads(raw) if raw else None), headers
+
+    def test_sqlite_busy_timeout_is_retryable_on_get_and_post(self):
+        error = sqlite3.OperationalError('private')
+        error.sqlite_errorcode, error.sqlite_errorname = 773, 'SQLITE_BUSY_TIMEOUT'
+        with patch('hosted_runtime.store.sqlite3.connect', side_effect=error):
+            for method, suffix in [('GET', ''), ('POST', '/cancel')]:
+                status, body, _ = self.json_request(method, '/internal/v1/jobs/busy' + suffix)
+                self.assertEqual(status, 503)
+                self.assertEqual(body['error']['code'], 'ai_unavailable')
+                self.assertTrue(body['error']['retryable'])
+                self.assertNotIn('private', str(body))
 
     def test_hosted_red_job_end_to_end_over_cli_broker_with_usage(self):
         provider = FakeProvider()

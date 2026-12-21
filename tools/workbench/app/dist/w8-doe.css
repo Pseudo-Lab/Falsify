@@ -73,6 +73,11 @@
 .w8-doe-table td:nth-child(2) { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 .w8-doe-table tbody:empty::after { content: "—"; display: block; padding: 8px 10px; color: var(--ev-muted); }
 #w8-doe-rows .booth-btn { min-height: 28px; padding: 2px 10px; font-size: 12px; }
+.w8-doe-detail-row td { white-space: normal; background: var(--ev-ground); overflow-wrap: anywhere; line-height: 1.6; }
+.w8-doe-findings { display: grid; gap: 10px; margin: 8px 0; padding-left: 24px; }
+.w8-doe-finding { padding: 10px 12px; border: 1px solid var(--ev-hair); border-radius: 8px; background: var(--ev-card); }
+.w8-doe-quote { margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--ev-mark); white-space: pre-wrap; }
+.w8-doe-ev { margin-top: 8px; color: var(--ev-ink-2); }
 
 .w8-doe-effects { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
 .w8-doe-effect { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--ev-hair); border-radius: 10px; min-width: 0; }

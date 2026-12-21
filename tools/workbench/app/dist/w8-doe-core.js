@@ -309,7 +309,7 @@
     const s = summary;
     return JSON.stringify({
       schema: 'falsify.w8.doe-export.v1', createdAt: meta?.createdAt || '', skippedNotes: meta?.skippedNotes || [],
-      runs: runs.map(runRow),
+      runs: runs.map(r => ({ ...runRow(r), observedFindingCount: r.observed?.findingCount ?? null })),
       summary: {
         counts: s.counts, mainEffects: s.mainEffects, byType: s.byType, byDifficulty: s.byDifficulty, byExternal: s.byExternal,
         cells: s.cells.map(({ cellKey, perPaper, ...c }) => ({ ...c, perPaper: perPaper.map(({ paperIndex, ...p }) => ({ paper: paperTag(paperIndex), ...p })) })),
@@ -321,7 +321,7 @@
   /* ---------- batch runner ---------- */
   const PERSIST_FIELDS = ['runKey', 'batchId', 'seq', 'paperIndex', 'paperHash', 'cellKey', 'model', 'effort', 'promptId',
     'promptLabel', 'twoPass', 'useVisual', 'externalOracle', 'repeatIndex', 'state', 'jobId', 'gradeState', 'gradeError',
-    'observed', 'error', 'startedAt', 'completedAt', 'durationSec', 'usage'];
+    'observed', 'error', 'startedAt', 'completedAt', 'durationSec', 'usage', 'hasAnswerKey'];
   function persistable(run) {
     const out = {};
     for (const field of PERSIST_FIELDS) out[field] = run[field];
@@ -338,6 +338,19 @@
       oracleMismatches: result?.sensorSummary?.oracle?.mismatches ?? null,
     };
   }
+  function detailFinding(norm, raw) {
+    const { id, findingType, verdictLabel, severity, segmentId, locationLabel, rationale, uncertainty } = norm;
+    return { id, findingType, verdictLabel, severity, segmentId, locationLabel, rationale, uncertainty,
+      quote: typeof raw?.quote === 'string' ? raw.quote : (norm.quote || ''),
+      evidence: Array.isArray(raw?.evidence) ? raw.evidence.map(e => ({
+        segmentId: e?.segmentId || '', relation: e?.relation || '', quote: typeof e?.quote === 'string' ? e.quote : '',
+      })) : (norm.evidence || []) };
+  }
+  function restoredTeamGen(saved) {
+    const gen = saved.teamBatchGen;
+    if (gen === null || Number.isInteger(gen) || gen === 'unknown') return gen;
+    return saved.authMode === 'atl' ? 'unknown' : null;
+  }
   function jobDuration(job, run) {
     const ms = Date.parse(job.completedAt) - Date.parse(job.createdAt);
     if (Number.isFinite(ms) && ms >= 0) return ms / 1000;
@@ -352,7 +365,7 @@
     const st = { runs: [], batchId: '', createdAt: '', startGen: d.getConnectionGen(), slots: maxSlots, autoGrade: true,
       paused: false, authPaused: false, cancelled: false, cooldown: { submit: null, upload: null, poll: null },
       uploads: new Map(), gradeInputs: new Map(), gradeQueue: [], grading: 0, pollTimers: new Map(),
-      pollAttempts: new Map(), listeners: new Set() };
+      runFindings: new Map(), teamBatchGen: null, pollAttempts: new Map(), listeners: new Set() };
 
     function changed() {
       persist();
@@ -363,6 +376,7 @@
       const runs = st.runs.filter(r => r.jobId).map(persistable);
       try {
         d.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, apiBase: d.apiBase, authMode: d.authMode,
+          autoGrade: st.autoGrade, teamBatchGen: st.teamBatchGen,
           connectionGen: st.startGen, batchId: st.batchId, createdAt: st.createdAt, runs }));
       } catch { /* A full storage only loses reload recovery; the open batch keeps running. */ }
     }
@@ -514,8 +528,11 @@
     function receiveResult(run, result) {
       const findings = Array.isArray(result?.findings) ? result.findings.map((f, i) => d.normalizeFinding(f, i)) : null;
       run.observed = observe(result, findings);
-      if (d.authMode === 'public' || !d.gradeWithPublishedKey || !st.autoGrade || run.hasAnswerKey === false) return;
       const view = { findings, partial: run.observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };
+      st.runFindings.set(run.runKey, { status: view.status, partial: view.partial,
+        findings: (findings || []).map((f, i) => detailFinding(f, result.findings[i])),
+        rejectedCount: view.coverage?.resultCoverage?.rejected || 0 });
+      if (d.authMode === 'public' || !d.gradeWithPublishedKey || !st.autoGrade || run.hasAnswerKey === false) return;
       if (!findings || !d.canScore(view)) { run.gradeState = 'skipped'; return; }
       st.gradeInputs.set(run.runKey, d.projectGradeFindings(findings));
       queueGrade(run);
@@ -560,6 +577,7 @@
         const req = Number(opts.concurrency);
         st.slots = Number.isInteger(req) && req >= 1 ? Math.min(req, maxSlots) : maxSlots;
         st.autoGrade = opts.autoGrade !== false;
+        st.teamBatchGen = Number.isInteger(opts.teamBatchGen) ? opts.teamBatchGen : null;
         st.runs = runs;
         st.batchId = runs[0]?.batchId || '';
         st.createdAt = new Date(d.nowFn()).toISOString();
@@ -589,6 +607,7 @@
       retryFailed() {
         for (const run of st.runs.filter(r => (r.state === 'failed' || r.state === 'interrupted') && r.promptText)) {
           st.gradeInputs.delete(run.runKey);
+          st.runFindings.delete(run.runKey);
           Object.assign(run, runDefaults());
         }
         st.cancelled = false;
@@ -608,6 +627,8 @@
         const same = saved?.version === 1 && saved.apiBase === scope.apiBase && saved.authMode === scope.authMode
           && saved.connectionGen === scope.connectionGen;
         if (!same) return null;
+        st.autoGrade = typeof saved.autoGrade === 'boolean' ? saved.autoGrade : true;
+        st.teamBatchGen = restoredTeamGen(saved);
         Object.assign(st, { batchId: saved.batchId, createdAt: saved.createdAt, startGen: scope.connectionGen });
         st.runs = saved.runs.map(r => ({ ...runDefaults(), ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false }));
         for (const run of st.runs) if (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)) void poll(run);
@@ -616,11 +637,14 @@
         return st.runs;
       },
       getRuns: () => st.runs,
+      getRunFindings: runKey => st.runFindings.get(runKey) || null,
+      getTeamBatchGen: () => st.teamBatchGen,
       getState: () => ({ runs: st.runs, paused: st.paused, authPaused: st.authPaused, cancelled: st.cancelled,
         cooldown: Object.fromEntries(Object.entries(st.cooldown).map(([k, c]) => [k, c && { blocked: c.blocked, until: c.until }])) }),
       summary: () => summarizeBatch(st.runs),
       subscribe(fn) { st.listeners.add(fn); return () => st.listeners.delete(fn); },
       destroy() {
+        st.runFindings.clear();
         for (const timer of st.pollTimers.values()) d.clearTimeoutFn(timer);
         st.pollTimers.clear();
         for (const kind of Object.keys(st.cooldown)) clearCooldown(kind);

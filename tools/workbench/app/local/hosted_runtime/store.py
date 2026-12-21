@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -39,6 +40,19 @@ class StoreError(RuntimeError):
     def __init__(self, code):
         self.code = code
         super().__init__(code)
+
+
+class StoreBusy(StoreError):
+    def __init__(self, err):
+        super().__init__('store_busy')
+        self.sqlite_errorname = getattr(err, 'sqlite_errorname', '')
+
+
+def _is_sqlite_busy(error):
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return 'locked' in str(error).lower() or 'busy' in str(error).lower()
 
 
 class StoreNotFound(StoreError):
@@ -75,47 +89,47 @@ class Store:
         self.blob_dir = self.state_dir / 'blobs'
         self.blob_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.state_dir / 'state.sqlite3'
+        self._write_lock = threading.Lock()
         self._initialise()
 
     # ---------------------------------------------------------------- connection
-    def _raw_connection(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
+    def _raw_connection(self, *, init=False):
+        conn = None
         try:
+            conn = sqlite3.connect(str(self.db_path), timeout=10.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
             conn.execute('PRAGMA busy_timeout=10000')
             conn.execute('PRAGMA foreign_keys=ON')
-            conn.execute('PRAGMA journal_mode=WAL')
+            if init:
+                conn.execute('PRAGMA journal_mode=WAL')
             conn.execute('PRAGMA synchronous=FULL')
-        except Exception:
-            conn.close()
+        except Exception as err:
+            if conn is not None:
+                conn.close()
+            if isinstance(err, sqlite3.OperationalError) and _is_sqlite_busy(err):
+                raise StoreBusy(err) from err
             raise
         return conn
 
     @contextlib.contextmanager
     def _read(self):
-        conn = self._raw_connection()
         try:
-            yield conn
-        finally:
-            conn.close()
+            with contextlib.closing(self._raw_connection()) as conn:
+                yield conn
+        except sqlite3.OperationalError as err:
+            if _is_sqlite_busy(err):
+                raise StoreBusy(err) from err
+            raise
 
     @contextlib.contextmanager
     def _write(self):
-        conn = self._raw_connection()
-        try:
+        with self._write_lock, self._read() as conn:
             conn.execute('BEGIN IMMEDIATE')
-            try:
+            with conn:
                 yield conn
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
-            else:
-                conn.execute('COMMIT')
-        finally:
-            conn.close()
 
     def _initialise(self):
-        conn = self._raw_connection()
+        conn = self._raw_connection(init=True)
         try:
             conn.execute('BEGIN IMMEDIATE')
             try:

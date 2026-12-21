@@ -87,6 +87,7 @@ class VerificationTests(unittest.TestCase):
             self.assertEqual(prompt.count('SIGNAL'), 1)
             self.assertTrue(prompt.endswith('[Image 1: p.1 figure]\n[Image 2: p.4 equation_page]'))
         self.assertIn('Bonferroni', prompt)
+        self.assertIn('Keep each candidate id unchanged; never invent new ids.', prompt)
         self.assertNotIn('"span"', prompt)
         self.assertNotIn('"occurrence"', prompt)
 
@@ -98,6 +99,23 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(result['coverage']['resultCoverage']['rejected'], 1)
         self.assertTrue(result['coverage']['verifyPass']['applied'])
         self.assertIn('"occurrence":0', self.engine.infer.call_args.args[0])
+
+    def test_verifier_rejects_new_id_and_duplicate_at_original_indices(self):
+        second = reply(dict(finding('absent'), id='bad'), dict(finding(), id='new'),
+                       finding(findingType='D1'), finding())
+        result = self.review(reply(finding()), second)
+        self.assertEqual([(f['id'], f['findingType']) for f in result['findings']], [('f1', 'D1')])
+        coverage = result['coverage']
+        self.assertEqual(coverage['verifyPass'], dict(attempted=True, applied=True, pass1Count=1, pass2Count=1))
+        rejected = coverage['resultCoverage']['rejectedItems']
+        self.assertEqual([(r['index'], r['code']) for r in rejected],
+                         [(0, 'finding_invalid'), (1, 'unknown_candidate'), (3, 'finding_invalid')])
+
+    def test_verifier_all_new_ids_preserves_first_pass(self):
+        result = self.review(reply(finding()), reply(dict(finding(), id='new')))
+        self.assertEqual([f['id'] for f in result['findings']], ['f1'])
+        self.assertEqual(result['coverage']['verifyPass'],
+                         dict(attempted=True, applied=False, pass1Count=1, pass2Count=0))
 
     def test_successful_refutation(self):
         result = self.review(reply(finding()), reply())

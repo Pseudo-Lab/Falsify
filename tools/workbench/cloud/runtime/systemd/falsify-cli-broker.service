@@ -19,7 +19,7 @@ Environment=HOME=/home/<operator-user>
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=FALSIFY_CLI_TMP_ROOT=/run/falsify-cli-tmp
 # 20 slots = up to 15 concurrent review jobs plus headroom for concurrent Haiku auto-grades.
-ExecStart=/opt/falsify/venv/bin/python -m cli_broker --socket /run/falsify-cli/broker.sock --socket-group falsify-production --socket-mode 0660 --max-concurrency 20
+ExecStart=/opt/falsify/venv/bin/python -m cli_broker --socket /run/falsify-cli/broker.sock --socket-group falsify-production --socket-mode 0660 --max-concurrency 20 --max-timeout-seconds 1200
 RuntimeDirectory=falsify-cli
 RuntimeDirectoryMode=0750
 Restart=on-failure

@@ -17,8 +17,9 @@
     '다중비교 보정(Bonferroni/FDR/BH/Holm/Tukey/Sidak/adjusted p/q-value)으로 설명되는 p값 차이, 단순 문체·표현 취향(비표준 용어 치환 제외), 본문의 명시적 수치·정의로 반박되는 항목은 보고하지 마세요. 단, 서로 다른 절 사이의 명시적 모순은 한정 조건으로 넘기지 말고 보고하세요.',
     '현재 단계의 JSON 형식에 따라 원문 인용으로 위치를 특정하고 rationale에 대조 근거를 쓰세요. 각 지적에 다음 세 필드를 정확히 채우세요.',
     'findingType은 D1, D2, D3, D4, D5, D6, MATH, ALGO, TERM, OTHER 중 하나를 고르세요.',
-    'verdictLabel은 근거로 오류가 확정되면 "아님", 추가 확인이 필요하면 "확인필요"로 쓰세요.',
-    'severity는 주 결과 방향·통계적 유의성·핵심 결론이 뒤집힐 때만 "결론이 바뀌는 불일치", 그 외에는 "불일치"로 쓰세요.'
+    'verdictLabel은 원문 대조나 재계산만으로 오류가 확정되면 "아님", 추가 자료나 해석이 필요하면 "확인필요"로 쓰세요.',
+    'severity는 주 결과 방향·통계적 유의성·핵심 결론이 뒤집힐 때만 "결론이 바뀌는 불일치", 그 외에는 "불일치"로 쓰세요.',
+    'rationale, evidence.relation, uncertainty는 한국어로 작성하되, quote와 evidence.quote는 해당 segment의 원문을 변형 없이 그대로 복사하고 evidence.quote는 2,000자를 넘기지 마세요.'
   ].join('\n');
   const BLUE_P0_PROMPT='[BLUE v8.1 · P0 맹검] PDF 원문과 그 문서에서 추출한 근거만으로 내부 일관성을 검토하세요.\n'+BLUE_CHECKS;
   const BLUE_P2_PROMPT=[

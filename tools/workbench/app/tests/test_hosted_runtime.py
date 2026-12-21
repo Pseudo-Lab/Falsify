@@ -5,13 +5,15 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,9 +24,10 @@ if str(LOCAL) not in sys.path:
 import pymupdf
 
 from hosted_runtime import (ConfigError, PdfInputError, RuntimeConfig, RuntimeService,
-                            ServiceError, Store, StoreNotFound, build_review_envelope,
+                            ServiceError, Store, StoreBusy, StoreError, StoreNotFound, build_review_envelope,
                             create_server, extract_pdf)
 from hosted_runtime.config import DEFAULT_MODELS, provider_for_model
+from hosted_runtime.http_api import _Handler
 from hosted_runtime.service import build_harness
 
 OWNER = 'usr:11111111-1111-1111-1111-111111111111'
@@ -242,6 +245,245 @@ class BaseRuntimeTest(unittest.TestCase):
             value['edits'] = edits
         value.update(extra)
         return value
+
+
+def sqlite_timeout():
+    error = sqlite3.OperationalError('private')
+    error.sqlite_errorcode, error.sqlite_errorname = 773, 'SQLITE_BUSY_TIMEOUT'
+    return error
+
+
+class StoreContentionTests(BaseRuntimeTest):
+    def test_parallel_writers_serialize_before_connect_and_readers_see_commits(self):
+        store = Store(self.state_dir)
+        with store._write() as db:
+            db.execute('CREATE TABLE counter (value INTEGER)')
+            db.execute('INSERT INTO counter VALUES (0)')
+        connect = store._raw_connection
+        start = threading.Barrier(6)
+
+        def increment(_):
+            start.wait(timeout=5)
+            with store._write() as db:
+                db.execute('UPDATE counter SET value = value + 1')
+
+        def writer_connection():
+            self.assertTrue(store._write_lock.locked())
+            return connect()
+
+        with ThreadPoolExecutor(6) as pool, patch.object(store, '_raw_connection', writer_connection):
+            list(pool.map(increment, range(6)))
+        with self.assertRaises(StoreBusy), store._write() as db:
+            db.execute('UPDATE counter SET value = 99')
+            with store._read() as reader:
+                self.assertEqual(reader.execute('SELECT value FROM counter').fetchone()[0], 6)
+            raise sqlite_timeout()
+        with store._read() as db:
+            self.assertEqual(db.execute('SELECT value FROM counter').fetchone()[0], 6)
+
+    def test_extended_busy_on_connect_pragma_read_and_write(self):
+        store = Store(self.state_dir)
+        error = sqlite_timeout()
+        with patch('hosted_runtime.store.sqlite3.connect', side_effect=error), self.assertRaises(StoreBusy) as caught:
+            store._raw_connection()
+        self.assertEqual(caught.exception.code, 'store_busy')
+        self.assertEqual(caught.exception.sqlite_errorname, 'SQLITE_BUSY_TIMEOUT')
+        with patch('hosted_runtime.store.sqlite3.connect') as connect:
+            connect.return_value.execute.side_effect = error
+            with self.assertRaises(StoreBusy):
+                store._raw_connection()
+            connect.return_value.close.assert_called_once()
+        for context in (store._read, store._write):
+            for code in (261, 517, 773, sqlite3.SQLITE_LOCKED, None):
+                err = sqlite3.OperationalError('locked' if code is None else 'private')
+                err.sqlite_errorcode = code
+                with self.assertRaises(StoreBusy), context():
+                    raise err
+            other = sqlite3.OperationalError('busy')
+            other.sqlite_errorcode = sqlite3.SQLITE_IOERR
+            with self.assertRaises(sqlite3.OperationalError), context():
+                raise other
+
+
+class TerminalWriteTests(BaseRuntimeTest):
+    def setUp(self):
+        super().setUp()
+        self.runner = FakeRunner(lambda data: dict(schema=data['schema'], coverage=dict(calls=1),
+                                                   usage=dict(input_tokens=11), provider=dict(requestId='req_1')))
+        self.runtime = self.service(self.runner, max_concurrency=1)
+        self.store = self.runtime.store
+        self.paper = self.upload(self.runtime)
+
+    def submit(self, name, role='blue', edits=None):
+        body = self.body(self.paper, role=role, edits=edits, job_id=name, key='idem-key-' + name, useEvidence=False)
+        self.runtime.submit_job(body, require_slot=True)
+        wait_for(lambda: name not in self.runtime._events)
+
+    def check_billing(self, job, state):
+        self.assertEqual(job['state'], state)
+        self.assertEqual(job['progress']['phase'], state)
+        self.assertEqual(job['progress']['completedCalls'], 1)
+        self.assertEqual(job['usage'], {'inputTokens': 11})
+        self.assertEqual(job['providerRequestId'], 'req_1')
+        if state != 'completed':
+            self.assertNotIn('result', job)
+
+    def test_blue_completion_retries_only_store_and_preserves_usage_on_failure(self):
+        complete = self.store.complete_job
+        for name, errors, state in [('once', [StoreBusy(sqlite_timeout())], 'completed'),
+                                    ('twice', [StoreBusy(sqlite_timeout()) for _ in range(2)], 'failed'),
+                                    ('other', [StoreError('missing')], 'failed')]:
+            with self.subTest(name=name):
+                attempts = len(errors) + (state == 'completed')
+
+                def save(*args, **kwargs):
+                    if errors:
+                        raise errors.pop()
+                    return complete(*args, **kwargs)
+
+                with patch.object(self.store, 'complete_job', side_effect=save) as write:
+                    self.submit(name)
+                self.assertEqual(write.call_count, attempts)
+                job = self.runtime.get_job(OWNER, name)
+                self.check_billing(job, state)
+                if state == 'failed':
+                    self.assertEqual(job['failure']['code'], 'store_busy' if name == 'twice' else 'input_unavailable')
+                    self.assertEqual(job['failure']['retryable'], name == 'twice')
+        self.assertEqual(len(self.runner.calls), 3)
+
+    def test_red_retries_each_write_without_repeating_edit_or_review(self):
+        add, transition = self.store.add_artifact, self.store.transition
+        seen = []
+
+        def retry_once(fn, key, *args, **kwargs):
+            seen.append(key)
+            if key in ('review.json', 'edited.pdf', 'completed') and seen.count(key) == 1:
+                raise StoreBusy(sqlite_timeout())
+            return fn(*args, **kwargs)
+
+        with patch.object(self.store, 'add_artifact', lambda *a: retry_once(add, a[2], *a)), \
+             patch.object(self.store, 'transition', lambda *a, **kw: retry_once(transition, a[3], *a, **kw)), \
+             patch('hosted_runtime.service._apply_pdf_edits', return_value=b'edited') as edit:
+            self.submit('red', 'red', [{}])
+        self.check_billing(self.runtime.get_job(OWNER, 'red'), 'completed')
+        self.assertEqual(seen, ['running', 'extracted.json', 'review.json', 'review.json',
+                                'edited.pdf', 'edited.pdf', 'completed', 'completed'])
+        edit.assert_called_once()
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_red_review_artifact_busy_twice_preserves_usage(self):
+        add = self.store.add_artifact
+
+        def save(*args):
+            if args[2] == 'review.json':
+                raise StoreBusy(sqlite_timeout())
+            return add(*args)
+
+        with patch.object(self.store, 'add_artifact', side_effect=save) as write:
+            self.submit('red', 'red', [{}])
+        self.assertEqual(write.call_count, 3)
+        job = self.runtime.get_job(OWNER, 'red')
+        self.check_billing(job, 'failed')
+        self.assertEqual(job['failure']['code'], 'store_busy')
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_cancellation_wins_completion_or_failure_mismatch(self):
+        complete = self.store.complete_job
+
+        def cancel(owner, job_id, **kwargs):
+            self.store.request_cancel(owner, job_id)
+            if job_id == 'busy':
+                raise StoreBusy(sqlite_timeout())
+            return complete(owner, job_id, **kwargs)
+
+        with patch.object(self.store, 'complete_job', side_effect=cancel) as write:
+            for name in ('mismatch', 'busy'):
+                self.submit(name)
+                self.check_billing(self.runtime.get_job(OWNER, name), 'cancelled')
+        self.assertEqual(write.call_count, 3)
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def defer_failure(self, name, *, schedule=False):
+        transition = self.store.transition
+        attempts = []
+
+        def busy_failure(*args, **kwargs):
+            if args[3] == 'failed':
+                attempts.append(args[3])
+                raise StoreBusy(sqlite_timeout())
+            return transition(*args, **kwargs)
+
+        with patch.object(self.store, 'transition', busy_failure), self.assertLogs('hosted_runtime.service'):
+            if schedule:
+                with patch.object(self.runtime._executor, 'submit', side_effect=RuntimeError), \
+                     self.assertRaises(ServiceError) as caught:
+                    self.submit(name)
+                self.assertEqual(caught.exception.status, 503)
+            else:
+                with patch('hosted_runtime.service._apply_pdf_edits', side_effect=ValueError):
+                    self.submit(name, 'red', [{}])
+        self.assertEqual(attempts, ['failed', 'failed'])
+        self.assertEqual(self.store.get_job(OWNER, name)['state'], 'queued' if schedule else 'running')
+        self.assertEqual(len(self.runner.calls), 0 if schedule else 1)
+        self.assertIn((OWNER, name), self.runtime._pending_terminals)
+
+    def test_deferred_edit_failure_keeps_result_and_frees_slot_on_next_submit(self):
+        self.defer_failure('edit')
+        self.runtime._flush_pending_terminals((OTHER, 'edit'))
+        self.assertIn((OWNER, 'edit'), self.runtime._pending_terminals)
+        self.submit('next')
+        job = self.runtime.get_job(OWNER, 'edit')
+        self.assertEqual(job['state'], 'failed')
+        self.assertEqual(job['failure']['code'], 'edit_invalid')
+        self.assertEqual(job['result']['coverage']['calls'], 1)
+        self.assertIn('review.json', [a['name'] for a in job['artifacts']])
+        self.assertFalse(self.runtime._pending_terminals)
+        self.assertEqual(len(self.runner.calls), 2)
+
+    def test_deferred_schedule_failure_frees_slot_without_replay(self):
+        self.defer_failure('schedule', schedule=True)
+        self.runtime.prune_jobs()
+        job = self.store.get_job(OWNER, 'schedule')
+        self.assertEqual(job['state'], 'failed')
+        self.assertEqual(job['failure']['code'], 'runtime_unavailable')
+        self.assertFalse(self.runtime._pending_terminals)
+        self.submit('next')
+        self.assertEqual(len(self.runner.calls), 1)
+
+    def test_deferred_failure_racing_cancel_retries_only_cancellation(self):
+        self.defer_failure('race')
+        self.store.request_cancel(OWNER, 'race')
+        transition = self.store.transition
+
+        def busy_cancel(*args, **kwargs):
+            if args[3] == 'cancelled':
+                raise StoreBusy(sqlite_timeout())
+            return transition(*args, **kwargs)
+
+        with patch.object(self.store, 'transition', busy_cancel):
+            self.assertEqual(self.runtime.get_job(OWNER, 'race')['state'], 'cancelling')
+        expected, state, kwargs = self.runtime._pending_terminals[OWNER, 'race']
+        self.assertEqual((expected, state), (('cancelling',), 'cancelled'))
+        self.assertNotIn('result', kwargs)
+        self.check_billing(self.runtime.cancel_job(OWNER, 'race'), 'cancelled')
+        self.assertFalse(self.runtime._pending_terminals)
+        self.assertEqual(len(self.runner.calls), 1)
+        with self.store._read() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE state='cancelling'").fetchone()[0], 0)
+
+    def test_red_completion_loses_transition_to_cancel(self):
+        transition = self.store.transition
+
+        def race(owner, job_id, expected, state, **kwargs):
+            if state == 'completed':
+                self.store.request_cancel(owner, job_id)
+            return transition(owner, job_id, expected, state, **kwargs)
+
+        with patch.object(self.store, 'transition', race), \
+             patch('hosted_runtime.service._apply_pdf_edits', return_value=b'edited'):
+            self.submit('red', 'red', [{}])
+        self.check_billing(self.runtime.get_job(OWNER, 'red'), 'cancelled')
+        self.assertEqual(len(self.runner.calls), 1)
 
 
 class DurableJobTests(BaseRuntimeTest):
@@ -695,6 +937,26 @@ class EditTests(BaseRuntimeTest):
 
 
 class HttpTests(BaseRuntimeTest):
+    def test_disconnect_during_reply_does_not_send_a_second_response(self):
+        for error in (BrokenPipeError, ConnectionResetError):
+            for stage in ('headers', 'body'):
+                with self.subTest(error=error, stage=stage):
+                    handler = object.__new__(_Handler)
+                    handler.command, handler.path = 'GET', '/internal/v1/health'
+                    handler._authenticate, handler._owner = Mock(return_value=True), Mock(return_value=OWNER)
+                    handler.server = Mock()
+                    handler.server.service.health.return_value = {}
+                    handler.send_response, handler.send_header = Mock(), Mock()
+                    handler.end_headers, handler.wfile = Mock(), Mock()
+                    failed = handler.end_headers if stage == 'headers' else handler.wfile.write
+                    failed.side_effect = error
+                    handler.do_GET()
+                    handler.send_response.assert_called_once_with(200)
+                    self.assertTrue(handler.close_connection)
+                    failed.side_effect = OSError
+                    with self.assertRaises(OSError):
+                        handler._reply(200, {})
+
     def _serve(self, service):
         server = create_server(service, '127.0.0.1', 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)

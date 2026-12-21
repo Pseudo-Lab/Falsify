@@ -304,6 +304,94 @@ function harness({ runs, authMode = 'atl', aiAuth, handlers = {}, grade, gen = {
 }
 const plan = over => Doe.expandMatrix(baseSpec(over), CAPS).runs;
 
+test('graded and ungraded findings keep verbatim excerpts only in the live runner', async () => {
+  const raw = { ...FINDINGS[0], segmentId: 'p1-b1', quote: '  PRIVATE_QUOTE\n ', rationale: 'PRIVATE_REASON',
+    evidence: [{ segmentId: 'p3-b2', relation: '대조', quote: ' PRIVATE_EVIDENCE  ' }] };
+  const handlers = { poll: () => ({ job: { ...completedJob('job'), result: { findings: [raw] } } }) };
+  for (const [authMode, hasAnswerKey] of [['public', false], ['atl', false], ['atl', true]]) {
+    const runs = plan({ papers: [{ ...PAPER_A, hasAnswerKey }], repeats: 2 });
+    const h = harness({ runs, authMode, handlers });
+    await h.start();
+    await h.clock.advance(2000);
+    const [a, b] = runs;
+    assert.equal(a.gradeState, hasAnswerKey ? 'graded' : 'none');
+    const [f] = h.runner.getRunFindings(a.runKey).findings;
+    assert.equal(f.segmentId, raw.segmentId);
+    assert.equal(f.quote, raw.quote);
+    assert.equal(f.rationale, raw.rationale);
+    assert.deepEqual(f.evidence, raw.evidence);
+    if (hasAnswerKey) assert.deepEqual(h.grades[0].findings, W8Blue.projectGradeFindings([W8Blue.normalizeHostedFinding(raw, 0)]));
+    const csv = Doe.exportRunsCsv(runs);
+    const json = Doe.exportBatchJson(runs, h.runner.summary());
+    assert.equal(JSON.parse(json).runs[0].observedFindingCount, 1);
+    assert.doesNotMatch(csv, /observedFindingCount/);
+    for (const text of [JSON.stringify(runs), h.store.get(Doe.STORAGE_KEY), csv, json]) assert.doesNotMatch(text, /PRIVATE_/);
+    const reload = harness({ storage: h.store, authMode });
+    reload.runner.resumePersisted();
+    await reload.clock.advance(2000);
+    assert.equal(reload.runner.getRunFindings(a.runKey), null);
+    assert.equal(reload.calls.length, 0);
+    h.runner.pause();
+    a.state = 'interrupted';
+    h.runner.retryFailed();
+    assert.equal(h.runner.getRunFindings(a.runKey), null);
+    assert.ok(h.runner.getRunFindings(b.runKey));
+    h.runner.destroy();
+    assert.equal(h.runner.getRunFindings(b.runKey), null);
+  }
+});
+
+test('incomplete coverage keeps rejection counts and distinguishes absent findings from an empty list', async () => {
+  for (const [findings, count] of [[undefined, null], [[], 0]]) {
+    const result = { status: 'abstain', findings, coverage: { complete: false, resultCoverage: { rejected: 2 } } };
+    const h = harness({ runs: plan(), handlers: { poll: () => ({ job: { ...completedJob('job'), result } }) } });
+    await h.start();
+    await h.clock.advance(2000);
+    const [run] = h.runner.getRuns();
+    assert.deepEqual(h.runner.getRunFindings(run.runKey), { status: 'abstain', partial: true, rejectedCount: 2, findings: [] });
+    assert.equal(JSON.parse(Doe.exportBatchJson([run], h.runner.summary())).runs[0].observedFindingCount, count);
+  }
+});
+
+test('reload respects disabled auto-grading and a missing answer key independently', async () => {
+  for (const [autoGrade, hasAnswerKey] of [[false, true], [true, false]]) {
+    const h = harness();
+    h.runner.start(plan({ papers: [{ ...PAPER_A, hasAnswerKey }] }), { autoGrade });
+    await h.flush();
+    const reload = harness({ storage: h.store });
+    const [run] = reload.runner.resumePersisted();
+    assert.equal(run.hasAnswerKey, hasAnswerKey);
+    await reload.clock.advance(2000);
+    assert.equal(run.state, 'completed');
+    assert.equal(reload.grades.length, 0);
+  }
+});
+
+test('team origin survives consecutive reloads, including legacy ATL and explicit local batches', async () => {
+  for (const [authMode, gen, expected] of [['atl', undefined, 'unknown'], ['public', undefined, null], ['atl', null, null], ['atl', 3, 3]]) {
+    const h = harness({ authMode });
+    h.runner.start(plan(), { teamBatchGen: gen });
+    await h.flush();
+    if (gen === undefined) {
+      const saved = JSON.parse(h.store.get(Doe.STORAGE_KEY));
+      delete saved.teamBatchGen;
+      delete saved.autoGrade;
+      h.store.set(Doe.STORAGE_KEY, JSON.stringify(saved));
+    }
+    for (let i = 0; i < 2; i++) {
+      const reload = harness({ storage: h.store, authMode });
+      const [run] = reload.runner.resumePersisted();
+      assert.equal(run.hasAnswerKey, undefined);
+      assert.equal(reload.runner.getTeamBatchGen(), expected);
+      assert.equal(JSON.parse(h.store.get(Doe.STORAGE_KEY)).teamBatchGen, expected);
+      if (i === 1) {
+        await reload.clock.advance(2000);
+        assert.equal(reload.grades.length, authMode === 'atl' ? 1 : 0);
+      }
+    }
+  }
+});
+
 test('runner shares one upload per paper, sends only the BLUE allowlist and grades the shared projection', async () => {
   const h = harness({ runs: plan({ repeats: 2, maxCalls: 6 }), authMode: 'public', grade: undefined });
   await h.start();

@@ -42,6 +42,27 @@
     return node;
   }
   function on(node, type, fn) { node.addEventListener(type, fn); return node; }
+  function detailSummary(detail) {
+    const status = detail.status === 'abstain' ? '유보(abstain)' : detail.status === 'refusal' ? '거절(refusal)' : '';
+    return [status, detail.partial && '부분 검토', '탐지 ' + detail.findings.length + '건',
+      detail.rejectedCount > 0 && '제외 ' + detail.rejectedCount + '건'].filter(Boolean).join(' · ');
+  }
+  function findingItem(doc, f) {
+    const label = [f.id, f.findingType, f.verdictLabel, f.severity, f.segmentId, f.locationLabel].filter(Boolean).join(' · ');
+    const quote = text => text && el(doc, 'blockquote', { className: 'w8-doe-quote', text });
+    return el(doc, 'li', { className: 'w8-doe-finding' },
+      el(doc, 'strong', { text: label }), quote(f.quote), el(doc, 'div', { text: f.rationale }),
+      f.uncertainty && el(doc, 'div', { text: '불확실성 · ' + f.uncertainty }),
+      ...f.evidence.map(e => el(doc, 'div', { className: 'w8-doe-ev' },
+        el(doc, 'div', { text: ['근거', e.segmentId, e.relation].filter(Boolean).join(' · ') }), quote(e.quote))));
+  }
+  function detailRow(doc, detail) {
+    const list = detail.findings.length
+      ? el(doc, 'ol', { className: 'w8-doe-findings' }, ...detail.findings.map(f => findingItem(doc, f)))
+      : el(doc, 'div', { text: '탐지된 결함이 없어요.' });
+    return el(doc, 'tr', { className: 'w8-doe-detail-row' },
+      el(doc, 'td', { colSpan: 12 }, el(doc, 'strong', { text: detailSummary(detail) }), list));
+  }
   function pct(value) { return Number.isFinite(value) ? (value * 100).toFixed(1) + '%' : '—'; }
   function delta(value) { return Number.isFinite(value) ? (value > 0 ? '+' : '') + (value * 100).toFixed(1) + '%p' : '—'; }
   function num(value) { return Number.isFinite(value) ? (Number.isInteger(value) ? String(value) : value.toFixed(2)) : '—'; }
@@ -145,6 +166,7 @@
     const aiBase = config.hostedAi?.apiBase || '';
     const presetText = tier => presets.find(p => p.tier === tier)?.prompt || '';
     const st = {
+      openRuns: new Set(),
       caps: null, papers: [], localSeq: 0, attachments: [], attCursor: '', teamPrompts: [], promptCursor: '', customSeq: 0,
       prompts: [
         { id: 'p0', label: '기본 BLUE (P0 v8.1)', text: presetText('P0'), selected: true, privatePrompt: false },
@@ -323,7 +345,7 @@
       }));
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
       n.concurrency.max = cap;
-      n.concurrency.value = String(Math.min(positiveInt(n.concurrency.value, 4), cap));
+      n.concurrency.value = String(Math.min(positiveInt(n.concurrency.value, 8), cap));
     }
     async function loadTeamPrompts(more) {
       if (!team.isConnected()) { st.teamPrompts = []; st.promptCursor = ''; return paintPrompts(); }
@@ -461,12 +483,14 @@
       n.queueStatus.textContent = problem;
       if (problem) return;
       st.runner?.destroy();
+      st.openRuns.clear();
       st.authMode = team.isConnected() ? 'atl' : 'public';
       st.aiAuth = aiNeedsAuth();
       st.runner = createRunner(st.authMode, new Map(readyPapers().map(p => [p.hash, p.bytes])), st.aiAuth);
       const plan = core.expandMatrix(buildSpec(cryptoApi.randomUUID()), st.caps);
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
-      void st.runner.start(plan.runs, { concurrency: Math.min(positiveInt(n.concurrency.value, 1), cap), autoGrade: n.autoGrade.checked });
+      void st.runner.start(plan.runs, { concurrency: Math.min(positiveInt(n.concurrency.value, 1), cap), autoGrade: n.autoGrade.checked,
+        ...(needsTeam() ? { teamBatchGen: team.connectionGeneration() } : {}) });
       paintQueue();
     }
     function togglePause() {
@@ -483,12 +507,24 @@
       if (run.gradeState === 'error') return label + ' · 채점 실패';
       return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
     }
-    function runRow(run) {
+    function teamDetailAllowed() {
+      const tgen = st.runner ? st.runner.getTeamBatchGen() : null;
+      return tgen === null || (Number.isInteger(tgen) && team.isConnected() && team.connectionGeneration() === tgen);
+    }
+    function runRows(run) {
       const m = run.metrics || {};
       const regrade = run.gradeState === 'error' ? button('재채점', () => st.runner.retryGrade(run.runKey)) : null;
       const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
       const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m.weightedRecall), pct(m.effectivePrecision), num(m.U_count), secs(run.durationSec)];
-      return el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade));
+      const detail = teamDetailAllowed() ? st.runner?.getRunFindings(run.runKey) : null;
+      const open = st.openRuns.has(run.runKey);
+      const toggle = detail && button('결과 (' + detail.findings.length + ')', () => {
+        if (open) st.openRuns.delete(run.runKey);
+        else st.openRuns.add(run.runKey);
+        paintQueue();
+      }, { 'aria-expanded': String(open) });
+      const row = el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade, toggle));
+      return detail && open ? [row, detailRow(doc, detail)] : [row];
     }
     function paintProgress(runs, counts) {
       n.progress.max = counts.total || 1;
@@ -512,7 +548,7 @@
       n.cancel.disabled = !active;
       n.reconnect.hidden = !(state?.authPaused || (active && st.aiAuth && !team.isConnected()));
       n.alert.textContent = queueAlert(state);
-      n.rows.replaceChildren(...runs.map(runRow));
+      n.rows.replaceChildren(...runs.flatMap(runRows));
       paintDashboard(summary, runs);
       if (active && !st.clock) st.clock = root.setInterval(() => paintProgress(currentRuns(), core.summarizeBatch(currentRuns()).counts), 1000);
       if (!active && st.clock) { root.clearInterval(st.clock); st.clock = 0; }
@@ -579,7 +615,7 @@
       n.oracle = el(doc, 'div', { className: 'w8-doe-oracle', id: 'w8-doe-oracle', hidden: true }, el(doc, 'p', { className: 'booth-small', text: ORACLE_SCOPE }),
         checkbox('이 실험에서 외부 조회 전송에 동의합니다.', false, checked => { st.consent = checked; }));
       n.repeats = on(el(doc, 'input', { type: 'number', min: 1, step: 1, value: '2', id: 'w8-doe-repeats' }), 'input', () => paintPreview());
-      n.concurrency = el(doc, 'input', { type: 'number', min: 1, step: 1, value: '4', id: 'w8-doe-concurrency' });
+      n.concurrency = el(doc, 'input', { type: 'number', min: 1, step: 1, value: '8', id: 'w8-doe-concurrency' });
       n.autoGrade = el(doc, 'input', { type: 'checkbox', checked: true, id: 'w8-doe-autograde' });
       n.preview = el(doc, 'p', { className: 'w8-doe-preview', id: 'w8-doe-preview', 'aria-live': 'polite' });
       n.notes = el(doc, 'ul', { className: 'w8-doe-notes' });
@@ -637,6 +673,7 @@
     /* ---------- lifecycle ---------- */
     async function refreshTeam() {
       if (!team.isConnected() || team.connectionGeneration() !== st.sessionGen) {
+        if (!teamDetailAllowed()) { st.openRuns.clear(); paintQueue(); }
         dropStaleTeamPapers();
         for (const p of st.papers) if (p.source === 'local') p.answerKey = team.isConnected() ? undefined : null;
         st.sessionGen = team.connectionGeneration();
@@ -662,6 +699,7 @@
     }
     function destroy() {
       st.destroyed = true;
+      st.openRuns.clear();
       doc.removeEventListener('falsify:w8-paper-sync', onSync);
       if (st.clock) root.clearInterval(st.clock);
       st.runner?.destroy();

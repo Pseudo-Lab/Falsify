@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .config import RuntimeConfig
 from .grade_service import grade_findings
 from .service import OWNER_RE, RuntimeService, ServiceError
+from .store import StoreBusy
 
 JOB_PATH = re.compile(r'/internal/v1/jobs/([A-Za-z0-9][A-Za-z0-9_:-]{0,127})')
 CANCEL_PATH = re.compile(r'/internal/v1/jobs/([A-Za-z0-9][A-Za-z0-9_:-]{0,127})/cancel')
@@ -86,9 +87,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header('Referrer-Policy', 'no-referrer')
         for key, value in (extra or {}).items():
             self.send_header(key, value)
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(raw)
+        try:
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return
 
     def _error(self, error):
         self.close_connection = True
@@ -173,6 +178,8 @@ class _Handler(BaseHTTPRequestHandler):
             raise ServiceError('not_found', 404)
         except ServiceError as error:
             self._error(error)
+        except StoreBusy:
+            self._error(ServiceError('ai_unavailable', 503, retryable=True))
         except Exception:
             self._error(ServiceError('internal_error', 500))
 
@@ -209,6 +216,8 @@ class _Handler(BaseHTTPRequestHandler):
             raise ServiceError('not_found', 404)
         except ServiceError as error:
             self._error(error)
+        except StoreBusy:
+            self._error(ServiceError('ai_unavailable', 503, retryable=True))
         except Exception:
             self._error(ServiceError('internal_error', 500))
 

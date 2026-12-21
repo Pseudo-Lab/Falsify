@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 import traceback
@@ -26,7 +27,7 @@ from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        prepare as prepare_evidence, release_store)
 from .pdf_input import PdfInputError, extract_pdf
 from .store import (IdempotencyConflict, JobIdConflict, RuntimeBusy, Store,
-                    StoreError, StoreNotFound)
+                    StoreBusy, StoreError, StoreNotFound)
 
 JOB_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_:-]{0,127}')
 OWNER_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9:_.-]{0,199}')
@@ -60,6 +61,7 @@ ERROR_MESSAGES = {
 }
 
 FAILURE_MESSAGES = {
+    'store_busy': 'The runtime state store was temporarily busy.',
     'runtime_restarted': 'The runtime restarted before this job completed; it was not replayed.',
     'runtime_unavailable': 'The runtime could not start this job.',
     'engine_error': 'The review engine could not complete this job.',
@@ -99,7 +101,8 @@ FAILURE_MESSAGES = {
     'visual_edit_invalid': 'A selected table/figure edit is invalid for this PDF.',
     'visual_edit_kind_unsupported': 'This visual edit kind is not supported for apply.',
 }
-RETRYABLE_FAILURES = frozenset({'rate_limited', 'timeout', 'provider_error', 'overloaded', 'provider_unavailable'})
+RETRYABLE_FAILURES = frozenset({'rate_limited', 'timeout', 'provider_error', 'overloaded',
+                                'provider_unavailable', 'store_busy'})
 RETRYABLE_ERRORS = frozenset({'ai_unavailable', 'runtime_busy'})
 
 
@@ -215,6 +218,20 @@ def _terminal_progress(result, terminal, *, apply_only=False):
     elif actual is not None:
         progress['completedCalls'] = actual
     return progress
+
+
+def _retry_store_busy(fn):
+    try:
+        return fn()
+    except StoreBusy:
+        time.sleep(0.2)
+    return fn()
+
+
+def _cancelled_kwargs(kwargs):
+    progress = dict(kwargs.get('progress', {}), phase='cancelled')
+    billing = {k: kwargs[k] for k in ('usage', 'provider_request_id') if k in kwargs}
+    return dict(billing, completed=True, progress=progress)
 
 
 def _harness_identity(model):
@@ -545,6 +562,7 @@ class RuntimeService:
         self.review_runner = review_runner
         self.backend_factory = backend_factory
         self._events = {}
+        self._pending_terminals = {}
         self._lock = threading.RLock()
         self._closed = False
         self._stop_prune = threading.Event()
@@ -557,7 +575,7 @@ class RuntimeService:
             self.recovered = self.store.mark_recovered(_failure('runtime_restarted'))
             if config.job_retention_seconds:
                 try:
-                    self.store.prune_jobs(retention_seconds=config.job_retention_seconds)
+                    self.prune_jobs()
                 except StoreError:
                     pass
             self._executor = ThreadPoolExecutor(max_workers=config.max_concurrency,
@@ -576,10 +594,14 @@ class RuntimeService:
                 release_store()
             raise
 
+    def prune_jobs(self):
+        self._flush_pending_terminals()
+        return self.store.prune_jobs(retention_seconds=self.config.job_retention_seconds)
+
     def _prune_loop(self):
         while not self._stop_prune.wait(self.PRUNE_INTERVAL_SECONDS):
             try:
-                self.store.prune_jobs(retention_seconds=self.config.job_retention_seconds)
+                self.prune_jobs()
             except StoreError:
                 pass
 
@@ -623,6 +645,7 @@ class RuntimeService:
             'phase': 'queued',
         }
         try:
+            self._flush_pending_terminals()
             job, created = self.store.create_job(
                 owner_id=owner,
                 job_id=validated['jobId'],
@@ -677,16 +700,16 @@ class RuntimeService:
         except RuntimeError:
             with self._lock:
                 self._events.pop(request.job_id, None)
-            try:
-                self.store.transition(request.owner_id, request.job_id, ('queued',), 'failed',
-                                      failure=_failure('runtime_unavailable'), completed=True)
-            except StoreError:
-                pass
+            outcome = self._terminal_transition(request.owner_id, request.job_id, ('queued',), 'failed',
+                                                failure=_failure('runtime_unavailable'), completed=True)
+            if outcome == 'mismatch':
+                self._finish_cancelled(request)
             raise ServiceError('ai_unavailable', 503) from None
 
     def get_job(self, owner_id, job_id):
         self._check_owner(owner_id)
         self._check_job_id(job_id)
+        self._flush_pending_terminals((owner_id, job_id))
         try:
             job = self.store.get_job(owner_id, job_id)
         except StoreNotFound:
@@ -696,6 +719,7 @@ class RuntimeService:
     def cancel_job(self, owner_id, job_id):
         self._check_owner(owner_id)
         self._check_job_id(job_id)
+        self._flush_pending_terminals((owner_id, job_id))
         try:
             job = self.store.request_cancel(owner_id, job_id)
         except StoreNotFound:
@@ -768,6 +792,10 @@ class RuntimeService:
             self._fail(request, error.code)
         except ServiceError as error:
             self._fail(request, error.code)
+        except StoreBusy as error:
+            logging.getLogger(__name__).warning('store busy job=%s sqlite=%s',
+                                                request.job_id, error.sqlite_errorname)
+            self._fail(request, 'store_busy')
         except StoreError:
             self._fail(request, 'input_unavailable')
         except Exception as error:
@@ -893,17 +921,26 @@ class RuntimeService:
         return isinstance(result, dict) and result.get('schema') == expected
 
     def _complete_review(self, request, upload, raw, result):
-        usage = _usage(result)
-        provider_request_id = _provider_request_id(result)
+        billing = dict(usage=_usage(result), provider_request_id=_provider_request_id(result))
+        try:
+            self._save_review(request, raw, result, **billing)
+        except StoreError as err:
+            if request.cancelled.is_set():
+                return self._finish_cancelled(request, result=result, **billing)
+            code = 'store_busy' if isinstance(err, StoreBusy) else 'input_unavailable'
+            self._fail(request, code, progress_result=result, **billing)
+
+    def _save_review(self, request, raw, result, usage, provider_request_id):
         final_progress = _terminal_progress(result, 'completed')
+        result_bytes = _json_bytes(result)
         if request.role != 'red' or not request.edits:
-            ok = self.store.complete_job(
+            ok = _retry_store_busy(lambda: self.store.complete_job(
                 request.owner_id, request.job_id,
-                result=result, result_bytes=_json_bytes(result), usage=usage,
-                provider_request_id=provider_request_id, progress=final_progress)
+                result=result, result_bytes=result_bytes, usage=usage,
+                provider_request_id=provider_request_id, progress=final_progress))
         else:
-            self.store.add_artifact(request.owner_id, request.job_id, 'review.json',
-                                    'application/json', _json_bytes(result))
+            _retry_store_busy(lambda: self.store.add_artifact(
+                request.owner_id, request.job_id, 'review.json', 'application/json', result_bytes))
             if request.cancelled.is_set():
                 self._finish_cancelled(request, usage=usage,
                                        provider_request_id=provider_request_id,
@@ -924,14 +961,14 @@ class RuntimeService:
                                        provider_request_id=provider_request_id,
                                        result=result)
                 return
-            self.store.add_artifact(request.owner_id, request.job_id, 'edited.pdf',
-                                    'application/pdf', edited)
-            ok = self.store.transition(
+            _retry_store_busy(lambda: self.store.add_artifact(
+                request.owner_id, request.job_id, 'edited.pdf', 'application/pdf', edited))
+            ok = _retry_store_busy(lambda: self.store.transition(
                 request.owner_id, request.job_id, ('running',), 'completed',
                 progress=final_progress, result=result, usage=usage,
-                provider_request_id=provider_request_id, completed=True)
+                provider_request_id=provider_request_id, completed=True))
         if not ok:
-            self._finish_cancelled(request)
+            self._finish_cancelled(request, usage=usage, provider_request_id=provider_request_id, result=result)
 
     def _prepare_evidence(self, request, upload, raw):
         """Bind the PDF for BLUE supplements even when structured evidence is off."""
@@ -1016,27 +1053,58 @@ class RuntimeService:
 
         return report
 
-    def _fail(self, request, code, *, result=None, usage=None, provider_request_id=None):
+    def _terminal_transition(self, owner_id, job_id, expected, state, **kwargs):
+        try:
+            ok = _retry_store_busy(lambda: self.store.transition(owner_id, job_id, expected, state, **kwargs))
+            return 'ok' if ok else 'mismatch'
+        except StoreBusy as err:
+            with self._lock:
+                self._pending_terminals[owner_id, job_id] = (expected, state, kwargs)
+            logging.getLogger(__name__).warning('terminal deferred job=%s sqlite=%s',
+                                                job_id, err.sqlite_errorname)
+            return 'deferred'
+        except StoreError as err:
+            logging.getLogger(__name__).warning('terminal error job=%s code=%s', job_id, err.code)
+            return 'error'
+
+    def _flush_pending_terminals(self, key=None):
+        with self._lock:
+            pending = [(k, v) for k, v in self._pending_terminals.items() if key is None or k == key]
+        for job, entry in pending:
+            expected, state, kwargs = entry
+            try:
+                if not self.store.transition(*job, expected, state, **kwargs) and state == 'failed':
+                    expected, state, kwargs = ('cancelling',), 'cancelled', _cancelled_kwargs(kwargs)
+                    self.store.transition(*job, expected, state, **kwargs)
+            except StoreNotFound:
+                pass
+            except StoreBusy:
+                with self._lock:
+                    if state != entry[1] and self._pending_terminals.get(job) is entry:
+                        self._pending_terminals[job] = (expected, state, kwargs)
+                continue
+            with self._lock:
+                self._pending_terminals.pop(job, None)
+
+    def _fail(self, request, code, *, result=None, progress_result=None, usage=None, provider_request_id=None):
+        prog_src = result if result is not None else progress_result
         if request.cancelled.is_set():
             self._finish_cancelled(request, usage=usage,
                                    provider_request_id=provider_request_id,
-                                   result=result)
+                                   result=prog_src)
             return
         kwargs = {'failure': _failure(code, provider_request_id), 'completed': True,
-                  'progress': _terminal_progress(result, 'failed')}
+                  'progress': _terminal_progress(prog_src, 'failed')}
         if result is not None:
             kwargs['result'] = result
         if usage is not None:
             kwargs['usage'] = usage
         if provider_request_id is not None:
             kwargs['provider_request_id'] = provider_request_id
-        try:
-            ok = self.store.transition(request.owner_id, request.job_id,
-                                       ('queued', 'running'), 'failed', **kwargs)
-        except StoreError:
-            return
-        if not ok:
-            self._finish_cancelled(request)
+        outcome = self._terminal_transition(request.owner_id, request.job_id,
+                                            ('queued', 'running'), 'failed', **kwargs)
+        if outcome == 'mismatch':
+            self._finish_cancelled(request, usage=usage, provider_request_id=provider_request_id, result=prog_src)
 
     def _finish_cancelled(self, request, *, usage=None, provider_request_id=None, result=None):
         kwargs = {'completed': True,
@@ -1047,12 +1115,8 @@ class RuntimeService:
                 kwargs['usage'] = normalized
         if provider_request_id is not None:
             kwargs['provider_request_id'] = provider_request_id
-        try:
-            self.store.transition(request.owner_id, request.job_id,
-                                  ('queued', 'running', 'cancelling'), 'cancelled',
-                                  **kwargs)
-        except StoreError:
-            pass
+        self._terminal_transition(request.owner_id, request.job_id,
+                                  ('queued', 'running', 'cancelling'), 'cancelled', **kwargs)
 
     # ----------------------------------------------------------------- validation
     @staticmethod
@@ -1129,6 +1193,9 @@ class RuntimeService:
 
 
 def _classify_engine_error(error, job_id=None):
+    if isinstance(error, sqlite3.OperationalError):
+        logging.getLogger(__name__).warning('sqlite error job=%s sqlite=%s',
+                                            job_id, getattr(error, 'sqlite_errorname', ''))
     code = getattr(error, 'code', None) or getattr(error, 'error_code', None)
     if code in FAILURE_MESSAGES:
         return code
