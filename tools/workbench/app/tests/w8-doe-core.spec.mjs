@@ -245,7 +245,7 @@ function completedJob(id) {
       coverage: { complete: true, verifyPass: { applied: true }, visual: { attached: false, skippedReason: 'off' } },
       sensorSummary: { oracle: { mismatches: 2 } } } };
 }
-function harness({ runs, authMode = 'atl', handlers = {}, grade, gen = { value: 1 }, storage } = {}) {
+function harness({ runs, authMode = 'atl', aiAuth, handlers = {}, grade, gen = { value: 1 }, storage } = {}) {
   // Real SHA-256 digests settle off the event loop; drain waits for exactly those, never for parked submit/grade promises.
   const pendingDigests = new Set();
   const cryptoApi = {
@@ -294,7 +294,7 @@ function harness({ runs, authMode = 'atl', handlers = {}, grade, gen = { value: 
   const store = storage || new Map();
   const runner = Doe.createBatchRunner({
     aiRequest, getPdfBytes: async () => new Uint8Array([37, 80, 68, 70]), gradeWithPublishedKey, caps: CAPS,
-    apiBase: 'https://api.example.test', authMode, getConnectionGen: () => gen.value,
+    apiBase: 'https://api.example.test', authMode, ...(aiAuth !== undefined ? { aiAuth } : {}), getConnectionGen: () => gen.value,
     storage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
     normalizeFinding: W8Blue.normalizeHostedFinding, projectGradeFindings: W8Blue.projectGradeFindings, canScore,
     nowFn: clock.now, setTimeoutFn: clock.set, clearTimeoutFn: clock.clear, cryptoApi,
@@ -398,6 +398,34 @@ test('a 401 or a changed connection stops new work without switching identity', 
   await g.clock.advance(2000);
   assert.equal(g.runner.getState().authPaused, true);
   assert.equal(g.of('submit').length, 3);
+});
+
+test('unsigned AI batches (open-access or public) never pause on Confluence connection changes and still grade when connected', async () => {
+  const gen = { value: 1 };
+  const open = harness({ runs: plan({ repeats: 5 }), authMode: 'atl', aiAuth: false, gen });
+  await open.start();
+  assert.equal(open.of('submit').length, 3);
+  gen.value = 2;
+  await open.clock.advance(2000);
+  assert.equal(open.runner.getState().authPaused, false, 'open-access AI does not pause on Confluence gen change');
+  assert.equal(open.of('submit').length, 5, 'remaining runs still submit');
+  await open.clock.advance(2000);
+  assert.ok(open.runner.getRuns().every(r => r.state === 'completed' && r.gradeState === 'graded'));
+
+  const pubGen = { value: 1 };
+  const pub = harness({ runs: plan({ repeats: 5 }), authMode: 'public', gen: pubGen });
+  await pub.start();
+  pubGen.value = 2;
+  await pub.clock.advance(2000);
+  assert.equal(pub.runner.getState().authPaused, false, 'public batches ignore Confluence gen changes');
+  assert.equal(pub.of('submit').length, 5);
+
+  const rejected = harness({ runs: plan({ repeats: 1 }), authMode: 'atl', aiAuth: false,
+    handlers: { submit: () => { throw Object.assign(new Error('auth'), { status: 401, code: 'unauthorized' }); } } });
+  await rejected.start();
+  assert.equal(rejected.runner.getState().authPaused, false, 'unsigned AI 401 fails plainly instead of blaming Confluence');
+  assert.equal(rejected.runner.getRuns()[0].state, 'failed');
+  assert.equal(rejected.runner.getRuns()[0].error, 'unauthorized');
 });
 
 test('grading runs two at a time, a grading failure keeps the BLUE result and retryGrade only regrades', async () => {

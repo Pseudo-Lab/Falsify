@@ -105,13 +105,13 @@
     if (!cool) return '';
     return cool.retryAfterSec > 0 ? '서버 요청 한도에 도달했어요. ' + cool.retryAfterSec + '초 뒤 자동으로 이어서 실행해요.' : '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.';
   }
-  async function callAi(team, aiBase, authMode, path, opts = {}) {
+  async function callAi(team, aiBase, aiAuth, path, opts = {}) {
     const isUpload = path === '/v1/ai/uploads';
     const body = !isUpload && typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body;
     const rawName = opts.headers?.['X-Falsify-File-Name'] || opts.headers?.['x-falsify-file-name'] || '';
     const fileName = opts.fileName || (rawName ? decodeURIComponent(rawName) : 'paper.pdf');
     try {
-      return await team.aiRequest(aiBase, path, { method: opts.method, body, ...(isUpload ? { fileName } : {}), auth: authMode === 'atl' });
+      return await team.aiRequest(aiBase, path, { method: opts.method, body, ...(isUpload ? { fileName } : {}), auth: !!aiAuth });
     } catch (err) {
       if (err && typeof err === 'object' && err.retryAfter === undefined) err.retryAfter = err.retryAfterSec;
       throw err;
@@ -151,7 +151,7 @@
         { id: 'p2', label: '교차 검증 BLUE (P2 v8.1)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
       models: new Set(), effortByModel: {}, levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
-      consent: false, authMode: '', runner: null, clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
+      consent: false, authMode: '', aiAuth: false, runner: null, clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
     };
     // Session memory only: a new connection generation empties each cache on its next use, and a failed load is forgotten.
     const answerKeyCache = { gen: null, pending: null };
@@ -171,6 +171,8 @@
     const currentRuns = () => st.runner?.getState()?.runs || [];
     const readyPapers = () => st.papers.filter(p => p.hash && p.bytes);
     const needsTeam = () => st.papers.some(p => p.source === 'team') || st.prompts.some(p => p.selected && p.id.startsWith('team:'));
+    const isOpenAi = () => config.openAccess?.enabled === true || st.caps?.openAccess?.enabled === true;
+    const aiNeedsAuth = () => team.isConnected() && !isOpenAi();
 
     /* ---------- papers ---------- */
     function loadAnswerKeyIndex() {
@@ -278,10 +280,19 @@
       return el(doc, 'li', { className: 'w8-doe-item' }, el(doc, 'span', { className: 'w8-doe-name', text: paper.label }),
         el(doc, 'span', { className: 'w8-doe-badge', text: answerKeyBadge(paper) }), button('빼기', () => removePaper(paper.key)));
     }
-    function paintPapers() {
-      n.mode.textContent = needsTeam() ? '팀 PDF나 팀 프롬프트가 있어 Confluence 인증으로만 실행해요. 연결이 끊기면 새 실행을 멈추고 다시 연결을 기다려요.'
-        : team.isConnected() ? 'Confluence 인증으로 실행하고, 공개 정답지가 있는 논문은 자동 채점해요.'
+    function modeNote() {
+      if (isOpenAi()) {
+        return team.isConnected()
+          ? '공개 AI 서버로 실행하고, 공개 정답지가 있는 논문은 자동 채점해요.'
           : '로컬 PDF만 고르면 Confluence 연결 없이 공개 실행할 수 있어요. 공개 실행 결과는 채점하지 않아요.';
+      }
+      if (needsTeam()) return '팀 PDF나 팀 프롬프트가 있어 Confluence 인증으로만 실행해요. 연결이 끊기면 새 실행을 멈추고 다시 연결을 기다려요.';
+      return team.isConnected()
+        ? 'Confluence 인증으로 실행하고, 공개 정답지가 있는 논문은 자동 채점해요.'
+        : '로컬 PDF만 고르면 Confluence 연결 없이 공개 실행할 수 있어요. 공개 실행 결과는 채점하지 않아요.';
+    }
+    function paintPapers() {
+      n.mode.textContent = modeNote();
       n.attConnect.hidden = team.isConnected();
       n.attMore.hidden = !st.attCursor;
       n.attList.replaceChildren(...st.attachments.map(attachmentRow));
@@ -292,7 +303,7 @@
     /* ---------- factors ---------- */
     async function loadCaps() {
       try {
-        st.caps = await (team.isConnected()
+        st.caps = await (aiNeedsAuth()
           ? team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: true })
           : publicCapabilities(aiBase, () => team.aiRequest(aiBase, '/v1/ai/capabilities', { auth: false })));
         n.capsStatus.textContent = st.caps.enabled === false ? '이 서버에서는 내장 BLUE 실행이 꺼져 있어요.' : '';
@@ -416,13 +427,13 @@
     }
 
     /* ---------- live queue ---------- */
-    function createRunner(authMode, bytesByHash = new Map()) {
+    function createRunner(authMode, bytesByHash = new Map(), aiAuth = authMode === 'atl') {
       const runner = core.createBatchRunner({
-        // The batch keeps the auth mode it started with: a lost connection pauses it instead of downgrading to public.
-        aiRequest: (path, opts) => callAi(team, aiBase, authMode, path, opts),
+        // Closed deployments keep the auth mode they started with; open-access AI runs unsigned.
+        aiRequest: (path, opts) => callAi(team, aiBase, aiAuth, path, opts),
         getPdfBytes: hash => bytesByHash.get(hash),
         gradeWithPublishedKey: (fileHash, findings) => team.gradeWithPublishedKey(fileHash, findings),
-        caps: st.caps, apiBase: aiBase, authMode,
+        caps: st.caps, apiBase: aiBase, authMode, aiAuth,
         getConnectionGen: () => team.connectionGeneration(),
         storage,
         normalizeFinding: blue?.normalizeHostedFinding,
@@ -451,7 +462,8 @@
       if (problem) return;
       st.runner?.destroy();
       st.authMode = team.isConnected() ? 'atl' : 'public';
-      st.runner = createRunner(st.authMode, new Map(readyPapers().map(p => [p.hash, p.bytes])));
+      st.aiAuth = aiNeedsAuth();
+      st.runner = createRunner(st.authMode, new Map(readyPapers().map(p => [p.hash, p.bytes])), st.aiAuth);
       const plan = core.expandMatrix(buildSpec(cryptoApi.randomUUID()), st.caps);
       const cap = positiveInt(st.caps.limits?.activeJobsPerOwner, 1);
       void st.runner.start(plan.runs, { concurrency: Math.min(positiveInt(n.concurrency.value, 1), cap), autoGrade: n.autoGrade.checked });
@@ -498,7 +510,7 @@
       const cool = activeCooldown(state?.cooldown, Date.now());
       n.retry.disabled = !runs.some(r => r.state === 'failed' || r.state === 'interrupted') && !(cool && !(cool.retryAfterSec > 0));
       n.cancel.disabled = !active;
-      n.reconnect.hidden = !(state?.authPaused || (active && st.authMode === 'atl' && !team.isConnected()));
+      n.reconnect.hidden = !(state?.authPaused || (active && st.aiAuth && !team.isConnected()));
       n.alert.textContent = queueAlert(state);
       n.rows.replaceChildren(...runs.map(runRow));
       paintDashboard(summary, runs);
@@ -664,7 +676,8 @@
       paintPrompts();
       if (st.destroyed) return null;
       st.authMode = team.isConnected() ? 'atl' : 'public';
-      st.runner = createRunner(st.authMode);
+      st.aiAuth = aiNeedsAuth();
+      st.runner = createRunner(st.authMode, new Map(), st.aiAuth);
       return st.runner.resumePersisted(storage, { apiBase: aiBase, authMode: st.authMode, connectionGen: team.connectionGeneration() });
     }).then(() => paintQueue());
     return { ready, show, destroy, state: () => ({ papers: st.papers.length, authMode: st.authMode, consent: st.consent, runs: currentRuns().length }) };

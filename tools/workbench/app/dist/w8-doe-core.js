@@ -366,7 +366,8 @@
           connectionGen: st.startGen, batchId: st.batchId, createdAt: st.createdAt, runs }));
       } catch { /* A full storage only loses reload recovery; the open batch keeps running. */ }
     }
-    const genChanged = () => d.getConnectionGen() !== st.startGen;
+    const usesAiAuth = d.aiAuth !== undefined ? Boolean(d.aiAuth) : d.authMode !== 'public';
+    const genChanged = () => usesAiAuth && d.getConnectionGen() !== st.startGen;
     const runByKey = key => st.runs.find(r => r.runKey === key);
 
     /* Cut #4: one shared cooldown per request kind. A 429 without Retry-After waits for resume(). */
@@ -455,8 +456,8 @@
     function submitFailed(run, error) {
       const kind = error.stage === 'upload' ? 'upload' : 'submit';
       const requeue = reason => { run.state = st.cancelled ? 'cancelled' : 'pending'; run.error = reason; };
-      // B1: never fall back to another identity; new work waits for the page to reconnect.
-      if (error.status === 401 || genChanged()) { st.authPaused = true; return requeue('auth'); }
+      // B1: closed deployments never fall back to another identity; unsigned AI runs stay unblocked by Confluence changes.
+      if (usesAiAuth && (error.status === 401 || genChanged())) { st.authPaused = true; return requeue('auth'); }
       if (error.status === 429) { coolDown(kind, error); return requeue('rate_limited'); }
       if (!error.status || error.status >= 500) { st.cooldown[kind] = { blocked: true, until: 0 }; return requeue('network'); }
       run.state = 'failed';
@@ -487,7 +488,7 @@
       pump();
     }
     function pollFailed(run, error) {
-      if (error.status === 401) { st.authPaused = true; return; }
+      if (usesAiAuth && error.status === 401) { st.authPaused = true; return; }
       if (error.status === 429) coolDown('poll', error);
       if (error.status >= 400 && error.status < 500 && error.status !== 429) {
         run.state = 'failed';

@@ -134,7 +134,7 @@ function makeStorage(map = new Map()) {
 const mounted = [];
 after(() => { for (const view of mounted) view.destroy(); });
 
-async function mountView({ team: teamOpts, storage = makeStorage(), reconnect, search = null, apiBase } = {}) {
+async function mountView({ team: teamOpts, storage = makeStorage(), reconnect, search = null, apiBase, openAccess } = {}) {
   const doc = makeDoc(search);
   const host = doc.createElement('section');
   const { team, calls } = makeTeam(teamOpts);
@@ -145,7 +145,7 @@ async function mountView({ team: teamOpts, storage = makeStorage(), reconnect, s
     csv: { triggerDownload: (d, text, name) => downloads.push({ text, name }) },
     blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
     grading: { canScore: () => true },
-    config: { apiBase, hostedAi: { apiBase: AI } },
+    config: { apiBase, hostedAi: { apiBase: AI }, ...(openAccess !== undefined ? { openAccess } : {}) },
   });
   mounted.push(view);
   await view.ready;
@@ -634,5 +634,94 @@ test('local PDFs appear one by one and an unreadable file shows its own badge', 
   assert.match(t.byId('w8-doe-local-list').textContent, /파일 확인 중…/);
   read.open();
   await until(() => t.byId('w8-doe-local-list').textContent.includes('PDF를 읽지 못했어요.'), 'failed file badge');
+  t.view.destroy();
+});
+
+test('open-access AI runs unsigned even when Confluence is connected, still auto-grades, and ignores mid-batch Confluence changes', async () => {
+  globalThis.__falsifyPublicCaps?.clear();
+  const vm = require('node:vm');
+  const nodeFs = require('node:fs');
+  const realCore = require('../dist/w8-doe-core.js');
+  const realCsv = require('../dist/w8-csv.js');
+  const realBlue = require('../dist/w8-blue.js');
+  const gCtx = { window: {}, localStorage: makeStorage(), document: { dispatchEvent() {}, createElement() {} }, CustomEvent: class {} };
+  gCtx.globalThis = gCtx;
+  vm.runInNewContext(nodeFs.readFileSync(require.resolve('../dist/w8-grading.js'), 'utf8'), gCtx);
+  const realGrading = gCtx.window.FalsifyW8Grading;
+  const hash = sha(PDF_A);
+  const aiCalls = [];
+  const doc = makeDoc({ dataset: { syncBase: 'https://staging.example.test' }, getAttribute: () => null });
+  const host = doc.createElement('section');
+  let connected = true;
+  let gen = 5;
+  let jobSeq = 0;
+  const view = mount(host, {
+    doc, storage: makeStorage(), crypto: crypto.webcrypto, paperSync: PaperSync,
+    core: realCore, csv: realCsv, grading: realGrading, blue: realBlue,
+    prompts: { PRESETS: { blue: [{ tier: 'P0', prompt: 'REAL P0 BODY' }] } },
+    config: { apiBase: 'https://prod.example.test', hostedAi: { enabled: true, apiBase: 'https://prod.example.test' }, openAccess: { enabled: true } },
+    team: {
+      isConnected: () => connected,
+      connectionGeneration: () => gen,
+      listPaperAttachments: async () => ({ items: [] }),
+      listBluePrompts: async () => ({ items: [] }),
+      getAnswerKeyMeta: async () => ({ available: true, week: 'W9', defectCount: 1 }),
+      listAnswerKeyMetas: async () => ({ items: { [hash]: { week: 'W9', defectCount: 1 } } }),
+      aiRequest: async (base, path, opts = {}) => {
+        aiCalls.push({ base, path, auth: opts.auth });
+        if (opts.auth) throw Object.assign(new Error('cross-origin staging token'), { status: 401, code: 'unauthorized' });
+        if (path === '/v1/ai/capabilities') {
+          return { enabled: true, openAccess: { enabled: true }, models: ['claude-fable-5-2'], efforts: ['high'], limits: { maxUploadBytes: 33554432, maxPromptChars: 32000, activeJobsPerOwner: 15, jobsPerOwnerHour: 10000 } };
+        }
+        if (path === '/v1/ai/uploads') return { upload: { id: 'up-open-1', sha256: hash } };
+        if (path === '/v1/ai/jobs' && opts.method === 'POST') {
+          if (++jobSeq === 1) { connected = false; gen++; }
+          return { job: { id: '00000000-0000-4000-8000-00000000000' + jobSeq, state: 'completed', createdAt: '2026-12-21T00:00:00Z', completedAt: '2026-12-21T00:00:05Z',
+            result: { status: 'ok', findings: [{ id: 'F1', segmentId: 'p1-b1', verdictLabel: '아님', findingType: 'D1', quote: 'q', rationale: 'r' }], coverage: { complete: true } } } };
+        }
+        throw new Error('unexpected path ' + path);
+      },
+      gradeWithPublishedKey: async () => ({
+        answerKey: { week: 'W9', defects: [{ defectId: 'D-1', findingType: 'D1' }] },
+        grading: { model: 'claude-haiku-5-5', items: [{ defectId: 'D-1', verdict: 'detected', matchedFindingIds: ['F1'], reason: 'ok' }], excludedMatches: [] },
+      }),
+    },
+  });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  assert.match(host.textContent, /공개 AI 서버로 실행하고/);
+  assert.doesNotMatch(host.textContent, /연결이 끊기면 새 실행을 멈추고/);
+  const picker = byId('w8-doe-files');
+  picker.files = [new File([PDF_A], 'a.pdf')];
+  picker.dispatchEvent(new Event('change'));
+  await until(() => byId('w8-doe-local-list').textContent.includes('공개 정답지 ✓'), 'answer key badge shown');
+  byId('w8-doe-repeats').value = '2';
+  byId('w8-doe-repeats').dispatchEvent(new Event('input'));
+  byId('w8-doe-start').click();
+  await until(() => byId('w8-doe-rows').textContent.split('완료 · 채점됨').length - 1 === 2, 'both open-access runs finish and grade');
+  assert.ok(aiCalls.length >= 4 && aiCalls.every(c => c.auth === false), 'every AI call stays unsigned');
+  assert.equal(byId('w8-doe-alert').textContent, '', 'mid-batch Confluence change never triggers authPaused');
+  assert.equal(byId('w8-doe-reconnect').hidden, true);
+  view.destroy();
+});
+
+test('server-advertised openAccess capabilities also run batches unsigned', async () => {
+  globalThis.__falsifyPublicCaps?.clear();
+  const t = await mountView({ team: { connected: true } });
+  const prev = t.team.aiRequest;
+  t.team.aiRequest = async (base, path, opts = {}) => {
+    const res = await prev(base, path, opts);
+    return path === '/v1/ai/capabilities' ? { ...res, openAccess: { enabled: true } } : res;
+  };
+  sync(t, 'connected');
+  await until(() => t.host.textContent.includes('공개 AI 서버로 실행하고'), 'server openAccess updates mode');
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  t.byId('w8-doe-start').click();
+  const runner = t.rec.runners.at(-1);
+  assert.equal(runner.deps.authMode, 'atl');
+  assert.equal(runner.deps.aiAuth, false);
+  await runner.deps.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify({ role: 'blue' }) });
+  assert.equal(t.calls.aiRequest.at(-1).opts.auth, false);
   t.view.destroy();
 });
