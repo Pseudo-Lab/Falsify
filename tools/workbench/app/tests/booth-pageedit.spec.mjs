@@ -473,7 +473,7 @@ test('booth-pageedit.css never uses a CSS-wide keyword as a grid-area name', asy
 
 /* Undo/redo and 수정 목록 wiring, on a small fake DOM: buttons sit in the tools, the list panel before
    the stage, store changes repaint them, and Ctrl/Cmd+Z / Shift+Z / Y step history only when no field has the keyboard. */
-test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', async () => {
+async function mountedEditor() {
   const editsSource = await readFile(fileURLToPath(new URL('../dist/booth-edits.js', import.meta.url)), 'utf8');
   const nodes = [];
   const docListeners = {};
@@ -492,7 +492,8 @@ test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', as
       addEventListener(type, fn) { (this.on[type] ||= []).push(fn); },
       click() { for (const fn of this.on.click || []) fn({}); },
       classList: {toggle() {}, add() {}, remove() {}, contains: () => false},
-      querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null, remove() {}, focus() {},
+      querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null, remove() {},
+      focus() { doc.activeElement = this; },
       getBoundingClientRect: () => ({left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}),
     };
     nodes.push(n);
@@ -507,7 +508,7 @@ test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', as
     createElement: node,
     addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
   };
-  const ctx = vm.createContext({console, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: () => ({matches: true}),
+  const ctx = vm.createContext({console, Node: Object, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: () => ({matches: true}),
     FalsifyPaperWorkspace: {showPage: n => { shown.push(n); return true; }, getZoom: () => 1, getPageIndex: () => 0}});
   ctx.window = ctx;
   vm.runInContext(editsSource, ctx, {filename: 'booth-edits.js'});
@@ -515,6 +516,67 @@ test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', as
   assert.equal(ctx.FalsifyBoothPageEdit.mount(doc, {force: true}), true);
   const store = ctx.FalsifyBoothEdits;
   const byId = id => nodes.find(n => n.id === id);
+  return {nodes, byId, store, stage, doc, docListeners, html, beforeStage, shown};
+}
+
+test('paragraph sheet traps Tab and restores focus, Escape closes only the top editor or list', async () => {
+  const {nodes, byId, store, stage, doc, docListeners} = await mountedEditor();
+  const sheet = byId('booth-pe-sheet'), area = byId('booth-pe-sheet-text');
+  const [apply, cancel] = nodes.find(n => n.className === 'booth-pe-sheet-actions').children;
+  const panel = byId('booth-pe-list'), toggle = byId('booth-pe-list-btn');
+  const pop = byId('booth-pe-pop'), whole = nodes.find(n => n.className === 'booth-pe-whole');
+  assert.equal(area.maxLength, 4000);
+  assert.equal(area.getAttribute('lang'), null);
+  const page = doc.createElement('div');
+  page.contains = target => target === page;
+  page.getBoundingClientRect = () => ({left: 0, top: 0, width: 100, height: 100});
+  stage.querySelector = selector => selector === ':scope>.paper-page' ? page : null;
+  whole.isConnected = toggle.isConnected = true;
+  whole.closest = selector => selector === '[hidden]' && pop.hidden ? pop : null;
+  const clickPage = clientX => docListeners.click[0]({target: page, clientX, clientY: 15, stopPropagation() {}});
+  function press(target, key, extra = {}) {
+    target.focus();
+    const event = {target, key, ...extra, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; }};
+    if ([area, apply, cancel].includes(target)) for (const fn of sheet.on.keydown) fn(event);
+    if (!event.stopped) for (const fn of docListeners.keydown) fn(event);
+    return event;
+  }
+  for (const [x, source] of [[0.1, 'tap'], [0.5, 'paragraph']]) {
+    store.add({pageIndex: 0, rects: [{x, y: 0.1, w: 0.1, h: 0.1}], originalText: 'one', newText: 'two', source});
+  }
+  toggle.click();
+  clickPage(15);
+  assert.equal(pop.hidden, false);
+  whole.focus();
+  whole.click();
+  assert.equal(pop.hidden, true);
+  assert.equal(sheet.hidden, false);
+  assert.equal(doc.activeElement, area);
+  assert.equal(press(area, 'Tab', {shiftKey: true}).defaultPrevented, true);
+  assert.equal(doc.activeElement, cancel);
+  assert.equal(press(cancel, 'Tab').defaultPrevented, true);
+  assert.equal(doc.activeElement, area);
+  const escape = press(apply, 'Escape');
+  assert.ok(escape.defaultPrevented && escape.stopped);
+  assert.equal(sheet.hidden, true);
+  assert.equal(doc.activeElement, stage, 'hidden popover cannot receive focus');
+  assert.equal(panel.hidden, false);
+  toggle.focus();
+  clickPage(55);
+  assert.equal(doc.activeElement, area);
+  cancel.click();
+  assert.equal(doc.activeElement, toggle, 'visible origin receives focus');
+  for (const extra of [{isComposing: true}, {keyCode: 229}, {defaultPrevented: true}]) {
+    press(stage, 'Escape', extra);
+    assert.equal(panel.hidden, false);
+  }
+  assert.equal(press(stage, 'Escape').defaultPrevented, true);
+  assert.equal(panel.hidden, true);
+  assert.equal(doc.activeElement, toggle);
+});
+
+test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', async () => {
+  const {nodes, byId, store, doc, docListeners, html, beforeStage, shown} = await mountedEditor();
   const [undo, redo, toggle, panel] = ['booth-pe-undo', 'booth-pe-redo', 'booth-pe-list-btn', 'booth-pe-list'].map(byId);
   const tools = nodes.find(n => n.className === 'booth-pe-tools');
   assert.deepEqual(tools.children.slice(-3), [undo, redo, toggle], 'buttons live in the tools');

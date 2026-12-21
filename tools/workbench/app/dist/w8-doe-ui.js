@@ -121,7 +121,12 @@
     const maxUntil = Math.max(...entries.map(c => Number(c.until) || 0));
     return maxUntil > now ? { blocked: false, reason: 'rate_limited', retryAfterSec: Math.ceil((maxUntil - now) / 1000) } : null;
   }
-  function queueAlert(state) {
+  function shouldShowReconnect(state, active, aiAuth, connected, teamStale) {
+    if (teamStale && connected) return false;
+    return Boolean(state?.authPaused || (active && aiAuth && !connected));
+  }
+  function queueAlert(state, teamStale = false, connected = false) {
+    if (teamStale && (state?.authPaused || connected)) return 'Confluence 연결이 바뀌어 이전 팀 배치는 이어서 실행할 수 없어요. 현재 연결로 새 실험을 시작해 주세요.';
     if (state?.authPaused) return 'Confluence 연결이 끊기거나 계정이 바뀌어 새 실행을 멈췄어요. 다시 연결하면 같은 인증으로 이어서 실행해요.';
     const cool = activeCooldown(state?.cooldown, Date.now());
     if (!cool) return '';
@@ -129,13 +134,14 @@
     if (cool.blocked && cool.reason === 'network') return '서버 응답을 받지 못했어요. 잠시 뒤 [실패만 재시도]를 눌러 주세요.';
     return cool.retryAfterSec > 0 ? '서버 요청 한도에 도달했어요. ' + cool.retryAfterSec + '초 뒤 자동으로 이어서 실행해요.' : '서버 요청 한도에 도달했어요. 잠시 뒤 [실패만 재시도]로 다시 보내 주세요.';
   }
-  function queueControls(state, runs, cool) {
+  function queueControls(state, runs, cool, teamStale = false) {
     const active = runs.some(r => !TERMINAL.has(r.state));
+    if (teamStale) return { active, canStart: true, canPauseToggle: false, canRetry: false, canCancel: false };
     const hasRetryableRun = runs.some(r => r.error === 'poll_failed' ? r.state === 'failed' && r.jobId
       : ['failed', 'interrupted'].includes(r.state) && r.promptText);
     const hasManualBlock = Boolean(cool && (cool.blocked || !(cool.retryAfterSec > 0)));
     const canRetry = !state?.authPaused && !state?.paused && (hasRetryableRun || hasManualBlock);
-    return { active, canRetry, canPauseToggle: active || Boolean(state?.paused && (hasRetryableRun || hasManualBlock)) };
+    return { active, canStart: !active, canCancel: active, canRetry, canPauseToggle: active || Boolean(state?.paused && (hasRetryableRun || hasManualBlock)) };
   }
   async function callAi(team, aiBase, aiAuth, path, opts = {}) {
     const isUpload = path === '/v1/ai/uploads';
@@ -192,7 +198,7 @@
     const n = {};
     const td = value => el(doc, 'td', { text: String(value ?? '') });
     const thead = labels => el(doc, 'thead', {}, el(doc, 'tr', {}, ...labels.map(text => el(doc, 'th', { scope: 'col', text }))));
-    const table = (labels, body) => el(doc, 'div', { className: 'w8-doe-scroll' }, el(doc, 'table', { className: 'w8-doe-table' }, thead(labels), body));
+    const table = (labels, body, label) => el(doc, 'div', { className: 'w8-doe-scroll', tabIndex: 0, role: 'region', 'aria-label': label }, el(doc, 'table', { className: 'w8-doe-table' }, thead(labels), body));
     const button = (text, fn, props) => on(el(doc, 'button', { type: 'button', className: 'booth-btn line slim', text, ...props }), 'click', fn);
     const section = (title, ...kids) => el(doc, 'section', { className: 'w8-doe-card' }, el(doc, 'h3', { className: 'w8-doe-title', text: title }), ...kids);
     const fieldset = (legend, ...kids) => el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: legend }), ...kids);
@@ -238,10 +244,12 @@
       }
       return pending;
     }
-    function dropStaleTeamPapers() {
-      const before = st.papers.length;
-      st.papers = st.papers.filter(p => p.source !== 'team' || (team.isConnected() && p.gen === team.connectionGeneration()));
-      return st.papers.length !== before;
+    function dropStaleTeamState() {
+      const before = st.papers.length + st.prompts.length;
+      const current = p => team.isConnected() && p.gen === team.connectionGeneration();
+      st.papers = st.papers.filter(p => p.source !== 'team' || current(p));
+      st.prompts = st.prompts.filter(p => !p.id.startsWith('team:') || current(p));
+      return before !== st.papers.length + st.prompts.length;
     }
     async function fillPaper(paper, bytes, hash) {
       paper.bytes = bytes;
@@ -252,7 +260,7 @@
       const meta = await lookupAnswerKey(paper.hash);
       if (team.connectionGeneration() !== gen) {
         if (paper.source === 'local' && !team.isConnected()) paper.answerKey = null;
-        dropStaleTeamPapers();
+        if (dropStaleTeamState()) paintPrompts();
         return;
       }
       paper.answerKey = meta;
@@ -263,17 +271,22 @@
       st.papers.push(paper);
       paintPapers();
       const loaded = await loadTeamPdf(item.attachmentId).catch(err => ({ error: err.message || 'PDF를 받지 못했어요.' }));
-      if (team.connectionGeneration() !== gen) { dropStaleTeamPapers(); paintPapers(); return; }
+      if (team.connectionGeneration() !== gen) { dropStaleTeamState(); paintPrompts(); return; }
       if (loaded.error) paper.error = loaded.error;
       else await fillPaper(paper, loaded.bytes, loaded.hash);
       paintPapers();
     }
+    const isPdfBytes = b => b.length >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2d;
     async function addLocalFiles(files) {
       const added = files.map(file => ({ key: 'local:' + ++st.localSeq, source: 'local', label: file.name, file, hash: '', bytes: null }));
       st.papers.push(...added);
       paintPapers();
       await Promise.all(added.map(async paper => {
-        try { await fillPaper(paper, await blobBytes(paper.file)); } catch { paper.error = 'PDF를 읽지 못했어요.'; }
+        try {
+          const bytes = await blobBytes(paper.file);
+          if (!isPdfBytes(bytes)) paper.error = 'PDF 파일만 추가할 수 있어요.';
+          else await fillPaper(paper, bytes);
+        } catch { paper.error = 'PDF를 읽지 못했어요.'; }
         paintPapers();
       }));
     }
@@ -369,11 +382,20 @@
     }
     function removePrompt(id) { st.prompts = st.prompts.filter(p => p.id !== id); paintPrompts(); }
     async function addTeamPrompt(item) {
-      const prompt = { id: 'team:' + item.attachmentId, label: 'W8 팀 · ' + item.label, text: '', selected: true, privatePrompt: true, loading: true };
+      const gen = team.connectionGeneration();
+      const prompt = { gen, id: 'team:' + item.attachmentId, label: 'W8 팀 · ' + item.label, text: '', selected: true, privatePrompt: true, loading: true };
       st.prompts.push(prompt);
       paintPrompts();
-      try { prompt.text = teamPromptText((await team.getBluePrompt(item.attachmentId))?.text); }
-      catch (err) { st.prompts = st.prompts.filter(p => p !== prompt); n.promptStatus.textContent = err.message || '팀 프롬프트를 불러오지 못했어요.'; }
+      const stale = () => team.connectionGeneration() !== gen || !st.prompts.includes(prompt);
+      const discard = () => { st.prompts = st.prompts.filter(p => p !== prompt); dropStaleTeamState(); paintPrompts(); };
+      try {
+        const data = await team.getBluePrompt(item.attachmentId);
+        if (stale()) return discard();
+        prompt.text = teamPromptText(data?.text);
+      } catch (err) {
+        if (!stale()) n.promptStatus.textContent = err.message || '팀 프롬프트를 불러오지 못했어요.';
+        return discard();
+      }
       prompt.loading = false;
       paintPrompts();
     }
@@ -493,7 +515,7 @@
       return '';
     }
     function startBatch() {
-      if (dropStaleTeamPapers()) paintPapers();
+      if (dropStaleTeamState()) paintPrompts();
       const problem = startProblem(paintPreview());
       n.queueStatus.textContent = problem;
       if (problem) return;
@@ -508,17 +530,27 @@
         ...(needsTeam() ? { teamBatchGen: team.connectionGeneration() } : {}) });
       paintQueue();
     }
+    const teamBatchStale = () => Boolean(st.runner && st.runner.getTeamBatchGen() !== null && !teamDetailAllowed());
     function togglePause() {
+      if (teamBatchStale()) return paintQueue();
       if (st.runner?.getState()?.paused) st.runner.resume();
       else st.runner?.pause();
     }
     async function reconnectAndResume() {
-      try { await reconnect(); } catch (err) { n.alert.textContent = err.message || 'Confluence에 연결하지 못했어요.'; return; }
-      if (team.isConnected() && st.runner?.getState()?.authPaused) st.runner.resume();
+      const runner = st.runner;
+      try { await reconnect(); } catch (err) {
+        if (!st.destroyed && st.runner === runner) n.alert.textContent = err.message || 'Confluence에 연결하지 못했어요.';
+        return;
+      }
+      if (st.destroyed || st.runner !== runner) return;
+      if (team.isConnected() && runner?.getState()?.authPaused && !teamBatchStale()) runner.resume();
       paintQueue();
     }
     function clearDetailUi() { st.openRuns.clear(); st.loadingRuns.clear(); st.exportingFindings = false; }
-    function onStorage() { if (!teamDetailAllowed()) { clearDetailUi(); paintQueue(); } }
+    function onStorage() {
+      if (dropStaleTeamState()) paintPrompts();
+      if (!teamDetailAllowed()) { clearDetailUi(); paintQueue(); }
+    }
     function stateLabel(run) {
       const label = RUN_STATES[run.state] || run.state;
       if (run.state === 'failed' && run.error === 'upload_expired') return label + ' · PDF 재선택 필요';
@@ -577,24 +609,25 @@
     }
     function paintQueue() {
       if (st.destroyed) return;
-      if (!teamDetailAllowed() && (st.openRuns.size || st.loadingRuns.size)) clearDetailUi();
+      const connected = team.isConnected(), teamStale = teamBatchStale();
+      if (teamStale) clearDetailUi();
       const state = st.runner?.getState() || null;
       const runs = state?.runs || [];
       const summary = core.summarizeBatch(runs);
-      const { active, canRetry, canPauseToggle } = queueControls(state, runs, activeCooldown(state?.cooldown, Date.now()));
+      const { active, canRetry, canPauseToggle, canStart, canCancel } = queueControls(state, runs, activeCooldown(state?.cooldown, Date.now()), teamStale);
       paintProgress(runs, summary.counts);
-      n.start.disabled = active;
+      n.start.disabled = !canStart;
       n.pause.disabled = !canPauseToggle;
       n.pause.textContent = state?.paused ? '재개' : '일시정지';
       n.retry.disabled = !canRetry;
-      n.cancel.disabled = !active;
-      n.reconnect.hidden = !(state?.authPaused || (active && st.aiAuth && !team.isConnected()));
-      n.alert.textContent = queueAlert(state);
+      n.cancel.disabled = !canCancel;
+      n.reconnect.hidden = !shouldShowReconnect(state, active, st.aiAuth, connected, teamStale);
+      n.alert.textContent = queueAlert(state, teamStale, connected);
       n.rows.replaceChildren(...runs.flatMap(runRows));
       paintDashboard(summary, runs);
       if (active && !st.clock) st.clock = root.setInterval(() => {
         paintProgress(currentRuns(), core.summarizeBatch(currentRuns()).counts);
-        n.alert.textContent = queueAlert(st.runner?.getState() || null);
+        n.alert.textContent = queueAlert(st.runner?.getState() || null, teamBatchStale(), team.isConnected());
       }, 1000);
       if (!active && st.clock) { root.clearInterval(st.clock); st.clock = 0; }
     }
@@ -604,7 +637,7 @@
       const rows = effect.comparisons.map(c => el(doc, 'tr', {}, td(c.levelLabel), td(delta(c.deltaWeightedRecall)), td(delta(c.deltaPrecision)), td(c.strataCount), td(c.validRunsCount)));
       return el(doc, 'article', { className: 'w8-doe-effect' }, el(doc, 'h5', { text: effect.factorLabel }),
         el(doc, 'p', { className: 'booth-small', text: '옵션 요청 효과 · 기준 수준 ' + effect.baselineLabel }),
-        table(['비교 수준', 'Δ 가중재현율', 'Δ 정밀도', '공통 층 k', '유효 반복 n'], el(doc, 'tbody', {}, ...rows)));
+        table(['비교 수준', 'Δ 가중재현율', 'Δ 정밀도', '공통 층 k', '유효 반복 n'], el(doc, 'tbody', {}, ...rows), effect.factorLabel + ' 주효과 표'));
     }
     const cellLabel = cell => [cell.model, cell.promptLabel, optionFlags(cell)].join(' · ');
     function cellRow(cell) {
@@ -618,7 +651,7 @@
       if (!Array.isArray(rows) || !rows.length) return null;
       const keys = Object.keys(rows[0]).filter(key => rows[0][key] === null || typeof rows[0][key] !== 'object');
       return el(doc, 'section', { className: 'w8-doe-stat' }, el(doc, 'h5', { text: title }),
-        table(keys.map(key => KEY_LABELS[key] || key), el(doc, 'tbody', {}, ...rows.map(row => el(doc, 'tr', {}, ...keys.map(key => td(cellValue(key, row[key]))))))));
+        table(keys.map(key => KEY_LABELS[key] || key), el(doc, 'tbody', {}, ...rows.map(row => el(doc, 'tr', {}, ...keys.map(key => td(cellValue(key, row[key])))))), title + ' 표'));
     }
     const hasDetailSource = r => r.state === 'completed' && (st.runner?.getRunFindings(r.runKey) || r.jobId);
     function paintDashboard(summary, runs) {
@@ -710,12 +743,13 @@
       n.reconnect = button('Confluence 다시 연결', () => void reconnectAndResume(), { id: 'w8-doe-reconnect', hidden: true });
       n.queueStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status', id: 'w8-doe-queue-status' });
       n.alert = el(doc, 'p', { className: 'w8-doe-alert', role: 'status', id: 'w8-doe-alert' });
-      n.progress = el(doc, 'progress', { className: 'w8-doe-progress', max: 1, value: 0 });
+      n.progress = el(doc, 'progress', { className: 'w8-doe-progress', 'aria-labelledby': 'w8-doe-progress-text', max: 1, value: 0 });
       n.progressText = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-progress-text' });
       n.rows = el(doc, 'tbody', { id: 'w8-doe-rows' });
       return section('3 · 실시간 실행 큐', el(doc, 'div', { className: 'w8-doe-actions' }, n.start, n.pause, n.retry, n.cancel, n.reconnect),
         n.queueStatus, n.alert, n.progress, n.progressText,
-        table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', ''], n.rows));
+        table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', '동작'], n.rows, '실시간 실행 큐 표'),
+        el(doc, 'p', { className: 'booth-small', text: '2P=2단계 검증 · V=시각 첨부 · O=외부 조회 · U=미매칭 지적 · 가중재현율=Weighted Recall' }));
     }
     function buildDashboard() {
       n.exportFindings = button('지적 CSV (15열)', () => void exportFindings(), { id: 'w8-doe-export-findings', disabled: true });
@@ -724,8 +758,8 @@
       n.perPaper = el(doc, 'tbody');
       n.types = el(doc, 'div', { className: 'w8-doe-types', id: 'w8-doe-types' });
       n.dashboard = section('4 · DOE 통계 대시보드', el(doc, 'h4', { text: '대응 주효과 (Main Effects Δ)' }), n.effects,
-        el(doc, 'h4', { text: '조건별 요약' }), table(['조건', '채점 n', 'Weighted Recall (mean±sd)', 'Strict Recall', 'Precision', 'U', '소요시간'], n.cells),
-        el(doc, 'details', {}, el(doc, 'summary', { text: '논문별 반복 SD' }), table(['조건', '논문', 'Weighted Recall (mean±sd)', 'n'], n.perPaper)),
+        el(doc, 'h4', { text: '조건별 요약' }), table(['조건', '채점 n', '가중재현율 (mean±sd)', '엄격재현율', '정밀도', '미매칭(U)', '소요시간'], n.cells, '조건별 요약 표'),
+        el(doc, 'details', {}, el(doc, 'summary', { text: '논문별 반복 SD' }), table(['조건', '논문', 'Weighted Recall (mean±sd)', 'n'], n.perPaper, '논문별 반복 SD 표')),
         n.types,
         el(doc, 'div', { className: 'w8-doe-actions' }, n.exportFindings, button('런별 CSV', exportRuns, { id: 'w8-doe-export-runs' }),
           button('요약 CSV', exportSummary, { id: 'w8-doe-export-summary' }), button('JSON 내보내기', exportJson, { id: 'w8-doe-export-json' })));
@@ -738,14 +772,13 @@
       return el(doc, 'div', { className: 'w8-doe-head' },
         on(el(doc, 'button', { type: 'button', className: 'booth-back', id: 'w8-doe-back', text: '← 논문 고르기' }), 'click', () => options.onBack?.('pick')),
         n.title, n.backPaper,
-        el(doc, 'p', { className: 'booth-small', text: '여러 논문 × 모델 × 프롬프트 × 옵션 조합을 한 번에 실행하고, 공개 정답지로 채점해 조건 간 차이를 비교해요.' }));
+        el(doc, 'p', { className: 'booth-small', text: '여러 논문 × 모델 × 프롬프트 × 옵션 조합을 한 번에 실행해요. Confluence에 연결하면 공개 정답지로 자동 채점해 조건 간 차이를 비교해요.' }));
     }
 
     /* ---------- lifecycle ---------- */
     async function refreshTeam() {
       if (!team.isConnected() || team.connectionGeneration() !== st.sessionGen) {
         onStorage();
-        dropStaleTeamPapers();
         for (const p of st.papers) if (p.source === 'local') p.answerKey = team.isConnected() ? undefined : null;
         st.sessionGen = team.connectionGeneration();
         paintPapers();

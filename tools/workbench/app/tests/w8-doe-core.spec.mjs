@@ -1038,3 +1038,14 @@ test('grade retry alone settles a missing result without replacing the measured 
   assert.equal(h.grades.length, 0);
   assert.equal(h.runner.retryGrade(h.key), false);
 });
+
+test('unsigned AI stops before the next team batch submission after a connection change', async () => {
+  const h = harness({ aiAuth: false });
+  h.runner.start(plan({ repeats: 2 }), { concurrency: 1, teamBatchGen: h.gen.value });
+  await h.flush();
+  assert.equal(h.of('submit').length, 1);
+  h.gen.value++;
+  await h.clock.advance(2000);
+  assert.equal(h.runner.getState().authPaused, true);
+  assert.equal(h.of('submit').length, 1);
+});

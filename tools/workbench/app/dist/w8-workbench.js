@@ -144,12 +144,16 @@
     };
   }
 
-  function mountLivePreview(paper, status) {
+  function mountLivePreview(paper, status, previewStatus) {
     const PENDING = '미리보기 반영 중…';
     let seq = 0, timer = 0, renderTask = null;
     let cached = {sha: '', key: '', task: null, promise: null};
     const stagePage = () => byId('paper-before-stage')?.querySelector('.paper-page') || null;
-    const clearNote = () => { if (status.textContent === PENDING) status.textContent = ''; };
+    function setNote(text) {
+      previewStatus.textContent = text;
+      previewStatus.hidden = !text;
+    }
+    const clearNote = () => setNote('');
     function clearCanvas() {
       try { renderTask?.cancel(); } catch {}
       renderTask = null;
@@ -228,7 +232,7 @@
       const st = targetState();
       if (!st) return;
       const key = st.sourceSha256 + ':' + st.revision;
-      if (cached.key !== key && !status.textContent) status.textContent = PENDING;
+      if (cached.key !== key) setNote(PENDING);
       try {
         const art = await paper.previewArtifact();
         if (token !== seq) return;
@@ -246,7 +250,7 @@
       schedule(delay, invalidate) {
         const token = ++seq;
         clearTimeout(timer);
-        if (invalidate) { clearCanvas(); status.textContent = ''; }
+        if (invalidate) { clearCanvas(); clearNote(); }
         timer = setTimeout(() => void paint(token), delay || 0);
       },
       reset() { ++seq; clearTimeout(timer); dropDoc(); clearCanvas(); clearNote(); },
@@ -304,7 +308,7 @@
     const fileInput = byId('w8-file');
     const editor = byId('booth-step-edit');
     const review = byId('w8-review');
-    const livePreview = mountLivePreview(paper, status);
+    const livePreview = mountLivePreview(paper, status, byId('w8-preview-status'));
     mountEditWarmup(paper);
     const blueReader = window.FalsifyBlueReader?.mount(document, review, byId('w8-review-main')) || null;
     const blue = window.FalsifyW8Blue;

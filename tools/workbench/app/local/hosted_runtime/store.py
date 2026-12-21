@@ -289,7 +289,6 @@ class Store:
                                (owner_id, sha)).fetchone()
         if row is not None:
             return self._upload(row), False
-        self._write_blob(raw)
         upload_id = str(uuid.uuid4())
         created_at = utc_now()
         with self._write() as conn:
@@ -297,6 +296,7 @@ class Store:
                                (owner_id, sha)).fetchone()
             if row is not None:
                 return self._upload(row), False
+            self._write_blob(raw)
             try:
                 conn.execute('INSERT INTO uploads(id, owner_id, sha256, name, mime, bytes, created_at) '
                              'VALUES(?, ?, ?, ?, ?, ?, ?)',
@@ -360,6 +360,10 @@ class Store:
                 if row['request_hash'] != request_hash:
                     raise IdempotencyConflict()
                 return self._job(row), False
+            if upload_id is not None and conn.execute(
+                'SELECT 1 FROM uploads WHERE id=? AND owner_id=?', (upload_id, owner_id)
+            ).fetchone() is None:
+                raise StoreNotFound()
             if conn.execute('SELECT 1 FROM jobs WHERE id=?', (job_id,)).fetchone() is not None:
                 raise JobIdConflict()
             if max_active_jobs is not None:
@@ -495,13 +499,12 @@ class Store:
 
     def add_artifact(self, owner_id, job_id, name, mime, data):
         raw = bytes(data)
-        sha = hashlib.sha256(raw).hexdigest()
-        self._write_blob(raw)
         with self._write() as conn:
             job = conn.execute('SELECT 1 FROM jobs WHERE id=? AND owner_id=?',
                                (job_id, owner_id)).fetchone()
             if job is None:
                 raise StoreNotFound()
+            sha = self._write_blob(raw)
             return self._insert_artifact(conn, owner_id, job_id, name, mime, sha,
                                          len(raw), utc_now())
 
@@ -510,8 +513,6 @@ class Store:
                      artifact_mime='application/json', progress=None):
         """Atomically persist the final progress, result and review artifact, then mark completed."""
         raw = bytes(result_bytes)
-        sha = hashlib.sha256(raw).hexdigest()
-        self._write_blob(raw)
         now = utc_now()
         with self._write() as conn:
             row = conn.execute('SELECT state FROM jobs WHERE id=? AND owner_id=?',
@@ -520,6 +521,7 @@ class Store:
                 raise StoreNotFound()
             if row['state'] != 'running':
                 return False
+            sha = self._write_blob(raw)
             fields = ["state='completed'", 'result=?', 'usage=?', 'provider_request_id=?',
                       'completed_at=?', 'updated_at=?']
             params = [_dump(result), _dump(usage) if usage is not None else None,
@@ -564,23 +566,25 @@ class Store:
         current = time.time() if now is None else float(now)
         cutoff_iso = datetime.fromtimestamp(current - retention_seconds, timezone.utc).isoformat(
             timespec='milliseconds').replace('+00:00', 'Z')
-        with self._write() as conn:
-            rows = conn.execute(
-                "SELECT id FROM jobs WHERE state IN ('cancelled', 'completed', 'failed', 'interrupted') "
-                "AND COALESCE(completed_at, updated_at) < ?", (cutoff_iso,)).fetchall()
-            job_ids = [row['id'] for row in rows]
-            for job_id in job_ids:
-                conn.execute('DELETE FROM jobs WHERE id=?', (job_id,))
-            uploads = conn.execute(
-                "DELETE FROM uploads WHERE created_at < ? "
-                "AND id NOT IN (SELECT upload_id FROM jobs WHERE upload_id IS NOT NULL)",
-                (cutoff_iso,)).rowcount
-        if job_ids or uploads:
-            self._collect_blobs()
+        with self._write_lock, self._read() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            with conn:
+                rows = conn.execute(
+                    "SELECT id FROM jobs WHERE state IN ('cancelled', 'completed', 'failed', 'interrupted') "
+                    "AND COALESCE(completed_at, updated_at) < ?", (cutoff_iso,)).fetchall()
+                job_ids = [row['id'] for row in rows]
+                for job_id in job_ids:
+                    conn.execute('DELETE FROM jobs WHERE id=?', (job_id,))
+                uploads = conn.execute(
+                    "DELETE FROM uploads WHERE created_at < ? "
+                    "AND id NOT IN (SELECT upload_id FROM jobs WHERE upload_id IS NOT NULL)",
+                    (cutoff_iso,)).rowcount
+            if job_ids or uploads:
+                self._collect_blobs(conn)
         return len(job_ids)
 
-    def _collect_blobs(self):
-        with self._read() as conn:
+    def _collect_blobs(self, conn=None):
+        with self._read() if conn is None else contextlib.nullcontext(conn) as conn:
             referenced = {row['sha256'] for row in
                           conn.execute('SELECT sha256 FROM uploads UNION SELECT sha256 FROM artifacts')}
         try:

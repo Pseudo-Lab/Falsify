@@ -25,8 +25,8 @@
   .blue-split-toggle{display:none}
 }
 @media(min-width:1100px){
-  .blue-reader-toolbar{flex-wrap:nowrap}
-  #blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:36px}
+  .blue-reader-toolbar{flex-wrap:wrap;gap:4px}
+  #blue-paper-viewer .blue-reader-toolbar .button.secondary{min-height:36px;padding:0 6px;font-size:12px}
   :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-viewer-collapse{display:none}
   :is(#view-blue,#w8-review)[data-blue-layout="split"] .blue-reader-body{display:contents}
   :is(#view-blue,#w8-review)[data-blue-layout="split"]{display:grid;grid-template-columns:minmax(340px,.96fr) minmax(380px,1.04fr);gap:20px;align-items:start}

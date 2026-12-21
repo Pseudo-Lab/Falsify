@@ -542,6 +542,9 @@ export async function handleW8Grade(ctx, session) {
     grading = await gradeRuntime(ctx.env, { ownerId: GRADE_OWNER_ID, answerKey, findings: body.findings, timeoutMs: 45000 });
   } catch (err) {
     if (!(err instanceof AiError)) throw err;
+    if (err.code === 'grade_auth_unavailable') fail(503, 'grade_auth_unavailable');
+    if (err.status === 400) fail(400, 'invalid_request');
+    if (err.status === 413) fail(413, 'payload_too_large');
     if (err.status === 429) fail(429, 'rate_limited', err.headers || {});
     // A runtime 404 is our outage, never "no answer key": that 404 is decided above.
     fail(503, 'upstream_unavailable');

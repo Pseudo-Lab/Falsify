@@ -255,8 +255,22 @@ describe('POST /v1/w8/grade', () => {
     assert.equal(runtime.length, 0);
   });
 
-  test('maps runtime failures: 404, 503 and network errors to 503, 429 to 429', async () => {
+  test('only exposes allowlisted runtime auth failures as grade_auth_unavailable', async () => {
+    for (const code of ['auth_required', 'permission_denied', 'subscription_login_required']) {
+      stubRuntime(() => jsonRes(503, { error: { code, message: 'private runtime details' } }));
+      const res = await grade(published());
+      assert.equal(res.status, 503);
+      const body = await res.json();
+      assert.equal(body.error.code, code === 'subscription_login_required' ? 'upstream_unavailable' : 'grade_auth_unavailable');
+      assert.doesNotMatch(JSON.stringify(body), /private runtime details/);
+    }
+  });
+
+  test('maps runtime failures to public grade errors', async () => {
     const cases = [
+      [() => jsonRes(400, {}), 400, 'invalid_request'],
+      [() => jsonRes(413, {}), 413, 'payload_too_large'],
+      [() => new Response('not JSON', { status: 503 }), 503, 'upstream_unavailable'],
       [() => jsonRes(404, {}), 503, 'upstream_unavailable'],
       [() => jsonRes(503, {}), 503, 'upstream_unavailable'],
       [() => { throw new Error('connection reset'); }, 503, 'upstream_unavailable'],

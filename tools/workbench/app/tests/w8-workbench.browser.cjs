@@ -136,6 +136,10 @@ async function verifyBlueReader(page) {
   await stageFits();
   const tabletRatio = await highlightRatio();
   assert.ok(Math.abs(tabletRatio - desktopRatio) / desktopRatio < 0.08, `highlight scales linearly (desktop=${desktopRatio.toFixed(4)}, 1060=${tabletRatio.toFixed(4)})`);
+  await page.setViewportSize({width:768, height:900});
+  await stageFits();
+  assert.ok((await page.locator('#w8-main').boundingBox()).width > 480, 'tablet uses the available width');
+  assert.ok(await noOverflow(), 'tablet has no horizontal overflow');
   await page.setViewportSize({width:390, height:844});
   await stageFits();
   [paper, results] = [await viewer.boundingBox(), await main.boundingBox()];

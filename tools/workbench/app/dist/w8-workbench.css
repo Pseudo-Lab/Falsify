@@ -65,7 +65,8 @@ html[data-w8-workbench] body { display: block; }
 .w8-history-pre { margin: 0; padding: 10px; border: 1px solid var(--ev-hair); border-radius: 6px; background: var(--ev-soft); font-family: var(--ev-mono); font-size: 12px; line-height: 1.5; color: var(--ev-ink); overflow-x: auto; max-height: 320px; white-space: pre; }
 .w8-history-status-error { color: var(--ev-fail); }
 @media (min-width:640px) {
-  .w8-intake-primary { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+  html[data-w8-workbench] #w8-main { width: min(1240px, calc(100% - 32px)); max-width: none; }
+  .w8-intake-primary { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: stretch; }
   .booth .w8-intake-primary .booth-tk-h { grid-template-columns: minmax(0, 1fr) 76px; }
   .booth .w8-intake-primary .booth-tk-h::before,
   .booth .w8-intake-primary .booth-tk-h::after { right: 76px; }
@@ -271,9 +272,8 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
 #w8-csv legend { padding: 0 6px; font-size: 12px; font-weight: 500; color: var(--ev-muted); }
 
 @media (min-width:1024px) {
-  #w8-main { padding: 0 0 48px; }
-  #w8-session:has(#booth-step-edit:not([hidden])),
-  #w8-main:has(#w8-session:not([hidden]) #booth-step-edit:not([hidden])) #w8-sync { width: var(--dk-wide); margin-left: calc((100% - var(--dk-wide)) / 2); }
+  html[data-w8-workbench] #w8-main { width: var(--dk-wide); max-width: none; padding: 0 0 48px; }
+  #w8-session, #w8-sync, html[data-w8-workbench] #w8-doe:not([hidden]) { width: 100%; max-width: var(--dk-wide); margin-left: 0; }
   #booth-step-edit:not([hidden]) {
     display: grid; grid-template-columns: var(--dk-page) var(--dk-work);
     grid-template-rows: auto auto auto auto auto 1fr; column-gap: 48px; align-items: start;
@@ -317,8 +317,6 @@ html[data-w8-workbench] .skip-link:not(:focus) { clip-path: inset(50%); opacity:
   .w8-blue-body[data-results="empty"] { grid-template-columns: minmax(0, 620px); }
 }
 @media (min-width:1100px) {
-  #w8-session:has(#w8-review:not([hidden])),
-  #w8-main:has(#w8-session:not([hidden]) #w8-review:not([hidden])) #w8-sync { width: var(--dk-wide); margin-left: calc((100% - var(--dk-wide)) / 2); }
   #w8-review[data-blue-layout="split"], #w8-review[aria-busy="true"] { width: 100%; }
   #w8-review[data-blue-layout="split"] #w8-blue-ticket { width: 100%; grid-template-columns: minmax(0, 1fr) 200px; }
   #w8-review[data-blue-layout="split"] #w8-blue-ticket::before, #w8-review[data-blue-layout="split"] #w8-blue-ticket::after { right: 200px; }

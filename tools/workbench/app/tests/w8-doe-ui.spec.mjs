@@ -1020,3 +1020,88 @@ test('starting another batch discards late detail and CSV responses', async () =
   assert.doesNotMatch(t.rows.textContent, /TEAM_QUOTE|재채점/);
   t.view.destroy();
 });
+
+test('a reconnected team batch permits a fresh start only', async () => {
+  const t = await mountView({ team: { attachments: ONE_ATT }, reconnect: () => t.team.connect() });
+  t.view.show();
+  await until(() => t.inputIn('w8-doe-att-list').length, 'team paper listed');
+  toggle(t.inputIn('w8-doe-att-list')[0]);
+  await until(() => t.byId('w8-doe-att-list').textContent.includes('정답지 없음'), 'paper ready');
+  const control = id => t.byId('w8-doe-' + id);
+  control('start').click();
+  const runner = t.rec.runners.at(-1);
+  const gen = runner.calls.find(([action]) => action === 'start')[1].teamBatchGen;
+  assert.equal(gen, t.team.gen);
+  runner.getTeamBatchGen = () => gen;
+  t.team.connected = false;
+  runner.emit({ authPaused: true, paused: true });
+  assert.equal(control('reconnect').hidden, false);
+  control('reconnect').click();
+  await until(() => control('reconnect').hidden, 'reconnected');
+  assert.equal(runner.calls.some(([action]) => action === 'resume'), false);
+  assert.equal(control('start').disabled, false);
+  for (const id of ['pause', 'cancel', 'retry']) assert.equal(control(id).disabled, true);
+  assert.equal(control('alert').textContent, 'Confluence 연결이 바뀌어 이전 팀 배치는 이어서 실행할 수 없어요. 현재 연결로 새 실험을 시작해 주세요.');
+});
+
+async function chooseTeamPrompt(t) {
+  t.team.listBluePrompts = async () => ({ items: [{ attachmentId: 'p', label: 'team prompt' }] });
+  t.view.show();
+  const check = () => t.byId('w8-doe-team-prompts').all().find(n => n.tagName === 'INPUT');
+  await until(check, 'prompt listed');
+  toggle(check());
+  return check;
+}
+
+for (const event of ['disconnected', 'connected', 'storage']) {
+  test('selected team prompt leaves the matrix on ' + event, async () => {
+    const t = event === 'storage' ? await restoredView(() => detailJob()) : await mountView();
+    const check = await chooseTeamPrompt(t);
+    await until(() => !t.byId('w8-doe-team-prompts').textContent.includes('불러오는 중'), 'prompt loaded');
+    assert.ok(check().checked);
+    const hasPrompt = () => t.rec.specs.at(-1).prompts.some(p => p.id.startsWith('team:'));
+    if (t.rec) assert.ok(hasPrompt());
+    if (event === 'disconnected') t.team.connected = false;
+    else t.team.gen++;
+    if (event === 'storage') t.events.dispatchEvent(new Event('storage'));
+    else sync(t, event);
+    assert.equal(check().checked, false);
+    if (t.rec) assert.equal(hasPrompt(), false);
+  });
+}
+
+test('late success and failure from the prior account cannot select a prompt or show its error', async () => {
+  for (const fail of [false, true]) {
+    const t = await mountView(), pending = Promise.withResolvers();
+    t.team.getBluePrompt = () => pending.promise;
+    const check = await chooseTeamPrompt(t);
+    t.team.gen++;
+    if (fail) pending.reject(new Error('OLD_ACCOUNT'));
+    else pending.resolve({ text: 'OLD_ACCOUNT' });
+    await settle();
+    assert.equal(check().checked, false);
+    assert.doesNotMatch(t.host.textContent, /OLD_ACCOUNT/);
+    assert.ok(t.rec.specs.at(-1).prompts.every(p => !p.id.startsWith('team:')));
+  }
+});
+
+test('a non-PDF file shows its own error and adds no runs', async () => {
+  const t = await mountView();
+  await addLocal(t, [new File(['plain text'], 'not-a-pdf.txt')]);
+  assert.match(t.byId('w8-doe-local-list').textContent, /PDF 파일만 추가할 수 있어요\./);
+  assert.match(t.byId('w8-doe-preview').textContent, /^총 0건/);
+  t.byId('w8-doe-start').click();
+  assert.equal(t.view.state().runs, 0);
+});
+
+test('DOE scroll regions and queue controls have accessible names', async () => {
+  const { host } = await mountView();
+  const regions = host.all().filter(n => n.className === 'w8-doe-scroll');
+  assert.deepEqual(regions.map(n => n.getAttribute('aria-label')), ['실시간 실행 큐 표', '조건별 요약 표', '논문별 반복 SD 표']);
+  for (const region of regions) {
+    assert.equal(region.tabIndex, 0);
+    assert.equal(region.getAttribute('role'), 'region');
+  }
+  assert.equal(regions[0].all().filter(n => n.tagName === 'TH')[11].textContent, '동작');
+  assert.equal(host.all().find(n => n.tagName === 'PROGRESS').getAttribute('aria-labelledby'), 'w8-doe-progress-text');
+});

@@ -997,13 +997,22 @@
     function typingIn(node){
       return !!node&&(node.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(node.tagName));
     }
+    function historyActive(event){
+      return editing()&&!event.isComposing&&!st.composing&&event.keyCode!==229&&pop.hidden&&sheet.hidden;
+    }
     function historyKeyReady(event){
-      if(!(event.ctrlKey||event.metaKey)||!editing()) return false;
-      if(event.isComposing||st.composing||event.keyCode===229) return false;
-      return pop.hidden&&sheet.hidden&&!typingIn(doc.activeElement);
+      return (event.ctrlKey||event.metaKey)&&historyActive(event)&&!typingIn(doc.activeElement);
+    }
+    function closeListOnEscape(event){
+      if(event.key!=='Escape'||event.defaultPrevented||hist.panel.hidden||!historyActive(event)) return false;
+      event.preventDefault();
+      hist.close();
+      try{hist.toggle.focus({preventScroll:true});}catch{}
+      return true;
     }
     /* Ctrl/Cmd+Z undoes, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y redoes, while no text field has the keyboard. */
     function onHistoryKey(event){
+      if(closeListOnEscape(event)) return;
       const key=String(event.key||'').toLowerCase();
       if((key!=='z'&&key!=='y')||!historyKeyReady(event)) return;
       event.preventDefault();
@@ -1046,10 +1055,9 @@
     const sheetArea=el('textarea','booth-pe-sheet-text');
     sheetArea.id='booth-pe-sheet-text';
     sheetArea.rows=6;
-    sheetArea.maxLength=2000;
+    sheetArea.maxLength=4000;
     sheetArea.spellcheck=false;
     sheetArea.setAttribute('aria-label','문단 전체 고치기');
-    sheetArea.setAttribute('lang','en');
     const sheetActions=el('div','booth-pe-sheet-actions');
     const sheetApply=button('booth-pe-apply','바꾸기');
     const sheetCancel=button('booth-pe-cancel','취소');
@@ -1068,13 +1076,18 @@
       syncTyping();
       if(refocus){try{stage.focus({preventScroll:true});}catch{}}
     }
+    function canFocus(node){
+      return Boolean(node&&node.isConnected&&!node.hidden&&!node.disabled&&!node.closest?.('[hidden]'));
+    }
     function closeSheet(refocus){
       if(st.sheet&&Array.isArray(st.sheet.boxes)) for(const b of st.sheet.boxes) b.remove();
       st.sheet=null;
       sheet.hidden=true;
       sheet.style.paddingBottom='';
       syncTyping();
-      if(refocus){try{stage.focus({preventScroll:true});}catch{}}
+      const target=canFocus(st.sheetReturnFocus)?st.sheetReturnFocus:stage;
+      st.sheetReturnFocus=null;
+      if(refocus){try{target.focus({preventScroll:true});}catch{}}
     }
     function bounds(){
       const dock=doc.getElementById('booth-dock');
@@ -1400,8 +1413,9 @@
       closePop(true);
     }
     function openParagraphSheet(page, pageIndex, word, existing){
-      closePop(false);
       closeSheet(false);
+      st.sheetReturnFocus=doc.activeElement;
+      closePop(false);
       const items=spanItems(page);
       let blockLines=[];
       if(word&&word.span){
@@ -1688,7 +1702,15 @@
     }
     function onSheetKey(event){
       if(event.isComposing||st.composing||event.keyCode===229) return;
-      if(event.key==='Escape'){event.preventDefault();closeSheet(true);}
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSheet(true);}
+      else if(event.key==='Tab'){
+        const controls=[sheetArea,sheetApply,sheetCancel];
+        const next=event.shiftKey?controls.at(-1):controls[0];
+        if(event.target===(event.shiftKey?controls[0]:controls.at(-1))){
+          event.preventDefault();
+          next.focus();
+        }
+      }
       else if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();commitSheet();}
     }
 
@@ -1710,7 +1732,7 @@
     sheetApply.addEventListener('click',commitSheet);
     sheetCancel.addEventListener('click',()=>closeSheet(true));
     sheet.addEventListener('click',event=>{if(event.target===sheet) closeSheet(true);});
-    sheetArea.addEventListener('keydown',onSheetKey);
+    sheet.addEventListener('keydown',onSheetKey);
     sheetArea.addEventListener('compositionstart',()=>{st.composing=true;});
     sheetArea.addEventListener('compositionend',()=>{st.composing=false;});
     doc.addEventListener('click',onPageClick,true);

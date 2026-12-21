@@ -830,9 +830,9 @@ test('aiRequest keeps a rotated session from success and error replies only on t
   assert.equal(t.api.isConnected(), true, 'an AI 401 does not sign the workbench out');
 });
 
-async function sharedTabs(routes) {
+async function sharedTabs(routes, otherRoutes) {
   const first = setup({ routes, config: { apiBase: BASE, provider: 'confluence', hostedAi: { apiBase: AI_BASE } } });
-  const other = setup({ store: first.store, autoPopup: () => 'second-account-synthetic-session' });
+  const other = setup({ store: first.store, routes: otherRoutes, autoPopup: () => 'second-account-synthetic-session' });
   await first.api.connect();
   await other.api.restoreSession();
   return { ...first, other: other.api, token: () => JSON.parse(first.store.get(SESSION_KEY)).session };
@@ -886,5 +886,48 @@ for (const waitForRefresh of [false, true]) {
     assert.deepEqual(calls.filter(c => c.path === '/v1/w8/grade').map(c => c.headers.authorization), ['Bearer ' + SEALED_TOKEN]);
     assert.equal(calls.filter(c => c.path === '/v1/w8/auth/refresh').length, Number(waitForRefresh));
     assert.equal(token(), 'second-account-synthetic-session');
+  });
+}
+
+for (const phase of ['first 401', 'refresh 401', 'refresh 200', 'retry 401']) {
+  test('same-generation rotation in a second tab survives a delayed ' + phase, async () => {
+    const pending = Promise.withResolvers();
+    const denied = { status: 401, body: { error: { code: 'unauthorized' } } };
+    let waiting = false;
+    const delayed = () => { waiting = true; return pending.promise; };
+    const grades = [];
+    let refreshes = 0;
+    const { api, other, token } = await sharedTabs((m, path, init, defaults) => {
+      if (path === '/v1/w8/grade') {
+        grades.push(init.headers.authorization);
+        if (grades.length === 1) return phase === 'first 401' ? delayed() : denied;
+        return phase === 'retry 401' ? delayed() : { status: 200, body: { graded: true } };
+      }
+      if (path === '/v1/w8/auth/refresh') {
+        refreshes++;
+        if (phase.startsWith('refresh')) return delayed();
+      }
+      return defaults(m, path, init);
+    }, (m, path, init, defaults) => path === '/v1/w8/auth/refresh'
+      ? { status: 200, body: { session: 'T2', expiresAt: FUTURE } } : defaults(m, path, init));
+    const gen = api.connectionGeneration();
+    const grade = api.gradeWithPublishedKey('a'.repeat(64), []);
+    await until(() => waiting, phase + ' in flight');
+    await other.refreshSession();
+    assert.equal(token(), 'T2');
+    pending.resolve(phase === 'refresh 200'
+      ? { status: 200, body: { session: 'stale-refresh', expiresAt: FUTURE } }
+      : { ...denied, headers: { 'x-falsify-confluence-session': 'stale-header' } });
+    if (phase === 'first 401' || phase === 'refresh 200') {
+      assert.equal((await grade).graded, true);
+      assert.deepEqual(grades, ['Bearer ' + SEALED_TOKEN, 'Bearer T2']);
+    } else {
+      await assert.rejects(grade, err => err.status === 401);
+      assert.equal(grades.length, phase === 'retry 401' ? 2 : 1);
+    }
+    assert.equal(refreshes, phase === 'first 401' ? 0 : 1);
+    assert.equal(token(), 'T2');
+    assert.equal(api.connectionGeneration(), gen);
+    assert.equal((await api.restoreSession()).token, 'T2');
   });
 }

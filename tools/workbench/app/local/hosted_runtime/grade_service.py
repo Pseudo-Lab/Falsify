@@ -87,7 +87,7 @@ def _build_prompt(defects, defect_ids, excluded, findings):
         'excludedOriginalIssues': [_pick(item, EXCLUDED_FIELDS) for item in excluded],
         'findings': [_pick(item, FINDING_FIELDS) for item in findings],
     }
-    return RULES + '\n' + json.dumps(data, ensure_ascii=False, indent=1)
+    return RULES + '\n' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
 def _format_output(output, defect_ids, findings, excluded):
@@ -121,7 +121,16 @@ def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=Non
     backend = backend_factory() if backend_factory is not None else _default_backend(cli_socket)
     result = backend.infer(prompt, _schema(defect_ids))
     if result.get('status') != 'ok':
-        if result.get('error_code') == 'rate_limited':
+        code = result.get('error_code')
+        if code == 'rate_limited':
             raise ServiceError('rate_limited', 429, retryable=True)
+        if code in ('subscription_login_required', 'chatgpt_login_required', 'auth_required'):
+            raise ServiceError('auth_required', 503, retryable=False)
+        if code == 'permission_denied':
+            raise ServiceError('permission_denied', 503, retryable=False)
+        if code == 'prompt_limit':
+            raise ServiceError('payload_too_large', 413, retryable=False)
+        if code in ('invalid_request', 'schema_limit'):
+            raise ServiceError('invalid_request', 400, retryable=False)
         raise ServiceError('ai_unavailable', 503, retryable=True)
     return _format_output(result['response'], defect_ids, findings, excluded)

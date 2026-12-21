@@ -661,6 +661,8 @@ class RuntimeService:
                 upload_id=upload['id'],
                 max_active_jobs=self.config.max_concurrency if require_slot else None,
             )
+        except StoreNotFound:
+            raise ServiceError('not_found', 404) from None
         except IdempotencyConflict:
             raise ServiceError('idempotency_conflict', 409) from None
         except JobIdConflict:

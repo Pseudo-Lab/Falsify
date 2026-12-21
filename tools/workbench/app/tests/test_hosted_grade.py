@@ -78,6 +78,7 @@ class GradeTests(unittest.TestCase):
         prompt = backend.calls[0][0]
         self.assertIn('비어 있으면 before/after/quote, detectionCue, rationale', prompt)
         data = json.loads(prompt[prompt.index('{'):])
+        self.assertEqual(prompt[prompt.index('{'):], json.dumps(data, ensure_ascii=False, separators=(',', ':')))
         self.assertEqual(data['defects'][1], {
             'defectId': 'D2', 'page': 5, 'locationLabel': '표 3', 'quote': 'p < 0.05',
             'detectionCue': '본문과 표의 p값 비교', 'rationale': 'p값 모순'})
@@ -112,6 +113,22 @@ class GradeTests(unittest.TestCase):
                 self.grade(FakeBackend(status=status, error_code=code))
             self.assertEqual((caught.exception.code, caught.exception.status), expected)
             self.assertTrue(caught.exception.retryable)
+
+    def test_non_retryable_backend_errors(self):
+        for code, public, status in (
+            ('subscription_login_required', 'auth_required', 503),
+            ('chatgpt_login_required', 'auth_required', 503),
+            ('auth_required', 'auth_required', 503),
+            ('permission_denied', 'permission_denied', 503),
+            ('prompt_limit', 'payload_too_large', 413),
+            ('schema_limit', 'invalid_request', 400),
+            ('invalid_request', 'invalid_request', 400),
+        ):
+            with self.subTest(code=code):
+                with self.assertRaises(ServiceError) as caught:
+                    self.grade(FakeBackend(status='error', error_code=code))
+                self.assertEqual((caught.exception.code, caught.exception.status), (public, status))
+                self.assertIs(caught.exception.retryable, False)
 
     def test_invalid_input(self):
         for key, findings in ((None, []), ({'defects': []}, []), ({'defects': [{'id': ''}]}, []),

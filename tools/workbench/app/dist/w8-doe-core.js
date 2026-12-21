@@ -397,7 +397,7 @@
       } catch { /* A full storage only loses reload recovery; the open batch keeps running. */ }
     }
     const usesAiAuth = d.aiAuth !== undefined ? Boolean(d.aiAuth) : d.authMode !== 'public';
-    const genChanged = () => usesAiAuth && d.getConnectionGen() !== st.startGen;
+    const genChanged = () => (usesAiAuth || st.teamBatchGen !== null) && d.getConnectionGen() !== st.startGen;
     const runByKey = key => st.runs.find(r => r.runKey === key);
 
     const ensureCooldown = kind => st.cooldown[kind] ??= { until: 0, timer: null, blocked: false, reason: '' };

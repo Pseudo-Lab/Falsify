@@ -818,7 +818,7 @@
       session: null,
       hookError: null,
       uploadByHash: new Map(),
-      busy: '',
+      busy: '', busySeq: 0, busyToken: 0, paperGen: 0,
       hostedStatus: '',
       hostedError: '',
       activeJob: null,
@@ -1082,7 +1082,7 @@
     async function selectTeamPrompt(attachmentId){
       const item = st.teamPrompts.find(x => x.attachmentId === attachmentId);
       const team = d.teamFn();
-      if(!item || !team || typeof team.getBluePrompt !== 'function'){ applyPromptSelection('preset:p0'); return; }
+      if(!item || typeof team?.getBluePrompt !== 'function'){ applyPromptSelection('preset:p0'); return; }
       const myGen = ++st.teamPromptGen;
       st.promptSource = 'team-prompt:' + attachmentId;
       const cached = st.teamPromptCache.get(attachmentId);
@@ -1305,7 +1305,6 @@
     function handleSessionEnded(error){
       if(!error || error.status !== 401) return false;
       stopPoll();
-      st.busy = '';
       if(openMode()){
         st.hostedError = '서버가 요청을 거부했습니다 (401). 잠시 뒤 다시 시도하세요.';
       }else{
@@ -1568,10 +1567,39 @@
         privatePrompt: st.privatePrompt
       };
     }
-    async function settleTerminalHostedJob(job, meta){
-      stopPoll();
-      stopClock();
-      st.jobStartedAt = 0;
+    function isCurrentPaper(paperGen, hash){
+      return !st.destroyed && st.paperGen === paperGen && (!hash || st.artifact?.sha256 === hash);
+    }
+    function beginBusy(kind){
+      const tok = ++st.busySeq;
+      st.busy = kind; st.busyToken = tok;
+      return tok;
+    }
+    function endBusy(tok){
+      if(st.busyToken === tok){ st.busy = ''; st.busyToken = 0; }
+    }
+    function applyRunningJob(job, meta, paperGen, statusText){
+      const nextPending = upsertPending({ ...meta, apiBase: st.apiBase, jobId: job.id, state: job.state,
+        model: job.model || meta.model, effort: job.effort || meta.effort });
+      if(!isCurrentPaper(paperGen, meta.fileHash)) return;
+      st.pollFailures = 0;
+      st.activeJob = job; st.activePending = nextPending;
+      st.hostedStatus = statusText;
+      schedulePoll(job.id, nextPending);
+    }
+    async function settleTerminalHostedJob(job, meta, paperGen){
+      let saved, outcome = '결과 형식이 올바르지 않아 기록하지 않았습니다.';
+      if(!['failed', 'cancelled'].includes(job.state)){
+        try{ saved = await persistHostedBlueResult(job, meta); }
+        catch(e){ outcome = e?.message || '결과를 저장하지 못했습니다.'; }
+      }
+      dropPending(meta.id, job.id);
+      if(!isCurrentPaper(paperGen, meta.fileHash)) return;
+      stopPoll(); stopClock(); st.jobStartedAt = 0;
+      applyTerminalUi(job, outcome, saved, meta);
+    }
+    function applyTerminalUi(job, outcome, saved, meta){
+      st.activeJob = job;
       if(job.state === 'failed'){
         st.lastTerminalState = 'failed';
         st.hostedStatus = '';
@@ -1580,27 +1608,19 @@
       }else if(job.state === 'cancelled'){
         st.lastTerminalState = 'cancelled';
         st.hostedStatus = '내장 BLUE 실행이 취소되었습니다.';
-      }else if(!hasValidHostedFindings(job)){
+      }else if(!saved){
         st.lastTerminalState = 'failed';
         st.hostedStatus = '';
-        st.hostedError = '결과 형식이 올바르지 않아 기록하지 않았습니다.';
+        st.hostedError = outcome;
       }else{
         st.lastTerminalState = '';
-        try{
-          const saved = await persistHostedBlueResult(job, meta);
-          const count = saved ? saved.findings.length : 0;
-          if(saved && st.artifact?.sha256 === saved.fileHash){
-            if(st.filterRunId !== 'all') st.filterRunId = saved.id;
-            nodes.ticketSection?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-          }
-          st.hostedStatus = job.state === 'interrupted'
-            ? '중단된 부분 결과를 기록했습니다 · 지적 ' + count + '건'
-            : '내장 BLUE 완료 · 지적 ' + count + '건 자동 기록됨';
-        }catch(e){
-          st.hostedError = e?.message || '결과를 저장하지 못했습니다.';
-        }
+        if(st.filterRunId !== 'all') st.filterRunId = saved.id;
+        nodes.ticketSection?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        const count = saved.findings.length;
+        st.hostedStatus = job.state === 'interrupted'
+          ? '중단된 부분 결과를 기록했습니다 · 지적 ' + count + '건'
+          : '내장 BLUE 완료 · 지적 ' + count + '건 자동 기록됨';
       }
-      dropPending(meta.id, job.id);
     }
     function handlePollError(error, jobId, pendingMeta){
       if(handleSessionEnded(error)) return;
@@ -1619,28 +1639,21 @@
       }
     }
     async function refreshHostedJob(jobId, pendingMeta, opts = {}){
-      if(!jobId || !(await ensureAuthToken())) return;
-      const poll = opts.poll === true;
-      if(!poll){ st.busy = 'refresh'; st.hostedError = ''; render(); }
+      const paperGen = st.paperGen, meta = pendingMeta || st.activePending || fallbackJobMeta({ id: jobId });
+      const targetHash = meta.fileHash;
+      if(!jobId || !(await ensureAuthToken()) || !isCurrentPaper(paperGen, targetHash)) return;
+      const tok = opts.poll ? 0 : beginBusy('refresh');
+      if(tok){ st.hostedError = ''; render(); }
       try{
         const data = await jsonCall('/v1/ai/jobs/' + encodeURIComponent(jobId), { token: currentToken(), timeout: TIMEOUTS.job });
-        const job = isObj(data.job) && typeof data.job.id === 'string' ? data.job : null;
-        if(!job) throw Object.assign(new Error('bad job'), { kind: 'protocol' });
-        st.pollFailures = 0;
-        st.activeJob = job;
-        const meta = pendingMeta || st.activePending || fallbackJobMeta(job);
-        if(TERMINAL_STATES.includes(job.state)){
-          await settleTerminalHostedJob(job, meta);
-        }else{
-          st.activePending = upsertPending(Object.assign({}, meta, { apiBase: st.apiBase, jobId: job.id, state: job.state, model: job.model || meta.model, effort: job.effort || meta.effort }));
-          st.hostedStatus = formatJobProgress(job);
-          schedulePoll(job.id, st.activePending);
-        }
+        const job = hostedResponseJob(data, 'refresh');
+        if(TERMINAL_STATES.includes(job.state)) await settleTerminalHostedJob(job, meta, paperGen);
+        else applyRunningJob(job, meta, paperGen, formatJobProgress(job));
       }catch(error){
-        handlePollError(error, jobId, pendingMeta);
+        if(isCurrentPaper(paperGen, targetHash)) handlePollError(error, jobId, meta);
       }finally{
-        if(!poll) st.busy = '';
-        render();
+        if(tok) endBusy(tok);
+        if(!st.destroyed) render();
       }
     }
     function schedulePoll(jobId, meta){
@@ -1681,12 +1694,13 @@
       if(st.maxCalls !== '') body.budget = { maxCalls: Number(st.maxCalls) };
       return body;
     }
-    async function prepareHostedPending(art, reusePending){
+    async function prepareHostedPending(art, reusePending, paperGen){
       // Snapshot the click before upload. Keep only its digest for comparing unanswered submissions.
       const body = buildHostedJobBody();
       const meta = { model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
         promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: body.useEvidence };
-      const upload = reusePending?.uploadId && reusePending.fileHash === art.sha256
+      if(reusePending?.fileHash !== art.sha256) reusePending = null;
+      const upload = reusePending?.uploadId
         ? { id: reusePending.uploadId, sha256: art.sha256 }
         : await ensureHostedUpload(art);
       body.uploadId = upload.id;
@@ -1701,16 +1715,17 @@
         uploadId: upload.id, idempotencyKey: body.idempotencyKey, requestHash, jobId: '', state: 'queued',
         ...meta, createdAt: retry ? reusePending.createdAt : nowIso, updatedAt: nowIso
       });
-      st.activePending = pending;
+      if(isCurrentPaper(paperGen, art.sha256)) st.activePending = pending;
       return { body, pending, reused: retry };
     }
-    function clearStaleHostedUpload(art, prep){
+    function clearStaleHostedUpload(art, prep, paperGen){
       st.uploadByHash.delete(art.sha256);
       const stored = readJson(d.ss, HOSTED_UPLOAD_KEY);
       if(stored?.apiBase === st.apiBase && stored.id === prep.body.uploadId) removeJson(d.ss, HOSTED_UPLOAD_KEY);
-      st.activePending = prep.pending = upsertPending({ ...prep.pending, uploadId: '' });
+      prep.pending = upsertPending({ ...prep.pending, uploadId: '' });
+      if(isCurrentPaper(paperGen, art.sha256)) st.activePending = prep.pending;
     }
-    async function submitHostedJob(art, prep){
+    async function submitHostedJob(art, prep, paperGen){
       const body = JSON.stringify(prep.body);
       for(const retry of [false, true]){
         try{
@@ -1720,91 +1735,101 @@
           });
         }catch(error){
           if(error.status !== 404 || error.code !== 'upload_expired') throw Object.assign(error, { stage: 'submit' });
-          clearStaleHostedUpload(art, prep);
+          clearStaleHostedUpload(art, prep, paperGen);
           if(prep.reused) throw Object.assign(new Error('이전 제출의 접수 여부를 확인하기 전에 PDF가 만료됐어요. 새 작업을 원할 때만 다시 실행해 주세요.'), { kind: 'local' });
           if(retry) throw error;
           const upload = await ensureHostedUpload(art, prep.body.uploadId);
-          st.activePending = prep.pending = upsertPending({ ...prep.pending, uploadId: upload.id });
+          prep.pending = upsertPending({ ...prep.pending, uploadId: upload.id });
+          if(isCurrentPaper(paperGen, art.sha256)) st.activePending = prep.pending;
         }
       }
     }
-    async function handleHostedSubmitResponse(data, pending){
-      const job = isObj(data.job) && typeof data.job.id === 'string' ? data.job : null;
-      if(!job?.id) throw Object.assign(new Error('bad job'), { kind: 'protocol', stage: 'submit' });
-      st.activeJob = job;
-      st.busy = '';
-      if(TERMINAL_STATES.includes(job.state)){
-        await settleTerminalHostedJob(job, pending);
-        return;
-      }
-      st.activePending = upsertPending(Object.assign({}, pending, { jobId: job.id, state: job.state, model: job.model || pending.model, effort: job.effort || pending.effort }));
-      st.hostedStatus = data.replayed ? '기존 내장 BLUE 작업을 이어서 확인합니다.' : '내장 BLUE 검수를 시작했습니다.';
-      schedulePoll(job.id, st.activePending);
+    function hostedResponseJob(data, stage){
+      if(!isObj(data.job) || typeof data.job.id !== 'string' || !data.job.id) throw Object.assign(new Error('bad job'), { kind: 'protocol', stage });
+      return data.job;
     }
-    function handleHostedSubmitError(error, pending, wasUnanswered){
+    async function handleHostedSubmitResponse(data, pending, paperGen){
+      const job = hostedResponseJob(data, 'submit');
+      if(TERMINAL_STATES.includes(job.state)) await settleTerminalHostedJob(job, pending, paperGen);
+      else applyRunningJob(job, pending, paperGen, data.replayed ? '기존 내장 BLUE 작업을 이어서 확인합니다.' : '내장 BLUE 검수를 시작했습니다.');
+    }
+    function handleHostedSubmitError(error, unanswered){
       stopClock();
       st.jobStartedAt = 0;
       if(handleSessionEnded(error)) return;
       st.lastTerminalState = 'failed';
       st.hostedStatus = '';
-      if(error?.stage === 'submit' && (['network', 'timeout', 'protocol'].includes(error.kind) || error.status >= 500)){
-        st.hostedError = '접수 응답을 확인하지 못했습니다. 같은 설정으로 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다. 지시문이나 실행 옵션을 바꾸면 새 요청을 보냅니다.';
-      }else{
-        if(pending?.uploadId && !pending.jobId && !(error.status === 429 && wasUnanswered)) dropPending(pending.id);
-        st.hostedError = describeHostedError(error, 'submit');
-      }
+      st.hostedError = unanswered
+        ? '접수 응답을 확인하지 못했습니다. 같은 설정으로 「내장 BLUE 실행」을 다시 누르면 같은 요청으로 이어집니다. 지시문이나 실행 옵션을 바꾸면 새 요청을 보냅니다.'
+        : describeHostedError(error, 'submit');
+    }
+    function cleanFailedSubmission(error, prep){
+      const pending = prep?.pending;
+      if(error?.stage === 'submit' && (['network', 'timeout', 'protocol'].includes(error.kind) || error.status >= 500)) return true;
+      if(pending?.uploadId && !pending.jobId && !(error.status === 429 && prep.reused)) dropPending(pending.id);
+      return false;
     }
     async function startHostedBlue(){
       if(st.busy || st.hostedGate !== 'ready') return;
-      if(!(await ensureAuthToken())){
-        st.hostedError = '먼저 로그인하세요.';
-        render();
-        return;
-      }
+      const paperGen = st.paperGen;
+      const authorized = await ensureAuthToken();
+      if(!isCurrentPaper(paperGen)) return;
+      if(!authorized){ st.hostedError = '먼저 로그인하세요.'; render(); return; }
       const art = await resolveArtifact();
+      if(!isCurrentPaper(paperGen) || st.busy) return;
       if(art){ st.artifact = art; st.artifactStale = false; }
       const problem = validateHostedLaunch(art);
       if(problem){ st.hostedError = problem; render(); return; }
-      st.busy = 'submit'; st.hostedError = ''; st.lastTerminalState = ''; st.jobStartedAt = d.nowFn(); st.hostedStatus = 'PDF 업로드 확인 중…'; render();
+      const tok = beginBusy('submit'), artHash = art.sha256;
+      st.hostedError = ''; st.lastTerminalState = ''; st.jobStartedAt = d.nowFn(); st.hostedStatus = 'PDF 업로드 확인 중…'; render();
       // Reuse the upload for this PDF. Only an unchanged request also reuses its key.
-      const unanswered = st.activePending && !st.activePending.jobId && st.activePending.fileHash === art.sha256 ? st.activePending : null;
+      const unanswered = st.activePending?.jobId ? null : st.activePending;
       let prep;
       try{
-        prep = await prepareHostedPending(art, unanswered);
-        st.hostedStatus = '내장 BLUE 작업 접수 중…'; render();
-        const data = await submitHostedJob(art, prep);
-        await handleHostedSubmitResponse(data, prep.pending);
+        prep = await prepareHostedPending(art, unanswered, paperGen);
+        if(isCurrentPaper(paperGen, artHash)){ st.hostedStatus = '내장 BLUE 작업 접수 중…'; render(); }
+        const data = await submitHostedJob(art, prep, paperGen);
+        await handleHostedSubmitResponse(data, prep.pending, paperGen);
       }catch(error){
-        handleHostedSubmitError(error, prep?.pending, prep?.reused);
+        const uncertain = cleanFailedSubmission(error, prep);
+        if(isCurrentPaper(paperGen, artHash)) handleHostedSubmitError(error, uncertain);
       }finally{
-        st.busy = ''; render();
+        endBusy(tok);
+        if(!st.destroyed) render();
       }
     }
 
+    function applyCancelResponse(job, targetMeta, paperGen){
+      const terminal = TERMINAL_STATES.includes(job.state);
+      if(terminal) dropPending(targetMeta.id, job.id);
+      if(!isCurrentPaper(paperGen, targetMeta.fileHash)) return;
+      st.activeJob = job;
+      if(terminal){
+        stopPoll(); stopClock(); st.jobStartedAt = 0;
+        st.lastTerminalState = job.state === 'failed' ? 'failed' : 'cancelled';
+        st.hostedStatus = '내장 BLUE 실행을 취소했습니다.';
+      }else{
+        st.hostedStatus = '취소를 요청했습니다.';
+        schedulePoll(job.id, targetMeta);
+      }
+    }
     async function cancelHostedBlue(){
       if(st.busy || !st.activeJob || TERMINAL_STATES.includes(st.activeJob.state)) return;
-      if(!(await ensureAuthToken())) return;
-      st.busy = 'cancel'; st.hostedError = ''; render();
+      const paperGen = st.paperGen, targetJob = st.activeJob;
+      const targetMeta = st.activePending || fallbackJobMeta(targetJob), targetHash = targetMeta.fileHash;
+      if(!(await ensureAuthToken()) || !isCurrentPaper(paperGen, targetHash)) return;
+      const tok = beginBusy('cancel');
+      st.hostedError = ''; render();
       try{
-        const data = await jsonCall('/v1/ai/jobs/' + encodeURIComponent(st.activeJob.id) + '/cancel', { method: 'POST', token: currentToken(), timeout: TIMEOUTS.cancel });
-        if(isObj(data.job) && data.job.id){
-          st.activeJob = data.job;
-          if(TERMINAL_STATES.includes(data.job.state)){
-            stopPoll();
-            stopClock();
-            st.jobStartedAt = 0;
-            st.lastTerminalState = data.job.state === 'failed' ? 'failed' : 'cancelled';
-            if(st.activePending) dropPending(st.activePending.id, data.job.id);
-            st.hostedStatus = '내장 BLUE 실행을 취소했습니다.';
-          }else{
-            st.hostedStatus = '취소를 요청했습니다.';
-            schedulePoll(data.job.id, st.activePending);
-          }
-        }
+        const { job } = await jsonCall('/v1/ai/jobs/' + encodeURIComponent(targetJob.id) + '/cancel', { method: 'POST', token: currentToken(), timeout: TIMEOUTS.cancel });
+        if(!isObj(job) || !job.id) return;
+        if(job.state === 'completed') await settleTerminalHostedJob(job, targetMeta, paperGen);
+        else applyCancelResponse(job, targetMeta, paperGen);
       }catch(error){
-        if(!handleSessionEnded(error)) st.hostedError = describeHostedError(error, 'cancel');
+        if(isCurrentPaper(paperGen, targetHash) && !handleSessionEnded(error)) st.hostedError = describeHostedError(error, 'cancel');
       }finally{
-        st.busy = ''; render();
+        endBusy(tok);
+        if(!st.destroyed) render();
       }
     }
 
@@ -1840,7 +1865,7 @@
     /* ---------- external AI import & durable dedupe across reload ---------- */
     function parseExternalBatch(raw, art, segInfo, modelInput, conditionInput){
       const X = d.exchangeFn();
-      if(X && typeof X.parse === 'function'){
+      if(typeof X?.parse === 'function'){
         return X.parse(raw, {
           role: 'blue', fileHash: art.sha256, sourceHash: segInfo.sourceHash || undefined,
           segments: segInfo.segments, model: modelInput || undefined, condition: conditionInput || undefined,
@@ -1910,15 +1935,18 @@
       }
     }
     async function importExternalText(rawText, opts = {}){
+      const paperGen = st.paperGen;
       const raw = typeof rawText === 'string' ? rawText : '';
       if(!raw.trim()){ st.externalError = 'AI 응답을 붙여넣거나 파일을 선택하세요.'; render(); return null; }
       const art = await resolveArtifact();
+      if(!isCurrentPaper(paperGen, art?.sha256)) return null;
       if(!art){ st.externalError = '검수할 PDF를 먼저 열어 주세요.'; render(); return null; }
       st.artifact = art;
       st.artifactStale = false;
       const modelInput = cleanModel(opts.model !== undefined ? opts.model : st.externalModel);
       const conditionInput = cleanStr(opts.condition !== undefined ? opts.condition : st.condition, 160);
       const segInfo = await ensureSegments(art);
+      if(!isCurrentPaper(paperGen, art.sha256)) return null;
       const batch = parseExternalBatch(raw, art, segInfo, modelInput, conditionInput);
       const invalid = validateExternalBatch(batch, raw);
       if(invalid){ st.externalError = invalid; render(); return null; }
@@ -2221,7 +2249,7 @@
       nodes.geminiNote.hidden = !isLocalGeminiModel(st.model, st.capabilities);
       nodes.externalOracle.checked = st.externalOracle;
       nodes.oracleNote.hidden = !st.externalOracle;
-      nodes.p2OracleWarn.hidden = !(st.promptSource === 'preset:p2' && !st.externalOracle);
+      nodes.p2OracleEnable.hidden = nodes.p2OracleWarn.hidden = !(st.promptSource === 'preset:p2' && !st.externalOracle);
       nodes.hostedAdvancedSummary.textContent = '모델 · 예산 · 검토 옵션' + (st.model ? ' · ' + st.model : '');
     }
     function buildHostedPanel(){
@@ -2256,9 +2284,11 @@
       nodes.oracleNote = createEl(d.doc, 'div', { id: 'w8-blue-hosted-oracle-note', hidden: true,
         textContent: '서지 메타데이터(제목·저자·연도·인용문 일부, DOI, NCT)를 외부 API(Crossref/Europe PMC/OpenAlex/DataCite/ClinicalTrials.gov)로 조회합니다.' });
       nodes.hostedSendNote = createEl(d.doc, 'div', { id: 'w8-blue-hosted-send-note', className: 'muted booth-small', 'aria-live': 'polite' },
-        '실행 시 현재 PDF를 검수 서비스에 전송합니다.', nodes.oracleNote);
+        '실행 시 현재 PDF를 검수 서비스에 전송합니다 (결과 7일 보관).', nodes.oracleNote);
       nodes.p2OracleWarn = createEl(d.doc, 'p', { id: 'w8-blue-hosted-p2-oracle-warn', className: 'muted booth-small', hidden: true,
         textContent: 'P2 외부 조회가 꺼져 있습니다. 검토 옵션에서 오라클을 켜세요.' });
+      nodes.p2OracleEnable = createEl(d.doc, 'button', { type: 'button', id: 'w8-blue-hosted-p2-oracle-enable', className: 'button secondary', textContent: '외부 조회 켜기', hidden: true });
+      nodes.p2OracleEnable.addEventListener('click', () => { st.externalOracle = true; syncHostedOptions(); render(); });
       nodes.geminiNote = createEl(d.doc, 'p', { id: 'w8-blue-hosted-gemini-note', className: 'muted booth-small', textContent: 'Gemini 모델은 텍스트+구조화 근거로만 검토합니다.' });
 
       nodes.hostedModel = createEl(d.doc, 'select', { id: 'w8-blue-hosted-model', 'aria-label': '내장 BLUE 모델' });
@@ -2281,7 +2311,7 @@
         hostedOption('externalOracle', 'external-oracle', '외부 서지·임상시험 오라클'));
 
       nodes.hostedPanel = createEl(d.doc, 'div', { id: 'w8-blue-hosted-panel', className: 'hosted-ai' },
-        nodes.geminiNote, nodes.hostedSendNote, nodes.p2OracleWarn,
+        nodes.geminiNote, nodes.hostedSendNote, nodes.p2OracleWarn, nodes.p2OracleEnable,
         createEl(d.doc, 'div', { className: 'button-row' },
           nodes.hostedRunBtn, nodes.hostedCancelBtn, nodes.hostedRefreshBtn),
         nodes.hostedStatus, nodes.hostedError, nodes.hostedDisabled, nodes.hostedRetryCapBtn, nodes.sessionRow, nodes.loginForm, nodes.hostedAdvanced);
@@ -2610,7 +2640,7 @@
       appendRejectedCount(card, run.coverage?.resultCoverage?.rejected);
       if(run.zeroDropSummary){
         const z = run.zeroDropSummary;
-        card.append(createEl(d.doc, 'p', { className: 'blue-zerodrop-audit muted', textContent: 'Zero-Drop: 1단계 ' + z.stage1Count + ' · 해소 ' + z.resolvedOkCount + ' · 보고 ' + z.reportedDefectCount + ' · 복원 ' + z.recoveredCount }));
+        card.append(createEl(d.doc, 'p', { className: 'blue-zerodrop-audit muted', textContent: '지적 집계(Zero-Drop): 1단계 ' + z.stage1Count + ' · 해소 ' + z.resolvedOkCount + ' · 보고 ' + z.reportedDefectCount + ' · 복원 ' + z.recoveredCount }));
       }
       if(run.report) card.append(createEl(d.doc, 'p', { className: 'muted', textContent: '검토 메모: ' + run.report.slice(0, 280) }));
 
@@ -2620,8 +2650,13 @@
       saveBtn.addEventListener('click', () => updateRunMeta(run.id, { model: modelInput.value, condition: condInput.value }));
       const row = createEl(d.doc, 'div', { className: 'button-row' }, saveBtn);
       const delBtn = createEl(d.doc, 'button', { type: 'button', className: 'text-button', textContent: '이 실행 삭제' });
-      delBtn.addEventListener('click', () => deleteRun(run.id));
-      row.append(delBtn);
+      const cancel = createEl(d.doc, 'button', { type: 'button', className: 'text-button', textContent: '취소', hidden: true });
+      delBtn.addEventListener('click', () => {
+        if(!cancel.hidden) return deleteRun(run.id);
+        delBtn.textContent = '정말 삭제할까요?'; cancel.hidden = false;
+      });
+      cancel.addEventListener('click', () => { delBtn.textContent = '이 실행 삭제'; cancel.hidden = true; });
+      row.append(delBtn, cancel);
       card.append(createEl(d.doc, 'details', { className: 'red-help' },
         createEl(d.doc, 'summary', { textContent: '모델·조건 보완' }),
         createEl(d.doc, 'div', { className: 'hosted-ai-grid' },
@@ -3143,7 +3178,7 @@
       nodes.ticketMetricLabel.textContent = published ? '공개 정답지 · ' + published.week : grading ? '심은 결함' : '지적';
       nodes.ticketMetric.textContent = published ? '적중 ' + published.detected + ' · 부분 ' + published.partial + ' · 놓침 ' + published.missed
         : grading ? grading.total + '곳' : run.findings.length + '건' + (unmatched ? ' (미지정 ' + unmatched + ')' : '');
-      nodes.ticketDate.textContent = formatDateDot(Date.parse(run.updatedAt || run.createdAt || '') || d.nowFn());
+      nodes.ticketDate.textContent = formatDateDot(Date.parse(run.updatedAt || run.createdAt) || d.nowFn());
       nodes.ticketWait.hidden = true;
       nodes.ticketResult.hidden = false;
       nodes.ticketSteps.hidden = true;
@@ -3222,6 +3257,13 @@
       if(g) nodes.gradeStatus.append(createEl(d.doc, 'span', { className: 'w8-grade-summary',
         textContent: '채점 완료 · 적중 ' + g.detected + ' · 부분 ' + g.partial + ' · 놓침 ' + g.missed + ' (회수율 ' + g.strictRecall + '%)' }));
     }
+    function gradeErrorMessage(err){
+      if(err?.code === 'grade_auth_unavailable') return '서버 AI 채점 인증이 만료되어 지금은 채점할 수 없어요. 운영자에게 문의해 주세요.';
+      if([400, 413].includes(err?.status)) return '채점 요청 크기가 한도를 넘거나 형식이 올바르지 않아요.';
+      if(err?.status === 401 || err?.status === 403 || err?.code === 'auth_required') return '팀 로그인 후 AI 채점을 사용할 수 있어요.';
+      if(err?.status === 404 || err?.code === 'not_found') return '이 논문에 공개된 정답지가 없습니다.';
+      return 'AI 채점 요청이 실패했습니다. 잠시 후 다시 눌러 주세요.';
+    }
     async function gradeActiveRun(){
       const run = activeCompletedRun(currentRunsRaw(st.artifact.sha256));
       const findings = projectGradeFindings(run.findings);
@@ -3234,10 +3276,7 @@
         published = await d.teamFn().gradeWithPublishedKey(run.fileHash, findings, teamPromptBaseOpts());
         st.publishedGrades.set(key, published);
       }catch(err){
-        const message = err?.status === 401 || err?.status === 403 || err?.code === 'auth_required' ? '팀 로그인 후 AI 채점을 사용할 수 있어요.'
-          : err?.status === 404 || err?.code === 'not_found' ? '이 논문에 공개된 정답지가 없습니다.'
-          : 'AI 채점 요청이 실패했습니다. 잠시 후 다시 눌러 주세요.';
-        if(st.artifact?.sha256 === run.fileHash) st.gradeError = { key, message };
+        if(st.artifact?.sha256 === run.fileHash) st.gradeError = { key, message: gradeErrorMessage(err) };
       }
       st.gradeBusyKey = '';
       if(st.destroyed) return;
@@ -3382,13 +3421,11 @@
       void refreshAnswerKeyMeta(nextArt?.sha256);
       if(!preserveCopyEpoch) st.copyEpoch++;
       if(nodes.copyFallback){ nodes.copyFallback.value = ''; nodes.copyFallback.hidden = true; }
-      if(st.activeJob && st.activePending?.fileHash !== nextArt?.sha256){
-        stopPoll();
-        stopClock();
-        st.jobStartedAt = 0;
-        st.activeJob = null;
-        st.activePending = null;
-      }
+      st.paperGen++;
+      st.busy = ''; st.busyToken = 0;
+      stopPoll(); stopClock(); st.jobStartedAt = 0;
+      st.activeJob = null; st.activePending = null; st.pollFailures = 0;
+      st.hostedStatus = ''; st.hostedError = '';
     }
     async function refresh(){
       if(st.destroyed) return currentProjectedRuns();

@@ -41,6 +41,7 @@
         <p class="booth-lab">Paper Workbench</p>
         <h1 id="w8-title" tabindex="-1" class="booth-headline hero">AI를 <b>속일 수</b><br>있을까요?</h1>
         <p class="booth-copy">논문의 숫자나 문장을 고쳐 보세요. 내장 BLUE와 내 AI가 어디까지 찾아내는지 비교할 수 있어요.</p>
+        <p class="booth-small">로컬 작업은 이 기기에 남아요. AI 검수(결과 7일 보관), Confluence 연결 동기화, Drive 공유 링크(24시간)를 실행할 때만 해당 서비스로 전송돼요.</p>
       </div>
       <ol class="booth-howto" aria-label="실험 순서">
         <li><em>01</em><span><b>논문 고르기</b><span>내 PDF, arXiv 논문, 예제 중에서 골라요.</span></span></li>
@@ -118,7 +119,7 @@
           <span class="stub"><span class="n">1</span><span class="u">쪽</span><span class="go">체험 →</span></span>
         </button>
         <button type="button" id="w8-doe-open" class="booth-tk booth-tk-h">
-          <span class="main"><span class="booth-lab">여러 조건 비교</span><span class="title">배치 DOE 실험</span><span class="hint">여러 논문 × 모델 × 프롬프트 × 옵션을 한 번에 실행하고 공개 정답지로 비교해요.</span></span>
+          <span class="main"><span class="booth-lab">여러 조건 비교</span><span class="title">배치 DOE 실험</span><span class="hint">여러 논문 × 모델 × 프롬프트 × 옵션을 한 번에 실행해요. Confluence에 연결하면 공개 정답지로 자동 채점해요.</span></span>
           <span class="stub" aria-hidden="true"><span class="go">열기 →</span></span>
         </button>
       </div>
@@ -133,13 +134,14 @@
     <button id="w8-choose" type="button" class="booth-back">← 논문 고르기</button>
     <div class="w8-filebar">
       <h2 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h2>
+      <span id="w8-preview-status" class="booth-small" role="status" aria-live="polite" hidden></span>
       <button type="button" class="booth-btn slim" id="w8-download">PDF 다운로드</button>
       <button type="button" class="booth-btn line slim" id="w8-red-key-export" hidden>RED 정답지 CSV 다운로드</button>
     </div>
     <div id="w8-paper-credit" hidden></div>
     <details id="w8-archive">
       <summary>PDF 저장과 공유 링크</summary>
-      <p class="booth-small">공유 링크를 만들면 원문과 수정본이 Drive에 올라가고, AI용 링크로 24시간 동안 열 수 있어요.</p>
+      <p class="booth-small">공유 링크를 만들면 원문과 수정본이 팀 Drive에 올라가고, AI용 링크로 24시간 동안 열 수 있어요.</p>
       <p id="w8-archive-status" class="booth-small" role="status"></p>
       <a id="w8-source-link" target="_blank" rel="noopener noreferrer" hidden>원문 PDF</a>
       <a id="w8-revision-link" target="_blank" rel="noopener noreferrer" hidden>수정본 PDF</a>

@@ -2623,3 +2623,139 @@ test('W<N> and N주차 BLUE harness labels sort together by week number', async 
   assert.ok(group);
   assert.deepEqual(group.children.map(o => o.textContent), ['W3 BLUE 하네스', 'W6 BLUE 하네스', '9주차 BLUE 하네스', 'W10 BLUE 하네스']);
 });
+
+for(const stage of ['submit', 'poll', 'refresh', 'cancel']){
+  test('switching papers during ' + stage + ' preserves A completion and B submission ownership', async () => {
+    const a = Promise.withResolvers(), b = Promise.withResolvers();
+    const complete = id => ({ status: 200, body: { job: { id, state: 'completed', role: 'blue',
+      result: { status: 'ok', findings: FIVE_FINDINGS } } } });
+    let poll, posts = 0;
+    const h = createHarness({
+      setTimeout(fn, ms){
+        const timer = setTimeout(fn, 60000);
+        if(ms === 1200) poll = () => { clearTimeout(timer); fn(); };
+        return timer;
+      },
+      routes(rec){
+        if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
+        if(rec.path === '/v1/ai/uploads'){
+          const sha256 = createHash('sha256').update(rec.body).digest('hex');
+          return { status: 200, body: { upload: { id: 'upload-' + sha256, sha256 } } };
+        }
+        if(rec.path === '/v1/ai/jobs'){
+          if(++posts === 2) return b.promise;
+          return stage === 'submit' ? a.promise : { status: 202, body: { job: { id: 'job-A', state: 'running' } } };
+        }
+        if(rec.path === '/v1/ai/jobs/job-A' + (stage === 'cancel' ? '/cancel' : '')) return a.promise;
+        return { status: 404 };
+      }
+    });
+    await h.handle.ready;
+    const q = id => h.host.querySelector('#w8-blue-hosted-' + id);
+    const waitFor = async (condition, label) => {
+      for(let i = 0; i < 100 && !condition(); i++) await tick(5);
+      assert.ok(condition(), label);
+    };
+    q('run').click();
+    if(stage === 'submit') await waitFor(() => posts === 1, 'A submitted');
+    else {
+      await waitFor(() => poll && !h.handle.state().busy, 'A running');
+      if(stage === 'poll') poll();
+      else q(stage).click();
+      await waitFor(() => h.calls.at(-1).path.includes('/job-A'), 'A request sent');
+    }
+    h.setArtifact({ file: makePdfFile(PDF_V2_BYTES, 'B.pdf'), sha256: PDF_V2_SHA, revision: 'rev-2' });
+    await h.handle.refresh();
+    assert.equal(q('run').disabled, false);
+    assert.equal(h.handle.state().activeJobId, '');
+    q('run').click();
+    await waitFor(() => posts === 2, 'B submitted');
+    const status = q('status').textContent;
+    a.resolve(complete('job-A'));
+    await waitFor(() => h.handle.runs(PDF_V1_SHA).length === 1, 'A completed');
+    assert.equal(h.handle.state().busy, 'submit');
+    assert.equal(h.handle.state().activeJobId, '');
+    assert.equal(h.handle.state().runCount, 0);
+    assert.equal(q('status').textContent, status);
+    assert.equal(q('error').textContent, '');
+    assert.deepEqual(JSON.parse(h.ls.getItem('falsify.w8-blue.pending.v1')).jobs.map(j => j.fileHash), [PDF_V2_SHA]);
+    b.resolve(complete('job-B'));
+    await waitFor(() => h.handle.state().runCount === 1, 'B completed');
+    assert.equal(h.handle.state().activeJobId, 'job-B');
+    h.handle.destroy();
+  });
+}
+
+test('grade errors distinguish unavailable server authentication and invalid request sizes', async () => {
+  let failure;
+  const team = {
+    getAnswerKeyMeta: async () => ({ available: true, week: 'W3', defectCount: 5 }),
+    gradeWithPublishedKey: async () => { throw failure; }
+  };
+  const h = createHarness({ team, ls: savedBlueRuns(FIVE_FINDINGS) });
+  h.sandbox.FalsifyW8Grading = { canScore: () => true, summary: () => null };
+  await h.handle.ready;
+  const grade = h.host.querySelector('#w8-blue-grade-btn');
+  assert.equal(grade.hidden, false);
+  for(const status of [401, 400, 413]){
+    failure = status === 401 ? { status, code: 'grade_auth_unavailable' } : { status };
+    grade.click();
+    await tick(0);
+    assert.equal(h.host.querySelector('#w8-blue-grade-status').textContent, status === 401
+      ? '서버 AI 채점 인증이 만료되어 지금은 채점할 수 없어요. 운영자에게 문의해 주세요.'
+      : '채점 요청 크기가 한도를 넘거나 형식이 올바르지 않아요.');
+  }
+});
+
+test('run deletion can be cancelled inline and requires a second click', async () => {
+  const h = createHarness({ ls: savedBlueRuns(FIVE_FINDINGS) });
+  await h.handle.ready;
+  const del = buttonNamed(h.host, '이 실행 삭제');
+  del.click();
+  assert.equal(h.handle.runs().length, 1);
+  assert.equal(del.textContent, '정말 삭제할까요?');
+  const cancel = buttonNamed(del.parent, '취소');
+  assert.equal(cancel.hidden, false);
+  cancel.click();
+  assert.equal(del.textContent, '이 실행 삭제');
+  assert.equal(cancel.hidden, true);
+  del.click();
+  assert.equal(h.handle.runs().length, 1);
+  del.click();
+  assert.equal(h.handle.runs().length, 0);
+});
+
+test('restored P2 offers one-click external lookup next to the warning', async () => {
+  const ls = makeStorage({ [PROMPT_DRAFT_KEY]: JSON.stringify({ source: 'preset:p2', text: 'P2', condition: 'P2' }) });
+  const { q, submit } = await blueOptionsHarness({ ls });
+  const warn = q('hosted-p2-oracle-warn'), enable = q('hosted-p2-oracle-enable');
+  assert.equal(warn.parent.children[warn.parent.children.indexOf(warn) + 1], enable);
+  assert.equal(enable.hidden, false);
+  assert.equal(q('hosted-external-oracle').checked, false);
+  enable.click();
+  assert.ok(enable.hidden && warn.hidden && q('hosted-external-oracle').checked);
+  assert.equal((await submit()).externalOracle, true);
+});
+
+test('a delayed external import cannot clear the next paper’s draft or update its results', async () => {
+  const pending = Promise.withResolvers();
+  let extracts = 0;
+  const h = createHarness({ importModule: { extract(){ extracts++; return pending.promise; } } });
+  await h.handle.ready;
+  h.handle.setMode('external');
+  const q = id => h.host.querySelector('#w8-blue-external-' + id);
+  q('answer').value = JSON.stringify({ findings: FIVE_FINDINGS });
+  q('import').click();
+  for(let i = 0; i < 100 && extracts < 2; i++) await tick(5);
+  assert.equal(extracts, 2);
+  h.setArtifact({ file: makePdfFile(PDF_V2_BYTES), sha256: PDF_V2_SHA });
+  await h.handle.refresh();
+  q('answer').value = 'new draft';
+  pending.resolve({ segments: [] });
+  await tick(0);
+  assert.equal(q('answer').value, 'new draft');
+  assert.equal(q('status').textContent, '');
+  assert.equal(q('error').textContent, '');
+  assert.equal(h.handle.runs().length, 0);
+  assert.equal(h.handle.runs(PDF_V1_SHA).length, 0);
+});

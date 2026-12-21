@@ -548,6 +548,79 @@ function wbRecipe(overrides = {}) {
   return good({paperId: LOCAL_ID, source: 'my-ai', ...overrides});
 }
 
+test('recipe results and a chosen find hit survive republication but never follow a different paper', async () => {
+  const nodes = [], listeners = {};
+  function node(tag) {
+    const n = {
+      tag, children: [], on: {}, hidden: false,
+      set textContent(value) { this.text = value; this.children = []; },
+      setAttribute(key, value) { this[key] = value; },
+      append(...kids) { this.children.push(...kids); },
+      addEventListener(type, fn) { this.on[type] = fn; },
+      remove() {},
+    };
+    nodes.push(n);
+    return n;
+  }
+  node('section').id = 'booth-step-edit';
+  const byId = id => nodes.find(n => n.id === id);
+  const document = {
+    documentElement: {dataset: {w8Workbench: '', boothStep: 'edit'}},
+    getElementById: byId, createElement: node, createTextNode: text => ({text}),
+    addEventListener(type, fn) { listeners[type] = fn; },
+  };
+  const src = {fileHash: 'a'.repeat(64), file: {}, pages: PAGES};
+  const workspace = {getSource: () => src};
+  const {recipe, edits} = load({document, addEventListener() {}, FalsifyPaperWorkspace: workspace});
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const publish = async () => { listeners['falsify:paper-workspace-source'](); await flush(); };
+  const form = nodes.find(n => n.tag === 'form');
+  const hits = nodes.find(n => n.className === 'booth-find-hits');
+  const find = byId('booth-find-1-q'), repl = byId('booth-find-1-r');
+  const card = byId('booth-recipe-result'), fix = byId('booth-recipe-fix');
+  await recipe.apply(wbRecipe({edits: [{find: 'agrees best', replace: 'agrees least'}]}));
+  find.value = 'agrees best';
+  repl.value = 'disagrees';
+  byId('booth-tab-find').on.click();
+  await flush();
+  hits.children[0].on.click();
+  await publish();
+  assert.equal(hits.children[0]['aria-selected'], 'true', 'reindexing creates fresh hit objects');
+  assert.equal(card.hidden, false);
+  assert.equal(fix.hidden, false);
+  assert.ok(fix.children.length > 0);
+
+  src.fileHash = 'b'.repeat(64);
+  src.pages = [{pageIndex: 0, items: [
+    {str: 'Ragas agrees best again.', rect: {x: 0.3, y: 0.6, w: 0.4, h: 0.02}},
+  ]}];
+  await publish();
+  for (const section of [card, fix]) {
+    assert.equal(section.hidden, true);
+    assert.equal(section.children.length, 0);
+  }
+  assert.deepEqual([find.value, repl.value, hits.children.length], ['', '', 0]);
+  find.value = 'agrees best';
+  repl.value = 'disagrees';
+  form.on.submit({preventDefault() {}});
+  await flush();
+  assert.deepEqual(Array.from(edits.list(), e => e.rects[0].y), [0.6], 'same offsets in B must use B coordinates');
+  find.value = 'again';
+  repl.value = 'twice';
+  await publish();
+  hits.children[0].on.click();
+  const pdf = stubPdfDoc(PAGES);
+  workspace.getPdfDoc = () => pdf;
+  listeners['falsify:paper-workspace-pdf']();
+  await flush();
+  assert.equal(hits.children.length, 0);
+  form.on.submit({preventDefault() {}});
+  await flush();
+  assert.equal(edits.list().length, 1, 'a selection missing from the new index is discarded');
+  listeners['falsify:document-clear']();
+  assert.equal(find.value, '');
+});
+
 test('workbench validate lifts the edit count, size and length caps but keeps their new ceilings', () => {
   const {recipe} = loadWorkbench();
   const astral = '\u{1D400}';

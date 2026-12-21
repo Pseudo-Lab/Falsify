@@ -452,13 +452,27 @@
       try { storage?.setItem(CONNECTION_GEN_KEY, String(state.connectionGen)); } catch {}
     }
 
+    function sameSession(gen, token, stamp) {
+      return state.stamp === stamp && state.connectionGen === gen && (!token || state.session?.token === token);
+    }
+
     function syncSharedConnection() {
       const storedGen = readConnectionGen();
       try {
-        if (storedGen !== state.connectionGen || (state.session && storage && !storage.getItem(SESSION_KEY))) {
-          Object.assign(state, { connectionGen: Math.max(state.connectionGen, storedGen), session: null, authBase: '', restored: false });
-          state.stamp++;
+        if (storedGen === state.connectionGen) {
+          if (!state.session || !storage) return;
+          const raw = storage.getItem(SESSION_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (typeof parsed?.session === 'string' && Date.parse(parsed.expiresAt) > Date.now()
+              && (parseBase(parsed.authBase) || base) === (state.authBase || base) && parsed.session !== state.session.token) {
+              state.session = { token: parsed.session, expiresAt: parsed.expiresAt };
+            }
+            return;
+          }
         }
+        Object.assign(state, { connectionGen: Math.max(state.connectionGen, storedGen), session: null, authBase: '', restored: false });
+        state.stamp++;
       } catch {}
     }
 
@@ -591,6 +605,11 @@
       throw w8Error('response', koreanFailure({ code: 'response' }));
     }
 
+    function paperPdf(blob) {
+      if (blob.type.split(';')[0] !== 'application/pdf') throw w8Error('response', 'PDF를 읽을 수 없습니다.');
+      return blob;
+    }
+
     async function api(method, path, { body, auth = false, stamp = state.stamp, base: baseOverride, clearOn401 = true, pdf = false } = {}) {
       const targetBase = parseBase(baseOverride) || base;
       if (!targetBase || !fetcher) throw w8Error('not_configured', koreanFailure({ code: 'not_configured' }));
@@ -598,17 +617,15 @@
       if (!path.startsWith('/v1/w8/')) throw w8Error('invalid_request', '허용되지 않은 원격 주소입니다.');
       const headers = buildHeaders(body, auth);
       if (pdf) headers.accept = 'application/pdf';
+      const sentGen = state.connectionGen, sentToken = auth ? state.session.token : '';
       const { res, text, blob } = await fetchPayload(method, path, headers, body, targetBase, pdf);
       syncSharedConnection();
       const replacement = getHeader(res, SESSION_HEADER);
-      if (replacement && stamp === state.stamp && state.session?.expiresAt) {
+      const same = sameSession(sentGen, sentToken, stamp);
+      if (replacement && same && state.session?.expiresAt) {
         await rememberSession(replacement, state.session.expiresAt, stamp).catch(() => {});
       }
-      if (blob) {
-        if (blob.type.split(';')[0] !== 'application/pdf') throw w8Error('response', 'PDF를 읽을 수 없습니다.');
-        return blob;
-      }
-      return parseApiOutcome(res, text, stamp, clearOn401);
+      return blob ? paperPdf(blob) : parseApiOutcome(res, text, stamp, clearOn401 && same);
     }
 
     // Hosted AI routes for the batch DOE view. Only the configured AI origin and these five routes
@@ -779,8 +796,10 @@
       if (!isConnected()) throw w8Error('auth_required', koreanFailure({ code: 'auth_required' }));
       const stamp = state.stamp;
       const target = state.authBase;
+      const sentGen = state.connectionGen, sentToken = state.session?.token;
       const refreshed = await api('POST', '/v1/w8/auth/refresh', { auth: true, stamp, base: target });
-      if (typeof refreshed.session === 'string' && refreshed.expiresAt) {
+      syncSharedConnection();
+      if (sameSession(sentGen, sentToken, stamp) && typeof refreshed.session === 'string' && refreshed.expiresAt) {
         await rememberSession(refreshed.session, refreshed.expiresAt, stamp, target);
       }
       return { connected: isConnected(), expiresAt: state.session?.expiresAt || null, authBase: target };
@@ -791,21 +810,20 @@
       if (!isConnected()) throw w8Error('auth_required', koreanFailure({ code: 'auth_required' }));
       const syncBase = parseBase(baseOverride) || state.authBase;
       const stamp = state.stamp;
+      const sentGen = state.connectionGen, sentToken = state.session?.token || '';
       const send = clearOn401 => api(method, path, { body, auth: true, stamp, base: syncBase, clearOn401, pdf });
       let result;
       try {
         result = await send(false);
       } catch (err) {
-        if (err?.status !== 401 || stamp !== state.stamp) throw err;
-        try {
+        syncSharedConnection();
+        if (err?.status !== 401 || stamp !== state.stamp || state.connectionGen !== sentGen) throw err;
+        if (!state.session?.token || state.session.token === sentToken) {
           await refreshSession();
           syncSharedConnection();
           if (stamp !== state.stamp) throw err;
-          result = await send(true);
-        } catch (retryErr) {
-          if (stamp === state.stamp && (retryErr?.status === 401 || ['unauthorized', 'session_expired', 'auth_required'].includes(retryErr?.code))) clearCachedSession();
-          throw retryErr;
         }
+        result = await send(true);
       }
       if (stamp !== state.stamp) throw w8Error('auth_cancelled', koreanFailure({ code: 'auth_cancelled' }));
       return result;
@@ -940,8 +958,10 @@
 
     async function refreshOrUpgrade(stamp, autoConnect, forceReconnect, onStatus) {
       try {
+        const sentGen = state.connectionGen, sentToken = state.session?.token;
         const refreshed = await api('POST', '/v1/w8/auth/refresh', { auth: true, stamp });
-        if (typeof refreshed.session === 'string' && refreshed.expiresAt) {
+        syncSharedConnection();
+        if (sameSession(sentGen, sentToken, stamp) && typeof refreshed.session === 'string' && refreshed.expiresAt) {
           await rememberSession(refreshed.session, refreshed.expiresAt, stamp).catch(() => {});
         }
         if (refreshed.hasJiraScope === false) {

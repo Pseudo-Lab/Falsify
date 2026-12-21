@@ -19,10 +19,10 @@
   <link rel="stylesheet" href="booth.css?v=5b2f7ebed98f">
   <link rel="stylesheet" href="booth-recipe.css?v=48521bcbaba1">
   <link rel="stylesheet" href="booth-myai.css?v=393b8d5c8085">
-  <link rel="stylesheet" href="booth-pageedit.css?v=fdea55faf5c0">
-  <link rel="stylesheet" href="blue-paper-reader.css?v=fffe35263b02">
-  <link rel="stylesheet" href="w8-workbench.css?v=3e24cfb2bdb6">
-  <link rel="stylesheet" href="w8-doe.css?v=8a2faa6db56d">
+  <link rel="stylesheet" href="booth-pageedit.css?v=17ceb001edf3">
+  <link rel="stylesheet" href="blue-paper-reader.css?v=33fc21843fb5">
+  <link rel="stylesheet" href="w8-workbench.css?v=c829f788b22a">
+  <link rel="stylesheet" href="w8-doe.css?v=83b1f594ae25">
   <script src="cloud-config.js?v=b1a06cde794c" defer></script>
   <script src="document-import.js?v=0509d11f7d8f" defer></script>
   <script src="document-preview.js?v=726f112654f9" defer></script>
@@ -39,24 +39,24 @@
   <script src="prompt-instructions.js?v=fe385d4afec0" defer></script>
   <script src="booth-edits.js?v=97b9b1d00592" defer></script>
   <script src="w8-search.js?v=21340b8e60bf" defer></script>
-  <script src="booth-recipe.js?v=4d1e0b7af86b" defer></script>
+  <script src="booth-recipe.js?v=fb6281edb38b" defer></script>
   <script src="booth-myai.js?v=e8ca2c261f59" defer></script>
-  <script src="booth-pageedit.js?v=e6b0d3eaece1" defer></script>
+  <script src="booth-pageedit.js?v=f16b59b177b1" defer></script>
   <script src="w8-paper.js?v=f84d6a9e3b2c" defer></script>
   <script src="w8-paper-links.js?v=13322be79fbb" defer></script>
   <script src="w8-matcher.js?v=3e7a507a2959" defer></script>
-  <script src="w8-blue.js?v=ad60b60ce2f6" defer></script>
+  <script src="w8-blue.js?v=1dd77bec9122" defer></script>
   <script src="w8-csv.js?v=cda3b8b6d1fa" defer></script>
   <script src="w8-red-key.js?v=96a958efe858" defer></script>
-  <script src="w8-team.js?v=28cac077081d" defer></script>
+  <script src="w8-team.js?v=c357bce03cab" defer></script>
   <script src="w8-paper-sync.js?v=7ed27ff325a4" defer></script>
   <script src="w8-library.js?v=57b03dbe688f" defer></script>
   <script src="w8-history.js?v=6968b11f02b6" defer></script>
   <script src="w8-grading.js?v=459ce9ddb5a4" defer></script>
   <script src="blue-paper-reader.js?v=fd174467ffc8" defer></script>
-  <script src="w8-doe-core.js?v=d9a86b1425bd" defer></script>
-  <script src="w8-doe-ui.js?v=cb84f0277604" defer></script>
-  <script src="w8-workbench.js?v=5c1fdbeda32e" defer></script>
+  <script src="w8-doe-core.js?v=9b188b5843cd" defer></script>
+  <script src="w8-doe-ui.js?v=b17663f33827" defer></script>
+  <script src="w8-workbench.js?v=acad0a14dee7" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#w8-main">작업 영역으로 건너뛰기</a>
@@ -102,6 +102,7 @@
         <p class="booth-lab">Paper Workbench</p>
         <h1 id="w8-title" tabindex="-1" class="booth-headline hero">AI를 <b>속일 수</b><br>있을까요?</h1>
         <p class="booth-copy">논문의 숫자나 문장을 고쳐 보세요. 내장 BLUE와 내 AI가 어디까지 찾아내는지 비교할 수 있어요.</p>
+        <p class="booth-small">로컬 작업은 이 기기에 남아요. AI 검수(결과 7일 보관), Confluence 연결 동기화, Drive 공유 링크(24시간)를 실행할 때만 해당 서비스로 전송돼요.</p>
       </div>
       <ol class="booth-howto" aria-label="실험 순서">
         <li><em>01</em><span><b>논문 고르기</b><span>내 PDF, arXiv 논문, 예제 중에서 골라요.</span></span></li>
@@ -179,7 +180,7 @@
           <span class="stub"><span class="n">1</span><span class="u">쪽</span><span class="go">체험 →</span></span>
         </button>
         <button type="button" id="w8-doe-open" class="booth-tk booth-tk-h">
-          <span class="main"><span class="booth-lab">여러 조건 비교</span><span class="title">배치 DOE 실험</span><span class="hint">여러 논문 × 모델 × 프롬프트 × 옵션을 한 번에 실행하고 공개 정답지로 비교해요.</span></span>
+          <span class="main"><span class="booth-lab">여러 조건 비교</span><span class="title">배치 DOE 실험</span><span class="hint">여러 논문 × 모델 × 프롬프트 × 옵션을 한 번에 실행해요. Confluence에 연결하면 공개 정답지로 자동 채점해요.</span></span>
           <span class="stub" aria-hidden="true"><span class="go">열기 →</span></span>
         </button>
       </div>
@@ -194,13 +195,14 @@
     <button id="w8-choose" type="button" class="booth-back">← 논문 고르기</button>
     <div class="w8-filebar">
       <h2 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h2>
+      <span id="w8-preview-status" class="booth-small" role="status" aria-live="polite" hidden></span>
       <button type="button" class="booth-btn slim" id="w8-download">PDF 다운로드</button>
       <button type="button" class="booth-btn line slim" id="w8-red-key-export" hidden>RED 정답지 CSV 다운로드</button>
     </div>
     <div id="w8-paper-credit" hidden></div>
     <details id="w8-archive">
       <summary>PDF 저장과 공유 링크</summary>
-      <p class="booth-small">공유 링크를 만들면 원문과 수정본이 Drive에 올라가고, AI용 링크로 24시간 동안 열 수 있어요.</p>
+      <p class="booth-small">공유 링크를 만들면 원문과 수정본이 팀 Drive에 올라가고, AI용 링크로 24시간 동안 열 수 있어요.</p>
       <p id="w8-archive-status" class="booth-small" role="status"></p>
       <a id="w8-source-link" target="_blank" rel="noopener noreferrer" hidden>원문 PDF</a>
       <a id="w8-revision-link" target="_blank" rel="noopener noreferrer" hidden>수정본 PDF</a>

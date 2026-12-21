@@ -255,6 +255,59 @@ def sqlite_timeout():
 
 
 class StoreContentionTests(BaseRuntimeTest):
+    def test_blob_writes_and_post_commit_collection_share_writer_lock(self):
+        store = Store(self.state_dir)
+        write, collect = store._write_blob, store._collect_blobs
+
+        def write_locked(raw):
+            self.assertTrue(store._write_lock.locked())
+            return write(raw)
+
+        def collect_committed(conn):
+            self.assertTrue(store._write_lock.locked())
+            self.assertFalse(conn.in_transaction)
+            with self.assertRaises(StoreNotFound):
+                store.get_job(OWNER, 'job')
+            collect(conn)
+
+        with patch.object(store, '_write_blob', side_effect=write_locked) as writes:
+            upload, _ = store.put_upload(OWNER, 'paper', 'text/plain', b'paper')
+            store.create_job(owner_id=OWNER, job_id='job', idempotency_key='key', request_hash='hash',
+                             role='blue', model=MODEL, effort='high', provider='test', progress={},
+                             upload_id=upload['id'])
+            store.transition(OWNER, 'job', ('queued',), 'running')
+            store.add_artifact(OWNER, 'job', 'notes', 'text/plain', b'notes')
+            self.assertTrue(store.complete_job(OWNER, 'job', result={}, result_bytes=b'{}', usage=None))
+            self.assertEqual(writes.call_count, 3)
+        with patch.object(store, '_collect_blobs', side_effect=collect_committed) as gc:
+            self.assertEqual(store.prune_jobs(retention_seconds=1, now=time.time() + 60), 1)
+            gc.assert_called_once()
+        self.assertEqual(list(store.blob_dir.glob('*/*')), [])
+
+    def test_commit_failure_preserves_upload_and_skips_collection(self):
+        store = Store(self.state_dir)
+        upload, _ = store.put_upload(OWNER, 'paper', 'text/plain', b'paper')
+        with store._write() as db:
+            db.execute('CREATE TABLE pinned (id TEXT REFERENCES uploads(id) DEFERRABLE INITIALLY DEFERRED)')
+            db.execute('INSERT INTO pinned VALUES (?)', (upload['id'],))
+        with patch.object(store, '_collect_blobs', wraps=store._collect_blobs) as gc:
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.prune_jobs(retention_seconds=1, now=time.time() + 60)
+            gc.assert_not_called()
+        self.assertEqual(store.read_upload_bytes(OWNER, upload['id']), (upload, b'paper'))
+
+    def test_create_job_checks_upload_owner_only_for_new_jobs(self):
+        store = Store(self.state_dir)
+        other, _ = store.put_upload(OTHER, 'paper', 'text/plain', b'paper')
+        args = dict(owner_id=OWNER, job_id='job', idempotency_key='key', request_hash='hash',
+                    role='blue', model=MODEL, effort='high', provider='test', progress={})
+        for upload_id in ('expired', other['id']):
+            with self.assertRaises(StoreNotFound):
+                store.create_job(**args, upload_id=upload_id)
+        job, created = store.create_job(**args, upload_id=None)
+        self.assertTrue(created)
+        self.assertEqual(store.create_job(**args, upload_id='expired'), (job, False))
+
     def test_parallel_writers_serialize_before_connect_and_readers_see_commits(self):
         store = Store(self.state_dir)
         with store._write() as db:
@@ -985,6 +1038,22 @@ class HttpTests(BaseRuntimeTest):
             return response.status, dict(response.getheaders()), data
         finally:
             connection.close()
+
+    def test_upload_pruned_between_lookup_and_job_insert_returns_missing_signal(self):
+        service = self.service(FakeRunner())
+        _, port = self._serve(service)
+        body = self.body(self.upload(service))
+        create = service.store.create_job
+
+        def prune_then_create(**kwargs):
+            service.store.prune_jobs(retention_seconds=1, now=time.time() + 60)
+            return create(**kwargs)
+
+        with patch.object(service.store, 'create_job', prune_then_create):
+            status, headers, data = self._request(port, 'POST', '/internal/v1/jobs',
+                                                  body=json.dumps(body), content_type='application/json')
+        self.assertEqual((status, json.loads(data)['error']['code']), (404, 'not_found'))
+        self.assertEqual(headers['X-Falsify-Upload-Missing'], '1')
 
     def test_keep_alive_ends_after_missing_upload(self):
         _, port = self._serve(self.service(FakeRunner()))

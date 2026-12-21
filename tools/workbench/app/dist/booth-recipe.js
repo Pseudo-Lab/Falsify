@@ -959,8 +959,9 @@
     function field(input, label){
       return el('label',{className:'booth-field',for:input.id},el('span',{className:'booth-klab',textContent:label}),input);
     }
+    const sameHit=(a,b)=>!!a&&!!b&&a.pageIndex===b.pageIndex&&a.start===b.start&&a.end===b.end;
     function hitButton(item, chosen, pick){
-      const selected=!!chosen&&chosen.pageIndex===item.pageIndex&&chosen.start===item.start&&chosen.end===item.end;
+      const selected=sameHit(chosen,item);
       const button=el('button',{type:'button',className:'booth-find-hit'+(selected?' on':''),role:'option','aria-selected':String(selected)},
         el('span',{className:'pg',textContent:(item.pageIndex+1)+'쪽'}),
         el('span',{className:'snip',translate:'no'},item.snippet.lead,el('mark',{textContent:item.snippet.hit}),item.snippet.tail));
@@ -995,9 +996,21 @@
         more.hidden=!state.list.more;
         say(more,state.list.more?state.list.more+'곳 더 있어요. 더 길게 적으면 줄어들어요.':'');
       }
+      function reset(){
+        root.clearTimeout(state.timer);
+        find.value='';
+        repl.value='';
+        state.chosen=null;
+        state.armed=false;
+        state.notFound=false;
+        state.list={total:0,more:0,items:[]};
+        tell('');
+        paint();
+      }
       function render(typed){
         const query=find.value;
         state.list=query.trim()?searchHits(indexedPages(),query,currentPageIndex(),HIT_LIMIT):{total:0,more:0,items:[]};
+        if(state.chosen&&!state.list.items.some(item=>sameHit(state.chosen,item))) state.chosen=null;
         if(typed===true){
           state.notFound=!!(query.trim()&&!state.list.total);
           say(status,state.notFound?REASON_TEXT.not_found:'');
@@ -1014,12 +1027,7 @@
         const ws=workspace();
         if(ws&&typeof ws.showPage==='function'){try{ws.showPage(result.pageIndex+1,{scroll:false});}catch{}}
         if(typeof o.onDone==='function'){o.onDone(result);return;}
-        find.value='';
-        repl.value='';
-        state.chosen=null;
-        state.armed=false;
-        tell('');
-        render();
+        reset();
         say(status,'바꿨어요 · '+(result.pageIndex+1)+'쪽');
       }
       function pick(item){
@@ -1061,7 +1069,7 @@
       }
       form.addEventListener('submit',event=>{event.preventDefault();void submit();});
       if(find.value) root.setTimeout(()=>{void ensureIndex().then(()=>render());},0);
-      return {form,render,hasQuery:()=>!!find.value.trim()};
+      return {form,render,reset,hasQuery:()=>!!find.value.trim()};
     }
 
     const main=findForm({});
@@ -1394,8 +1402,21 @@
       aiMarks.clear();
     }
     listeners.add((kind,entry)=>{if(kind==='applied') renderResult(entry);});
-    doc.addEventListener('falsify:document-clear',()=>{clearIndex();clearPdfCache();resetResult();});
-    doc.addEventListener('falsify:paper-workspace-source',()=>{if(fallbackPagesFromSource(source()).length) syncIndex();});
+    let lastSourceHash=(source()||{}).fileHash||'';
+    function resetSource(hash){
+      lastSourceHash=hash;
+      lastRecipe=null;
+      clearIndex();
+      clearPdfCache();
+      resetResult();
+      main.reset();
+    }
+    doc.addEventListener('falsify:document-clear',()=>resetSource(''));
+    doc.addEventListener('falsify:paper-workspace-source',()=>{
+      const hash=(source()||{}).fileHash||'';
+      if(hash!==lastSourceHash) resetSource(hash);
+      if(fallbackPagesFromSource(source()).length) syncIndex();
+    });
     doc.addEventListener('falsify:paper-workspace-pdf',syncIndex);
     root.addEventListener('resize',placeFind);
     placeFind();

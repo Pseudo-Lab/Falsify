@@ -186,6 +186,12 @@ export async function gradeRuntime(env, { ownerId, answerKey, findings, timeoutM
     body: JSON.stringify({ answerKey, findings }),
     timeoutMs,
   });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    if (['auth_required', 'permission_denied'].includes(body?.error?.code)) {
+      throw new AiError(503, 'grade_auth_unavailable');
+    }
+  }
   const { model, items, excludedMatches } = await readRuntimeJson(response);
   if (typeof model !== 'string' || !Array.isArray(items) || !Array.isArray(excludedMatches)) aiFail(503, 'ai_unavailable');
   return { model, items, excludedMatches };
