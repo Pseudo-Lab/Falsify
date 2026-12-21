@@ -134,12 +134,14 @@
       presets: pick('prompts', 'FalsifyPromptInstructions')?.PRESETS?.blue || [],
       config: pick('config', 'FalsifyCloudConfig') || {},
       storage: pick('storage', 'localStorage'), cryptoApi: pick('crypto', 'crypto'),
+      paperSync: pick('paperSync', 'FalsifyW8PaperSync'),
     };
   }
 
   function mount(host, options = {}) {
-    const { doc, team, core, blue, csv, grading, presets, config, storage, cryptoApi } = resolveDeps(host, options);
-    const reconnect = options.reconnect || (() => team.connect({ paperLibrary: true }).then(refreshTeam));
+    const { doc, team, core, blue, csv, grading, presets, config, storage, cryptoApi, paperSync } = resolveDeps(host, options);
+    const authBase = paperSync?.resolveAuthBase ? paperSync.resolveAuthBase(doc, config.apiBase) : (config.apiBase || '');
+    const reconnect = options.reconnect || (() => team.connect({ ...(authBase ? { base: authBase } : {}), paperLibrary: true }).then(refreshTeam));
     const aiBase = config.hostedAi?.apiBase || '';
     const presetText = tier => presets.find(p => p.tier === tier)?.prompt || '';
     const st = {

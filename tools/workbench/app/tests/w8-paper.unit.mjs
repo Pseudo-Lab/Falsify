@@ -181,7 +181,7 @@ function createFakeEnv(opts = {}) {
     getPageCount: () => wsPages,
     getPageIndex: () => wsPageIndex,
     getEditSnapshot: () => (opts.wsSnapshot ? opts.wsSnapshot() : null),
-    getCurrentOutput: () => null,
+    getCurrentOutput: () => (opts.currentOutput ? opts.currentOutput() : null),
     showPage(n) {
       if (!wsSource || n < 1 || n > wsPages) return false;
       wsPageIndex = n - 1;
@@ -1042,4 +1042,57 @@ test('warm(kind) starts browser-pdf, the blind clean copy, and paragraph-pdf onl
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(blind.calls, 2, 'cached clean copy is not prepared again');
   env.adapter.dispose();
+});
+
+// Workspace (Change Draft) edits export through paragraph-pdf or browser-pdf prepare(); both carry a verification.
+const wsParaEdit = {id: 'w1', segmentId: 'paragraph:1', pageIndex: 0, before: 'stays', after: 'is', enabled: true};
+const wsLineEdit = {id: 'w2', segmentId: 'line:1', pageIndex: 0, before: 'stays', after: 'is', enabled: true};
+function verifiedBrowserPdf(verification) {
+  const prepares = [];
+  return {prepares, warm: async () => true, async prepare(req) {
+    const bytes = new Uint8Array(await req.file.arrayBuffer());
+    prepares.push(req.edits);
+    return {file: new File([appendTag(bytes, 'browser')], 'out.pdf'), verification};
+  }};
+}
+const wsEnvWith = (engines, edit, opts = {}) => routedEnv(engines, [], {wsSnapshot: () => ({revision: 1, edits: [edit]}), ...opts});
+
+test('a workspace output cached with a failed verification is ignored and the edits are exported again', async () => {
+  const cachedBytes = appendTag(makeSyntheticPdf({pages: 1}), 'cached');
+  for (const [verification, reused] of [[{status: 'applied'}, true], [{status: 'failed'}, false]]) {
+    const engines = routingEngines();
+    let env = null;
+    const currentOutput = () => ({file: new File([cachedBytes], 'cached.pdf'), sha256: sha256(cachedBytes), revision: env.adapter.state().revision, verification});
+    env = await wsEnvWith(engines, wsParaEdit, {currentOutput});
+    const art = await env.adapter.artifact();
+    assert.equal(engines.prepares.length, reused ? 0 : 1, JSON.stringify(verification));
+    assert.equal(art.sha256 === sha256(cachedBytes), reused, JSON.stringify(verification));
+    env.adapter.dispose();
+  }
+});
+
+test('workspace export rejects a failed verification: edit_reflow_failed via paragraph-pdf, edit_verify_failed via browser-pdf', async () => {
+  const para = await wsEnvWith(routingEngines({verification: {status: 'failed'}}), wsParaEdit);
+  await assert.rejects(para.adapter.artifact(), err => err.code === 'edit_reflow_failed');
+  para.adapter.dispose();
+  const browserPdf = verifiedBrowserPdf({status: 'failed'});
+  const line = await wsEnvWith({browserPdf, paragraphPdf: routingEngines().paragraphPdf}, wsLineEdit);
+  await assert.rejects(line.adapter.artifact(), err => err.code === 'edit_verify_failed' && err.message === 'PDF 수정 검증에 실패했습니다. 수정 위치를 확인하세요.');
+  assert.equal(browserPdf.prepares.length, 1);
+  line.adapter.dispose();
+});
+
+test('workspace export passes applied, warning-only and unverified-citation-link-only results under a p17 spec key', async () => {
+  const link = {code: 'paragraph_link_unverified', status: 'failed'};
+  const passing = [undefined, {status: 'applied'}, {status: 'warning', warnings: [{code: 'tight_fit'}]}, {status: 'failed', checks: [link]}];
+  for (const verification of passing) {
+    for (const [engines, edit] of [[routingEngines({verification}), wsParaEdit], [{browserPdf: verifiedBrowserPdf(verification)}, wsLineEdit]]) {
+      const env = await wsEnvWith(engines, edit);
+      const art = await env.adapter.artifact();
+      assert.equal(art.editCount, 1, JSON.stringify(verification));
+      const [key] = artifactKeys(env);
+      assert.equal(JSON.parse(env.blobMap.get(key).specKey).v, 'p17');
+      env.adapter.dispose();
+    }
+  }
 });

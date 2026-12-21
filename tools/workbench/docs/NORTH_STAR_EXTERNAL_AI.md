@@ -727,3 +727,12 @@ PDF는 원래 페이지 위에서 데이터 획만 지우고 직선 경로와 �
 - `w12-a1`: 변경 토큰 근거 매칭, 다른 페이지 모순, 결합 골드, 분할 지적. 실전 `fn` 6 → 0.
 
 미해결: 변조기의 읽기 순서 누출(`readingOrderOk: false`)은 `w12-r2` 조사 보고서(`coordination/wave12-plan-20261116/W12-R2-report.md`)까지만 진행했다. 실전 BLUE 재현율 10/10은 이 누출이 있는 변조본에서 나온 값이다.
+
+## 2026-12-21 Phase 7–17 통합 및 alpha.102 배포
+
+2026-12-11 `alpha.101` 이후 Phase 7–17 변경을 통합해 `0.2.0-alpha.102`로 패키징했다.
+
+- **BLUE v8.1 · Batch DOE · OCI CLI 브로커 (Phase 7–11, 14)**: 2단계/시각/오라클 옵션과 실행별 채점, 대량 DOE 실행·통계 뷰(`w8-doe-core`/`w8-doe-ui`) 및 세션 캐시, 격리 OCI CLI 브로커(`claude-fable-5-2`, `claude-opus-5-5`, `gpt-6.3-astra`, `gemini-4-neon`, 모델별 effort)를 구축했다.
+- **코드 정리 및 UX 성능 최적화 (Phase 12–13, 16)**: 폐기 이벤트 부스·보조 페이지·구 백엔드를 정리하고, `paragraph-pdf` 유휴 워커·2슬롯 `editcore.wasm` 풀·4종 LRU 캐시·`previewArtifact`·팝오버 워밍·Apply 0ms 디바운스를 반영했다.
+- **PDF 편집 품질 고도화 및 워크벤치 안정화 (Phase 15, 17)**: 합자·`/Differences`·어간 균일화·실시간 WYSIWYG 미리보기, 연속 멀티-쇼 라인 체인 재분배 및 redaction 인용 `/Link` 복구·동반 이동, 임베디드 `Type0`/`CIDFont`(`/Identity-H`, `usedCids`+32×32 잉크 프로브) 원본 폰트 인라인 재작성, DOE `resolveAuthBase`·워크스페이스 내보내기 검증(`v: 'p17'`)·`blind-pdf` 캐시 해시·DOE 단위 테스트 플레이크 제거를 완료했다.
+- **미해결 유지**: Python CLI 변조기의 읽기 순서 누출(`readingOrderOk: false`, `w12-r2`)은 브라우저 워크벤치와 별도 범위로 남겨 둔다.

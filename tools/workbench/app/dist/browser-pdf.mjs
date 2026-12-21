@@ -450,6 +450,84 @@ function parseSimpleToUnicode(cmapText) {
   for (const b of conflicts) byteToUnicode.delete(b);
   return { byteToUnicode, unicodeToByte };
 }
+var UNSUPPORTED = -2;
+function decodeUtf16Target(hex) {
+  if (hex.length < 4 || hex.length % 4) return UNSUPPORTED;
+  const units = hex.match(/.{4}/g).map((h) => parseInt(h, 16));
+  let text = "";
+  for (let i = 0; i < units.length; i++) {
+    const pair = units[i] >= 55296 && units[i] <= 56319 && units[i + 1] >= 56320 && units[i + 1] <= 57343;
+    if (!pair && units[i] >= 55296 && units[i] <= 57343) return null;
+    text += pair ? String.fromCharCode(units[i], units[++i]) : String.fromCharCode(units[i]);
+  }
+  if (units.length === 1) return units[0];
+  return LIGATURES.find(([seq]) => seq === text)?.[1] ?? UNSUPPORTED;
+}
+function offsetTarget(hex, k) {
+  if (hex.length < 4 || hex.length % 4) return UNSUPPORTED;
+  const last = parseInt(hex.slice(-4), 16) + k;
+  return last > 65535 ? null : decodeUtf16Target(hex.slice(0, -4) + last.toString(16).padStart(4, "0"));
+}
+var code4 = (tok) => /^<[\da-fA-F]{4}>$/.test(tok || "") ? parseInt(tok.slice(1, -1), 16) : null;
+function parseBfRanges(tokens, put) {
+  for (let i = 0; i < tokens.length; ) {
+    const lo = code4(tokens[i]);
+    const hi = code4(tokens[i + 1]);
+    if (lo === null || hi === null || lo > hi) return false;
+    if (tokens[i + 2] === "[") {
+      const end = tokens.indexOf("]", i + 3);
+      const targets = end < 0 ? [] : tokens.slice(i + 3, end);
+      if (targets.length !== hi - lo + 1) return false;
+      for (let k = 0; k < targets.length; k++) if (!put(lo + k, decodeUtf16Target(targets[k].slice(1, -1)))) return false;
+      i = end + 1;
+      continue;
+    }
+    const dst = tokens[i + 2];
+    if (lo >> 8 !== hi >> 8 || !dst || dst[0] !== "<") return false;
+    for (let k = 0; k <= hi - lo; k++) if (!put(lo + k, offsetTarget(dst.slice(1, -1), k))) return false;
+    i += 3;
+  }
+  return true;
+}
+function parseBfChars(tokens, put) {
+  if (tokens.length % 2) return false;
+  for (let i = 0; i < tokens.length; i += 2) {
+    const code = code4(tokens[i]);
+    if (code === null || tokens[i + 1][0] !== "<" || !put(code, decodeUtf16Target(tokens[i + 1].slice(1, -1)))) return false;
+  }
+  return true;
+}
+function parseCodespace2Byte(cmapText) {
+  const ranges = [];
+  for (const section of cmapText.matchAll(/begincodespacerange([\s\S]*?)endcodespacerange/g)) {
+    for (const m of section[1].matchAll(/<([\da-fA-F]*)>\s*<([\da-fA-F]*)>/g)) {
+      if (m[1].length !== 4 || m[2].length !== 4 || parseInt(m[1], 16) > parseInt(m[2], 16)) return null;
+      ranges.push([parseInt(m[1], 16), parseInt(m[2], 16)]);
+    }
+  }
+  return ranges.length ? ranges : null;
+}
+function parseToUnicode2Byte(cmapText) {
+  if (!cmapText || /\b(?:usecmap|begincidchar|begincidrange|beginnotdefchar|beginnotdefrange)\b/.test(cmapText)) return null;
+  const space = parseCodespace2Byte(cmapText);
+  if (!space) return null;
+  const codeToCp = /* @__PURE__ */ new Map();
+  const conflicts = /* @__PURE__ */ new Set();
+  const put = (code, cp) => {
+    if (cp === null) return false;
+    if (code === 0 || !space.some(([lo, hi]) => code >= lo && code <= hi)) return true;
+    if (codeToCp.has(code) && codeToCp.get(code) !== cp) conflicts.add(code);
+    codeToCp.set(code, cp);
+    return true;
+  };
+  const tokensOf = (body) => body.match(/<[\da-fA-F]*>|\[|\]/g) || [];
+  for (const m of cmapText.matchAll(/beginbfchar\b([\s\S]*?)endbfchar/g)) if (!parseBfChars(tokensOf(m[1]), put)) return null;
+  for (const m of cmapText.matchAll(/beginbfrange\b([\s\S]*?)endbfrange/g)) if (!parseBfRanges(tokensOf(m[1]), put)) return null;
+  for (const code of conflicts) codeToCp.delete(code);
+  const cpToCode = /* @__PURE__ */ new Map();
+  for (const [code, cp] of codeToCp) if (cp !== UNSUPPORTED) cpToCode.set(cp, cpToCode.has(cp) ? -1 : code);
+  return { codeToCp, cpToCode };
+}
 function seedAsciiGlyphs(byteToGlyph, encodingName) {
   for (let b = 33; b <= 126; b++) byteToGlyph.set(b, DIGIT_NAMES[b - 48] || ASCII_PUNCT_NAMES[b] || String.fromCharCode(b));
   if (encodingName === "StandardEncoding") byteToGlyph.set(39, "quoteright").set(96, "quoteleft");
@@ -516,30 +594,138 @@ function readWidths(fontObj) {
   }
   return { firstChar: firstObj.asNumber(), widths };
 }
-function findUniquePageFont(page, sourceFontName) {
+function nameOf(obj, key2) {
+  const value = safeResolve(obj.get(key2));
+  return value && value.isName() ? String(value.asName() || "") : "";
+}
+function descendantFont(fontObj) {
+  const desc = safeResolve(fontObj.get("DescendantFonts"));
+  return desc && desc.isArray() && desc.length === 1 ? safeResolve(desc.get(0)) : null;
+}
+function fontNameMatches(item, sourceFontName) {
+  if (nameOf(item, "BaseFont") === sourceFontName) return true;
+  const desc = nameOf(item, "Subtype") === "Type0" ? descendantFont(item) : null;
+  return !!desc && nameOf(desc, "BaseFont") === sourceFontName;
+}
+function matchType0Font(fontObj) {
+  const descFont = nameOf(fontObj, "Encoding") === "Identity-H" ? descendantFont(fontObj) : null;
+  const descSubtype = descFont ? nameOf(descFont, "Subtype") : "";
+  return descSubtype === "CIDFontType2" || descSubtype === "CIDFontType0" ? { descFont, descSubtype } : null;
+}
+function findUniquePageFont(page, sourceFontName, expectedResName = null) {
   const resources = safeResolve(page.getObject().getInheritable("Resources"));
-  if (!resources) return null;
-  const resolved = safeResolve(resources.get("Font"));
+  const resolved = resources ? safeResolve(resources.get("Font")) : null;
   if (!resolved) return null;
   const matches = [];
   resolved.forEach((value, key2) => {
     const item = safeResolve(value);
-    if (!item || !item.isDictionary()) return;
-    const subRef = item.get("Subtype");
-    const subtype = subRef && !subRef.isNull() ? String(subRef.asName() || "") : "";
-    if (subtype !== "Type1" && subtype !== "TrueType") return;
-    const baseRef = item.get("BaseFont");
-    const base = baseRef && !baseRef.isNull() ? String(baseRef.asName() || "") : "";
-    if (base !== sourceFontName) return;
-    const indirect = value.isIndirect() ? value.asIndirect() : null;
-    matches.push({ resName: String(key2), fontObj: item, indirect });
+    if (!item || !item.isDictionary() || !fontNameMatches(item, sourceFontName)) return;
+    matches.push({ resName: String(key2), fontObj: item, fontRef: value, indirect: value.isIndirect() ? value.asIndirect() : null });
   });
   if (!matches.length) return null;
-  if (matches.length > 1) {
-    const firstIndirect = matches[0].indirect;
-    if (firstIndirect === null || matches.some((m) => m.indirect !== firstIndirect)) return null;
+  if (matches.length > 1 && (matches[0].indirect === null || matches.some((m) => m.indirect !== matches[0].indirect))) return null;
+  const match = matches.find((m) => m.resName === expectedResName) || matches[0];
+  const subtype = nameOf(match.fontObj, "Subtype");
+  if (subtype === "Type1" || subtype === "TrueType") return match;
+  const type0 = subtype === "Type0" ? matchType0Font(match.fontObj) : null;
+  return type0 ? { ...match, ...type0 } : null;
+}
+var numberOf = (obj) => {
+  const value = safeResolve(obj);
+  return value && value.isNumber() ? value.asNumber() : null;
+};
+function readWEntry(w, i, map, ranges) {
+  const c = numberOf(w.get(i));
+  const next = i + 1 < w.length ? safeResolve(w.get(i + 1)) : null;
+  if (c === null || !next) return -1;
+  if (!next.isArray()) {
+    const c2 = numberOf(next);
+    const width = i + 2 < w.length ? numberOf(w.get(i + 2)) : null;
+    if (c2 === null || width === null || c2 < c) return -1;
+    ranges.push([c, c2, width]);
+    return i + 3;
   }
-  return matches[0];
+  for (let k = 0; k < next.length; k++) {
+    const width = numberOf(next.get(k));
+    if (width === null) return -1;
+    map.set(c + k, width);
+  }
+  return i + 2;
+}
+function readCidWidths(descFont) {
+  const dw = descFont.get("DW");
+  const defaultWidth = dw.isNull() ? 1e3 : numberOf(dw);
+  const w = safeResolve(descFont.get("W"));
+  if (defaultWidth === null || w && !w.isArray()) return null;
+  const map = /* @__PURE__ */ new Map();
+  const ranges = [];
+  for (let i = 0; w && i < w.length; ) {
+    i = readWEntry(w, i, map, ranges);
+    if (i < 0) return null;
+  }
+  return { map, ranges, defaultWidth };
+}
+function widthForCid(widthsInfo, cid, fontSize) {
+  const rawW = widthsInfo.map.get(cid) ?? widthsInfo.ranges.find(([lo, hi]) => cid >= lo && cid <= hi)?.[2] ?? widthsInfo.defaultWidth;
+  return rawW > 0 ? rawW / 1e3 * fontSize : NaN;
+}
+function cidToGid(descFont, descSubtype) {
+  if (descSubtype === "CIDFontType0") return (cid) => cid;
+  const raw = descFont.get("CIDToGIDMap");
+  if (raw.isNull() || raw.isName() && raw.asName() === "Identity") return (cid) => cid;
+  if (!raw.isStream()) return null;
+  const bytes = readStreamBytes(raw);
+  return (cid) => cid * 2 + 1 < bytes.length ? bytes[cid * 2] << 8 | bytes[cid * 2 + 1] : 0;
+}
+function inkProbe(mupdf2, scratch, cid) {
+  const hex = cid.toString(16).padStart(4, "0");
+  const pageObj = scratch.doc.addPage([0, 0, 32, 32], 0, scratch.resources, `1 g 0 0 32 32 re f 0 g BT /F 16 Tf 4 8 Td <${hex}> Tj ET`);
+  scratch.doc.insertPage(-1, pageObj);
+  let page = null;
+  let pix = null;
+  try {
+    page = scratch.doc.loadPage(scratch.doc.countPages() - 1);
+    pix = page.toPixmap(mupdf2.Matrix.identity, mupdf2.ColorSpace.DeviceGray, false);
+    return pix.getPixels().some((v) => v < 250);
+  } finally {
+    try {
+      pix?.destroy();
+    } catch {
+    }
+    try {
+      page?.destroy();
+    } catch {
+    }
+  }
+}
+function type0GlyphChecker(mupdf2, fontRef, descFont, descSubtype, usedCids) {
+  const fd = safeResolve(descFont.get("FontDescriptor"));
+  const embedded = fd && (fd.get("FontFile2").isStream() || fd.get("FontFile3").isStream());
+  const gidOf = embedded ? cidToGid(descFont, descSubtype) : null;
+  if (!gidOf) return null;
+  let scratch = null;
+  const seen = /* @__PURE__ */ new Map();
+  const probe = (cid) => {
+    if (!scratch) {
+      const doc = new mupdf2.PDFDocument();
+      scratch = { doc, resources: { Font: { F: doc.graftObject(fontRef) } } };
+    }
+    return inkProbe(mupdf2, scratch, cid);
+  };
+  return {
+    has(cid, cp) {
+      if (cid <= 0 || gidOf(cid) === 0) return false;
+      if (cp === 32 || usedCids?.has(cid)) return true;
+      if (!seen.has(cid)) seen.set(cid, probe(cid));
+      return seen.get(cid);
+    },
+    destroy() {
+      try {
+        scratch?.doc.destroy();
+      } catch {
+      }
+    }
+  };
 }
 function findEmbeddedStream(fontDescriptor) {
   if (!fontDescriptor || fontDescriptor.isNull()) return null;
@@ -595,6 +781,9 @@ function buildCodePointMap(toUnicode, encoding) {
   for (const [b, cp] of byteToCp) cpToByte.set(cp, cpToByte.has(cp) ? -1 : b);
   return cpToByte;
 }
+function encodePdfHex(bytes) {
+  return "<" + bytes.map((b) => b.toString(16).padStart(2, "0")).join("") + ">";
+}
 function encodePdfBytes(bytes) {
   const asciiSafe = bytes.every((b) => b >= 32 && b <= 126);
   if (asciiSafe) {
@@ -605,7 +794,7 @@ function encodePdfBytes(bytes) {
     }
     return out + ")";
   }
-  return "<" + bytes.map((b) => b.toString(16).padStart(2, "0")).join("") + ">";
+  return encodePdfHex(bytes);
 }
 function loadFontToUnicode(fontObj) {
   const tuRef = fontObj.get("ToUnicode");
@@ -630,35 +819,60 @@ function makeByteResolver(cpToByte, encoding, charSet, widthsInfo, glyphs) {
     return glyphs.has(cp) ? b : null;
   };
 }
-function encodeRun(run, byteFor) {
+function encodeRun(run, codeFor) {
   const bytes = [];
   for (let i = 0; i < run.length; ) {
-    const lig = LIGATURES.find(([seq, cp2]) => run.startsWith(seq, i) && byteFor(cp2) !== null);
+    const lig = LIGATURES.find(([seq, cp2]) => run.startsWith(seq, i) && codeFor(cp2) !== null);
     const cp = lig ? lig[1] : run.codePointAt(i);
-    const b = lig ? byteFor(cp) : byteFor(cp) ?? byteFor(ALT_CODEPOINT[cp]);
+    const b = lig ? codeFor(cp) : codeFor(cp) ?? codeFor(ALT_CODEPOINT[cp]);
     if (b === null) return null;
     bytes.push(b);
     i += lig ? lig[0].length : String.fromCodePoint(cp).length;
   }
   return bytes;
 }
-function encodeText(text, byteFor, widthsInfo, fontSize) {
+function encodeText(text, codec) {
   const plain = text.replace(/[\ufb00-\ufb04]/g, (ch) => LIGATURE_TEXT[ch]).replace(/\s+/g, " ").trim();
-  const runs = byteFor(32) !== null ? [plain] : plain.split(" ");
+  const runs = codec.codeFor(32) !== null ? [plain] : plain.split(" ");
   const words = [];
   for (const run of runs) {
-    const bytes = run ? encodeRun(run, byteFor) : null;
-    if (!bytes) return null;
-    const width = widthsInfo ? bytes.reduce((sum, b) => sum + widthForByte(widthsInfo, b, fontSize), 0) : null;
-    words.push({ bytes, pdfLiteral: encodePdfBytes(bytes), width });
+    const codes = run ? encodeRun(run, codec.codeFor) : null;
+    if (!codes) return null;
+    const bytes = codec.codeBytes === 2 ? codes.flatMap((c) => [c >> 8, c & 255]) : codes;
+    const width = codec.width ? codes.reduce((sum, c) => sum + codec.width(c), 0) : null;
+    words.push({ bytes, pdfLiteral: codec.codeBytes === 2 ? encodePdfHex(bytes) : encodePdfBytes(bytes), width });
   }
   return words;
 }
-function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf2) {
+function sourceResult(match, sourceFontName, words, codeBytes) {
+  if (!words) return null;
+  const width = words.every((w) => w.width !== null) ? words.reduce((sum, w) => sum + w.width, 0) : null;
+  const single = words.length === 1 ? words[0] : { bytes: null, pdfLiteral: null };
+  return { resName: match.resName, baseFont: sourceFontName, words, ...single, width, codeBytes, fontRef: match.fontRef };
+}
+function resolveType0Encoding(match, sourceFontName, text, fontSize, mupdf2, usedCids) {
+  const tuRef = match.fontObj.get("ToUnicode");
+  const map = tuRef.isStream() ? parseToUnicode2Byte(new TextDecoder("latin1").decode(readStreamBytes(tuRef))) : null;
+  const widthsInfo = map ? readCidWidths(match.descFont) : null;
+  const glyphs = widthsInfo ? type0GlyphChecker(mupdf2, match.fontRef, match.descFont, match.descSubtype, usedCids) : null;
+  if (!glyphs) return null;
+  try {
+    const codeFor = (cp) => {
+      const cid = map.cpToCode.get(cp);
+      return cid > 0 && Number.isFinite(widthForCid(widthsInfo, cid, 1)) && glyphs.has(cid, cp) ? cid : null;
+    };
+    const words = encodeText(text, { codeFor, codeBytes: 2, width: (cid) => widthForCid(widthsInfo, cid, fontSize) });
+    return sourceResult(match, sourceFontName, words, 2);
+  } finally {
+    glyphs.destroy();
+  }
+}
+function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf2, opts = {}) {
   if (!page || !sourceFontName || !text || !(fontSize > 0) || !mupdf2) return null;
-  const match = findUniquePageFont(page, sourceFontName);
+  const match = findUniquePageFont(page, sourceFontName, opts.expectedResName);
   if (!match || !/^[A-Za-z0-9_.-]+$/.test(match.resName)) return null;
-  const { resName, fontObj } = match;
+  if (match.descFont) return resolveType0Encoding(match, sourceFontName, text, fontSize, mupdf2, opts.usedCids);
+  const { fontObj } = match;
   const tu = loadFontToUnicode(fontObj);
   if (!tu.ok) return null;
   const encoding = parseSimpleEncoding(fontObj);
@@ -668,10 +882,8 @@ function resolveSourceFontEncoding(page, sourceFontName, text, fontSize, mupdf2)
   try {
     const cpToByte = buildCodePointMap(tu.map, encoding);
     const byteFor = makeByteResolver(cpToByte, encoding, parseCharSet(fontDescriptor), widthsInfo, glyphs);
-    const words = encodeText(text, byteFor, widthsInfo, fontSize);
-    if (!words) return null;
-    const width = widthsInfo ? words.reduce((sum, w) => sum + w.width, 0) : null;
-    return { resName, baseFont: sourceFontName, words, ...words.length === 1 ? words[0] : { bytes: null, pdfLiteral: null }, width };
+    const width = widthsInfo ? (b) => widthForByte(widthsInfo, b, fontSize) : null;
+    return sourceResult(match, sourceFontName, encodeText(text, { codeFor: byteFor, codeBytes: 1, width }), 1);
   } finally {
     glyphs.destroy();
   }
@@ -932,6 +1144,7 @@ function applyPageEdits(byPage, models, doc, request) {
     const protectedBoxes = removalBoxes(models[pageIndex].chars.filter((ch) => !selected.has(ch)));
     for (const plan of group) redact(page, plan.chars, protectedBoxes);
     page.applyRedactions(false, mupdf.PDFPage.REDACT_IMAGE_NONE, mupdf.PDFPage.REDACT_LINE_ART_NONE, mupdf.PDFPage.REDACT_TEXT_REMOVE);
+    for (const plan of group) ensurePageFontResource(doc, page, plan.layout.sourceResource?.resName, plan.layout.sourceResource?.fontRef);
     const piece = group.map((plan) => showText(doc, page, plan)).join("");
     if (piece) appendStream(doc, page, piece);
   }
@@ -1113,7 +1326,7 @@ function tryLayoutSourceNumeric(plan, page, after) {
   const trimmed = after.trim();
   const sourceRes = resolveSourceFontEncoding(page, plan.sourceFont, trimmed, plan.size, mupdf);
   if (!sourceRes) return null;
-  const width = sourceRes.width ?? makePageFontMeasurer(page)(sourceRes.resName, sourceRes.bytes || [], { fontSize: plan.size, charSpace: 0, wordSpace: 0 });
+  const width = sourceTextWidth(page, sourceRes, plan.size);
   if (!(width <= plan.hole + 0.8)) return null;
   return { lines: [trimmed], font: plan.sourceFont, substituted: false, encoding: "source-font", sourceResource: sourceRes };
 }
@@ -1225,8 +1438,8 @@ function showText(doc, page, plan) {
   if (!plan.layout.lines.length) return "";
   if (plan.layout.sourceResource) {
     const [r2, g2, b2] = plan.color;
-    return `q BT /${plan.layout.sourceResource.resName} ${num(plan.size)} Tf ${num(r2)} ${num(g2)} ${num(b2)} rg
-1 0 0 1 ${num(plan.origin[0])} ${num(plan.origin[1])} Tm ${plan.layout.sourceResource.pdfLiteral} Tj
+    return `q BT 0 Tc 0 Tw 0 Ts 0 Tr /${plan.layout.sourceResource.resName} ${num(plan.size)} Tf ${num(r2)} ${num(g2)} ${num(b2)} rg
+1 0 0 1 ${num(plan.origin[0])} ${num(plan.origin[1])} Tm ${sourceWordsTJ(plan.layout.sourceResource)}
 ET Q
 `;
   }
@@ -1234,7 +1447,7 @@ ET Q
   const resource = plan.supplied ? ensureSnapshotFont(doc, page, plan) : cjk ? ensureCjkFont(doc, page) : ensureFont(doc, page, plan.layout.font);
   const [r, g, b] = plan.color;
   const leading = plan.size * 1.2;
-  let body = `q BT /${resource} ${num(plan.size)} Tf ${num(r)} ${num(g)} ${num(b)} rg
+  let body = `q BT 0 Tc 0 Tw 0 Ts 0 Tr /${resource} ${num(plan.size)} Tf ${num(r)} ${num(g)} ${num(b)} rg
 `;
   plan.layout.lines.forEach((line, index) => {
     const literal = plan.supplied ? glyphHex(plan.supplied.font, line) : cjk ? utf16hex(line) : winAnsi(line);
@@ -1242,6 +1455,16 @@ ET Q
 `;
   });
   return body + "ET Q\n";
+}
+function ensurePageFontResource(doc, page, resName, fontRef) {
+  if (!resName || !fontRef) return;
+  const resources = ownResources(doc, page);
+  let fonts2 = resources.get("Font");
+  if (fonts2.isNull()) {
+    fonts2 = doc.newDictionary();
+    resources.put("Font", fonts2);
+  } else fonts2 = fonts2.resolve();
+  if (fonts2.get(resName).isNull()) fonts2.put(resName, fontRef);
 }
 function appendStream(doc, page, text) {
   const stream = doc.addStream(new TextEncoder().encode(text), {});
@@ -2612,7 +2835,7 @@ endbfchar
 function emitRewriteLinesOps(doc, page, items, baseName, cidState) {
   const nonEmpty = items.filter((item) => item && item.lineText);
   if (!nonEmpty.length) return "";
-  let out = "q BT\n";
+  let out = "q BT 0 Tc 0 Tw 0 Ts 0 Tr\n";
   for (const item of nonEmpty) {
     const runs = splitRewriteRuns(item.lineText, baseName);
     const [r, g, b] = item.color || [0, 0, 0];
@@ -2841,19 +3064,24 @@ function planSourceFont(plan) {
   const fontName = drawn[0]?.fontName;
   return fontName && drawn.every((ch) => ch.fontName === fontName) ? fontName : null;
 }
+function sourceTextWidth(page, resolved, size) {
+  const measure2 = makePageFontMeasurer(page);
+  const state = { fontSize: size, charSpace: 0, wordSpace: 0 };
+  return resolved.words.reduce((sum, w) => sum + (w.width ?? measure2(resolved.resName, w.bytes, state)), 0) + size * 0.25 * (resolved.words.length - 1);
+}
+var sourceWordsTJ = (resolved) => `[${resolved.words.map((w) => w.pdfLiteral).join(" -250 ")}] TJ`;
 function tryEmitSourceFontRewrite(page, plan, text) {
   const fontName = plan && plan.slots.length === 1 ? planSourceFont(plan) : null;
   const slot = plan?.slots[0];
-  const resolved = fontName ? resolveSourceFontEncoding(page, fontName, text.trim(), slot.size, mupdf) : null;
+  const opts = { expectedResName: plan?.src?.fontName, usedCids: plan?.usedCids };
+  const resolved = fontName ? resolveSourceFontEncoding(page, fontName, text.trim(), slot.size, mupdf, opts) : null;
   if (!resolved) return null;
-  const measure2 = makePageFontMeasurer(page);
-  const state = { fontSize: slot.size, charSpace: 0, wordSpace: 0 };
-  const width = resolved.words.reduce((sum, w) => sum + (w.width ?? measure2(resolved.resName, w.bytes, state)), 0) + slot.size * 0.25 * (resolved.words.length - 1);
+  const width = sourceTextWidth(page, resolved, slot.size);
   if (!Number.isFinite(width) || slot.slotWidth > 0 && width > slot.slotWidth + 0.8) return null;
   if (slot.pageAvailW > 0 && width > slot.pageAvailW) return null;
   const [r, g, b] = slot.color || [0, 0, 0];
-  const shown = `[${resolved.words.map((w) => w.pdfLiteral).join(" -250 ")}] TJ`;
-  return `q BT
+  const shown = sourceWordsTJ(resolved);
+  return `q BT 0 Tc 0 Tw 0 Ts 0 Tr
 ${num(r)} ${num(g)} ${num(b)} rg 100 Tz ${num(slot.ux)} ${num(slot.uy)} ${num(-slot.uy)} ${num(slot.ux)} ${num(slot.ox)} ${num(slot.oy)} Tm /${resolved.resName} ${num(slot.size)} Tf ${shown}
 ET Q
 `;
@@ -2923,13 +3151,35 @@ function restoreTextStateOps(show, matrix = show.lineMatrix) {
 }
 var SPLICE_SAFE_NEXT_OPS = /* @__PURE__ */ new Set(["Tm", "Td", "TD", "T*", "ET"]);
 var SPLICE_SKIP_OPS = /* @__PURE__ */ new Set(["g", "G", "rg", "RG", "k", "K", "sc", "SC", "scn", "SCN", "cs", "CS", "Tf", "Tc", "Tw", "Tz", "Ts", "Tr", "TL"]);
+var CONTENT_TOKEN_RE = /\s+|%[^\r\n]*|(\()|(<<|>>|<[\da-fA-F\s]*>|[[\]{}])|\/[^\s()<>[\]{}/%]*|[+-]?(?:\d+\.?\d*|\.\d+)|([^\s()<>[\]{}/%]+)/y;
+function skipLiteralString(src, i) {
+  for (let depth = 0; i < src.length; i++) {
+    if (src[i] === "\\") i++;
+    else if (src[i] === "(") depth++;
+    else if (src[i] === ")" && --depth === 0) return i + 1;
+  }
+  return src.length;
+}
+function* contentTokens(src, from = 0) {
+  for (let i = from; i < src.length; ) {
+    CONTENT_TOKEN_RE.lastIndex = i;
+    const m = CONTENT_TOKEN_RE.exec(src);
+    if (!m) {
+      yield { kind: "delim" };
+      return;
+    }
+    i = m[1] ? skipLiteralString(src, i) : CONTENT_TOKEN_RE.lastIndex;
+    if (m[1] || m[2]) yield { kind: "delim" };
+    else if (m[3]) yield { kind: "op", value: m[3] };
+  }
+}
+function onlySkipOps(slice) {
+  for (const t of contentTokens(slice)) if (t.kind !== "op" || !SPLICE_SKIP_OPS.has(t.value)) return false;
+  return true;
+}
 function nextOpAllowsSplice(latin1, offset) {
-  const tail = latin1.slice(offset, offset + 256).replace(/%[^\r\n]*/g, " ");
-  const tokens = tail.match(/\/[^\s()<>[\]{}/%]+|[+-]?(?:\d+\.?\d*|\.\d+)|[A-Za-z*'"]+|[\[\]()<>]/g) || [];
-  for (const tok of tokens) {
-    if (tok[0] === "/" || /^[+-]?(?:\d|\.)/.test(tok)) continue;
-    if (SPLICE_SKIP_OPS.has(tok)) continue;
-    return SPLICE_SAFE_NEXT_OPS.has(tok);
+  for (const t of contentTokens(latin1, offset)) {
+    if (t.kind === "op" && !SPLICE_SKIP_OPS.has(t.value)) return SPLICE_SAFE_NEXT_OPS.has(t.value);
   }
   return false;
 }
@@ -2950,43 +3200,67 @@ function readSimpleFontWidths(fontObj) {
   }
   return { kind: "widths", firstChar: firstObj.asNumber(), widths, missingWidth: readMissingWidth(fontObj) };
 }
+function readType0Widths(fontObj) {
+  const subtype = fontObj.get("Subtype");
+  const encoding = fontObj.get("Encoding");
+  const desc = fontObj.get("DescendantFonts");
+  if (subtype.isNull() || subtype.asName() !== "Type0" || encoding.isNull() || !encoding.isName() || encoding.asName() !== "Identity-H") return null;
+  const descFont = desc.isArray() && desc.length === 1 ? desc.get(0).resolve() : null;
+  const widths = descFont ? readCidWidths(descFont) : null;
+  return widths ? { kind: "cid", codeBytes: 2, widths } : null;
+}
 function loadFontWidthEntry(fontDict, fontName) {
   const raw = fontDict.get(fontName);
   if (!raw || raw.isNull()) return null;
   const fontObj = raw.resolve();
+  const type0 = readType0Widths(fontObj);
+  if (type0) return type0;
   const simple = readSimpleFontWidths(fontObj);
   if (simple) return simple;
   const baseObj = fontObj.get("BaseFont");
   const bare = baseObj.isNull() ? "" : String(baseObj.asName() || "").replace(/^[A-Z]{6}\+/, "");
   return BASE14.includes(bare) ? { kind: "base14", font: metrics(bare) } : null;
 }
-function makePageFontMeasurer(page) {
+function pageFontDict(page) {
   const resources = page.getObject().getInheritable("Resources");
   const fontDict = !resources.isNull() ? resources.resolve().get("Font") : null;
-  const resolvedDict = fontDict && !fontDict.isNull() ? fontDict.resolve() : null;
+  return fontDict && !fontDict.isNull() ? fontDict.resolve() : null;
+}
+function simpleGlyphWidth(info, b, fontSize) {
+  if (info.kind === "base14") {
+    const gid = info.font.encodeCharacter(b);
+    return gid ? info.font.advanceGlyph(gid, 0) * fontSize : NaN;
+  }
+  const idx = b - info.firstChar;
+  const rawW = idx >= 0 && idx < info.widths.length ? info.widths[idx] : info.missingWidth;
+  return rawW / 1e3 * fontSize;
+}
+function measureCodes(info, bytes, state) {
+  const step = info.codeBytes || 1;
+  if (bytes.length % step) return NaN;
+  let adv = 0;
+  for (let i = 0; i < bytes.length; i += step) {
+    const w = step === 2 ? widthForCid(info.widths, bytes[i] << 8 | bytes[i + 1], state.fontSize) : simpleGlyphWidth(info, bytes[i], state.fontSize);
+    if (!Number.isFinite(w)) return NaN;
+    adv += w + state.charSpace + (step === 1 && bytes[i] === 32 ? state.wordSpace : 0);
+  }
+  return adv;
+}
+function makePageFontMeasurer(page) {
+  const resolvedDict = pageFontDict(page);
   const cache = /* @__PURE__ */ new Map();
-  return (fontName, bytes, state) => {
-    if (!resolvedDict || !fontName) return NaN;
+  const entry = (fontName) => {
+    if (!resolvedDict || !fontName) return null;
     if (!cache.has(fontName)) cache.set(fontName, loadFontWidthEntry(resolvedDict, fontName));
-    const info = cache.get(fontName);
-    if (!info) return NaN;
-    let adv = 0;
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i];
-      let w;
-      if (info.kind === "widths") {
-        const idx = b - info.firstChar;
-        const rawW = idx >= 0 && idx < info.widths.length ? info.widths[idx] : info.missingWidth;
-        w = rawW / 1e3 * state.fontSize;
-      } else {
-        const gid = info.font.encodeCharacter(b);
-        w = gid ? info.font.advanceGlyph(gid, 0) * state.fontSize : NaN;
-      }
-      if (!Number.isFinite(w)) return NaN;
-      adv += w + state.charSpace + (b === 32 ? state.wordSpace : 0);
-    }
-    return adv;
+    return cache.get(fontName);
   };
+  const measure2 = (fontName, bytes, state) => {
+    const info = entry(fontName);
+    return info ? measureCodes(info, bytes, state) : NaN;
+  };
+  measure2.codeBytes = (fontName) => entry(fontName)?.codeBytes || 1;
+  measure2.fontRef = (fontName) => resolvedDict && fontName ? resolvedDict.get(fontName) : null;
+  return measure2;
 }
 function pageContentStreams(page) {
   const contents = page.getObject().get("Contents");
@@ -3077,7 +3351,23 @@ function scanPageShows(page) {
   const measure2 = makePageFontMeasurer(page);
   const streams = pageContentStreams(page).map((streamObj) => ({ streamObj, ...readStreamLatin1(streamObj) }));
   for (const entry of streams) entry.parsed = scanTextShows(entry.bytes, { measure: measure2 });
-  return { measure: measure2, streams };
+  const cids = /* @__PURE__ */ new Map();
+  const usedCids = (fontName) => {
+    if (!cids.has(fontName)) cids.set(fontName, collectCids(streams, fontName, measure2.codeBytes(fontName)));
+    return cids.get(fontName);
+  };
+  return { measure: measure2, streams, codeBytes: measure2.codeBytes, usedCids };
+}
+function collectCids(streams, fontName, codeBytes) {
+  const out = /* @__PURE__ */ new Set();
+  if (codeBytes !== 2) return out;
+  for (const show of streams.flatMap((entry) => entry.parsed.shows)) {
+    if (show.fontName !== fontName) continue;
+    for (const part of show.parts) {
+      for (let i = 0; part.type === "string" && i + 1 < part.bytes.length; i += 2) out.add(part.bytes[i] << 8 | part.bytes[i + 1]);
+    }
+  }
+  return out;
 }
 function* inlineShowsAt(scan, y) {
   for (const entry of scan.streams) {
@@ -3087,6 +3377,17 @@ function* inlineShowsAt(scan, y) {
     }
   }
 }
+function partGlyphs(scan, show, part, x0) {
+  const step = scan.codeBytes(show.fontName);
+  const scale = showScaleX(show);
+  const out = [];
+  for (let i = 0; i + step <= part.bytes.length; i += step) {
+    const at = x0 + scan.measure(show.fontName, part.bytes.subarray(0, i), show) * scale;
+    out.push({ x: at, w: scan.measure(show.fontName, part.bytes.subarray(i, i + step), show) * scale });
+  }
+  return out;
+}
+var colorKey = (color) => (color || [0, 0, 0]).map(num).join(",");
 function captureEditSpan(scan, plan) {
   const drawn = plan.slots.length === 1 ? horizontalEditDrawn(plan.selectedChars, plan.slots[0]) : null;
   if (!drawn || drawn.some((ch) => ch.lineId !== drawn[0].lineId)) return null;
@@ -3094,60 +3395,147 @@ function captureEditSpan(scan, plan) {
   const first = Math.min(...xs);
   const last = Math.max(...xs);
   for (const { show } of inlineShowsAt(scan, drawn[0].pdfOrigin[1])) {
-    const glyphs = (layoutShow(show, scan.measure) || []).flatMap(({ part, x0 }) => [...part.bytes || []].map((byte, i) => {
-      const at = x0 + scan.measure(show.fontName, part.bytes.subarray(0, i), show) * showScaleX(show);
-      return { x: at, w: scan.measure(show.fontName, [byte], show) * showScaleX(show) };
-    }));
+    const glyphs = (layoutShow(show, scan.measure) || []).flatMap(({ part, x0 }) => part.bytes ? partGlyphs(scan, show, part, x0) : []);
     const end = glyphs.find((gl) => Math.abs(gl.x - last) < 0.5);
     if (end && glyphs.some((gl) => Math.abs(gl.x - first) < 0.5)) {
-      return { y: show.textMatrix[5], tmX: show.textMatrix[4], fontName: show.fontName, oldStart: first, oldEnd: end.x + end.w };
+      return {
+        y: show.textMatrix[5],
+        lmX: show.lineMatrix[4],
+        tmX: show.textMatrix[4],
+        fontName: show.fontName,
+        fontRef: scan.measure.fontRef(show.fontName),
+        colorKey: colorKey(drawn[0].color),
+        oldStart: first,
+        oldEnd: end.x + end.w
+      };
     }
   }
   return null;
 }
-function findHole(layout2, src) {
-  let a = -1;
-  let b = layout2.length;
-  layout2.forEach((e, i) => {
-    if (e.part.type === "string" && e.x1 <= src.oldStart + 1) a = i;
-  });
-  for (let i = layout2.length - 1; i > a; i--) {
-    if (layout2[i].part.type === "string" && layout2[i].x0 >= src.oldEnd - 1) b = i;
-  }
-  for (let i = a + 1; i < b; i++) if (layout2[i].part.type === "string") return null;
-  const xCut = a >= 0 ? layout2[a].x1 : src.tmX;
-  const right = b < layout2.length ? layout2[b].x0 - src.oldEnd : null;
-  return { a, b, left: src.oldStart - xCut, right };
+function chainLinks(entry, prev, cur) {
+  const [, , , , lx, ly] = prev.lineMatrix;
+  return isInlineShow(cur) && !prev.uncertain && !cur.uncertain && Math.abs(cur.textMatrix[5] - prev.textMatrix[5]) < 0.5 && Math.abs(cur.lineMatrix[4] - lx) < 0.5 && Math.abs(cur.lineMatrix[5] - ly) < 0.5 && onlySkipOps(entry.latin1.slice(prev.end, cur.start));
 }
-function inlineItemWords(page, hole, show, measure2) {
+function flattenChainParts(entry, shows, layouts) {
+  const parts = [];
+  shows.forEach((show, k) => {
+    if (k) parts.push({ kind: "join", showIdx: k, show, raw: entry.latin1.slice(shows[k - 1].end, show.start) });
+    for (const e of layouts[k]) parts.push({ kind: e.part.type === "string" ? "str" : "gap", showIdx: k, show, part: e.part, x0: e.x0, x1: e.x1 });
+  });
+  return parts;
+}
+function acceptChain(scan, entry, shows) {
+  if (!shows.length || !nextOpAllowsSplice(entry.latin1, shows[shows.length - 1].end)) return null;
+  const layouts = shows.map((show) => layoutShow(show, scan.measure));
+  if (layouts.some((l) => !l)) return null;
+  return { entry, shows, parts: flattenChainParts(entry, shows, layouts), y: shows[0].textMatrix[5], lmX: shows[0].lineMatrix[4], x: shows[0].textMatrix[4] };
+}
+function buildInlineChains(scan) {
+  const chains = [];
+  for (const entry of scan.streams) {
+    if (entry.parsed.diagnostics.length) continue;
+    let run = [];
+    const close = () => {
+      const chain = acceptChain(scan, entry, run);
+      if (chain) chains.push(chain);
+      run = [];
+    };
+    for (const show of entry.parsed.shows) {
+      if (run.length && chainLinks(entry, run[run.length - 1], show)) {
+        run.push(show);
+        continue;
+      }
+      close();
+      if (isInlineShow(show)) run = [show];
+    }
+    close();
+  }
+  return chains;
+}
+function chainForEdit(chains, src) {
+  let best = null;
+  for (const c of chains) {
+    if (Math.abs(c.y - src.y) < 0.5 && Math.abs(c.lmX - src.lmX) < 0.5 && c.x <= src.oldStart + 1 && (!best || c.x > best.x)) best = c;
+  }
+  return best;
+}
+function holePlacement(chain, a, b, src, colorAt) {
+  const { parts, shows } = chain;
+  const sideA = a >= 0 ? parts[a] : null;
+  const sideB = b < parts.length ? parts[b] : null;
+  if (!parts.slice(a + 1, b).some((p) => p.kind === "join")) return { place: "same", show: (sideA || sideB)?.show ?? shows[0] };
+  const matches = (p) => !!p && p.show.fontName === src.fontName && colorAt(p) === src.colorKey;
+  if (matches(sideA)) return { place: "a", show: sideA.show };
+  if (matches(sideB)) return { place: "b", show: sideB.show };
+  return { place: "a", show: sideA?.show ?? shows[0], forcePinned: true };
+}
+function findChainHole(chain, src, colorAt) {
+  const { parts } = chain;
+  let a = -1;
+  let b = parts.length;
+  parts.forEach((p, i) => {
+    if (p.kind === "str" && p.x1 <= src.oldStart + 1) a = i;
+  });
+  for (let i = parts.length - 1; i > a; i--) {
+    if (parts[i].kind === "str" && parts[i].x0 >= src.oldEnd - 1) b = i;
+  }
+  for (let i = a + 1; i < b; i++) if (parts[i].kind === "str") return null;
+  const xCut = a >= 0 ? parts[a].x1 : chain.x;
+  const right = b < parts.length ? parts[b].x0 - src.oldEnd : null;
+  return { a, b, left: src.oldStart - xCut, right, ...holePlacement(chain, a, b, src, colorAt) };
+}
+function inlineItemWords(page, hole, show, scan) {
   const text = rewriteLineText(hole.plan.newText).trim();
   if (!text) return [];
   const fontName = planSourceFont(hole.plan);
-  const res = fontName ? resolveSourceFontEncoding(page, fontName, text, show.fontSize, mupdf) : null;
+  const opts = { expectedResName: show.fontName, usedCids: scan.usedCids(show.fontName) };
+  const res = fontName ? resolveSourceFontEncoding(page, fontName, text, show.fontSize, mupdf, opts) : null;
   if (!res || res.resName !== show.fontName) return null;
-  const words = res.words.map((wd) => ({ ...wd, w: measure2(show.fontName, wd.bytes, show) * showScaleX(show) }));
+  const words = res.words.map((wd) => ({ ...wd, w: scan.measure(show.fontName, wd.bytes, show) * showScaleX(show) }));
   return words.every((wd) => Number.isFinite(wd.w)) ? words : null;
 }
-function buildShowTokens(page, entry, show, layout2, holes, measure2) {
-  const unit = show.fontSize * showScaleX(show) / 1e3;
+var showUnit = (show) => show.fontSize * showScaleX(show) / 1e3;
+function buildChainTokens(page, chain, holes, scan) {
+  const { parts, entry } = chain;
   const tokens = [];
-  const gap = (w, x0, text) => tokens.push({ kind: "gap", w, w0: w, units: w / unit, x0, text });
-  const pushPart = (e) => e.part.type === "string" ? tokens.push({ kind: "str", w: e.x1 - e.x0, w0: e.x1 - e.x0, x0: e.x0, text: entry.latin1.slice(e.part.start, e.part.end) }) : gap(e.x1 - e.x0, e.x0, entry.latin1.slice(e.part.start, e.part.end));
+  const gap = (show, w, x0, text) => tokens.push({ kind: "gap", show, unit: showUnit(show), w, w0: w, units: w / showUnit(show), x0, text });
+  const pushPart = (p) => {
+    const text = p.part ? entry.latin1.slice(p.part.start, p.part.end) : "";
+    if (p.kind === "join") tokens.push(p);
+    else if (p.kind === "str") tokens.push({ kind: "str", show: p.show, unit: showUnit(p.show), w: p.x1 - p.x0, w0: p.x1 - p.x0, x0: p.x0, text });
+    else gap(p.show, p.x1 - p.x0, p.x0, text);
+  };
   let i = 0;
   for (const h of holes) {
-    for (; i <= h.a; i++) pushPart(layout2[i]);
-    const words = inlineItemWords(page, h, show, measure2);
+    for (; i <= h.a; i++) pushPart(parts[i]);
+    const joins = parts.slice(h.a + 1, h.b).filter((p) => p.kind === "join");
+    const words = h.forcePinned ? null : inlineItemWords(page, h, h.show, scan);
     const drop = words && !words.length;
     const left = drop && h.right === null ? 0 : h.left;
     const right = drop && h.right !== null ? 0 : h.right;
     const w0 = h.src.oldEnd - h.src.oldStart + (h.left - left) + (h.right === null ? 0 : h.right - right);
-    gap(left, h.src.oldStart - h.left);
-    tokens.push({ kind: "item", hole: h, words, w0, w: w0, x0: h.src.oldStart - (h.left - left), track: 0 });
-    if (right !== null) gap(right, h.src.oldEnd);
+    if (h.place === "b") tokens.push(...joins);
+    gap(h.show, left, h.src.oldStart - h.left);
+    tokens.push({
+      kind: "item",
+      show: h.show,
+      unit: showUnit(h.show),
+      codeBytes: scan.codeBytes(h.show.fontName),
+      hole: h,
+      words,
+      w0,
+      w: w0,
+      x0: h.src.oldStart - (h.left - left),
+      track: 0,
+      forcePinned: !!h.forcePinned,
+      pinned: !!h.forcePinned
+    });
+    if (h.place !== "b") tokens.push(...joins);
+    if (right !== null) gap(parts[h.b].show, right, h.src.oldEnd);
     i = h.b;
   }
-  for (; i < layout2.length; i++) pushPart(layout2[i]);
-  return { tokens, unit };
+  for (; i < parts.length; i++) pushPart(parts[i]);
+  return tokens;
 }
 function waterFill(caps, amount) {
   const out = caps.map(() => 0);
@@ -3179,26 +3567,28 @@ function lineContext(model, y, size, segStart, segEnd) {
   const colRight = Math.max(segEnd, ...[...overlaps].map((id) => rights.get(id)));
   return { colRight, justified: segEnd >= colRight - 1.5 };
 }
-function compressSegment(gaps, items, delta, med, size) {
+var glyphGaps = (it) => it.words.reduce((n, wd) => n + wd.bytes.length / it.codeBytes - 1, 0);
+var trackLimit = (it) => MAX_TRACKING_EM * it.show.fontSize * showScaleX(it.show);
+function compressSegment(gaps, items, delta, med) {
   const floor = Math.max(0.7 * med, 1.5);
   const fill = waterFill(gaps.map((gp) => Math.max(0, gp.w - floor)), delta);
-  const glyphs = items.reduce((n, it) => n + it.words.reduce((m, wd) => m + wd.bytes.length - 1, 0), 0);
-  if (fill.rest > MAX_TRACKING_EM * size * glyphs + 1e-6) return false;
+  const totalCap = items.reduce((sum, it) => sum + trackLimit(it) * glyphGaps(it), 0);
+  if (fill.rest > totalCap + 1e-6) return false;
   gaps.forEach((gp, i) => {
     gp.w -= fill.out[i];
   });
+  const ratio = totalCap > 0 ? Math.min(1, fill.rest / totalCap) : 0;
   for (const it of items) {
-    it.track = glyphs && fill.rest > 1e-3 ? fill.rest / glyphs : 0;
-    it.w -= it.track * it.words.reduce((m, wd) => m + wd.bytes.length - 1, 0);
+    it.track = ratio * trackLimit(it);
+    it.w -= it.track * glyphGaps(it);
   }
   return true;
 }
-function sizeInlineItems(items, gaps, show) {
+function sizeInlineItems(items, gaps) {
   const med = gaps.map((gp) => gp.w).sort((x, y) => x - y)[gaps.length >> 1] ?? NaN;
-  const inner = Number.isFinite(med) ? med : 0.25 * show.fontSize * showScaleX(show);
   for (const it of items) {
-    it.inner = inner;
-    it.w = it.words.reduce((s, wd) => s + wd.w, 0) + inner * Math.max(0, it.words.length - 1);
+    it.inner = Number.isFinite(med) ? med : 0.25 * it.show.fontSize * showScaleX(it.show);
+    it.w = it.words.reduce((s, wd) => s + wd.w, 0) + it.inner * Math.max(0, it.words.length - 1);
   }
   return med;
 }
@@ -3210,19 +3600,20 @@ function expandSegment(gaps, med, fontSize, amount) {
   });
   return "ok";
 }
-function fitSegment(seg, model, show, y) {
-  const items = seg.filter((t) => t.kind === "item");
-  const ink = seg.filter((t) => t.kind !== "gap");
+function fitSegment(seg, model, y) {
+  const items = seg.filter((t) => t.kind === "item" && !t.forcePinned);
+  const ink = seg.filter((t) => t.kind === "str" || t.kind === "item");
   const lastInk = ink[ink.length - 1];
   const segEnd = lastInk ? lastInk.x0 + lastInk.w0 : 0;
-  const ctx = lastInk ? lineContext(model, y, show.fontSize, ink[0].x0, segEnd) : null;
+  const fontSize = (items[0] || lastInk)?.show.fontSize;
+  const ctx = lastInk ? lineContext(model, y, fontSize, ink[0].x0, segEnd) : null;
   if (!items.length || !ctx || items.some((t) => !t.words)) return items.length ? "pinned" : "ok";
   const gaps = seg.filter((t) => t.kind === "gap" && t.units >= GAP_MIN_UNITS && t.units <= GAP_MAX_UNITS);
-  const med = sizeInlineItems(items, gaps, show);
+  const med = sizeInlineItems(items, gaps);
   const delta = items.reduce((s, t) => s + t.w - t.w0, 0);
   if (!ctx.justified && delta <= (items[items.length - 1] === lastInk ? ctx.colRight - segEnd : 0)) return "ok";
-  if (delta <= 0) return expandSegment(gaps, med, show.fontSize, -delta);
-  return compressSegment(gaps, items, delta, Number.isFinite(med) ? med : 0, show.fontSize) ? "ok" : "overflow";
+  if (delta <= 0) return expandSegment(gaps, med, fontSize, -delta);
+  return compressSegment(gaps, items, delta, Number.isFinite(med) ? med : 0) ? "ok" : "overflow";
 }
 function splitSegments(tokens) {
   const segs = [[]];
@@ -3232,35 +3623,47 @@ function splitSegments(tokens) {
   }
   return segs;
 }
-function itemTjText(it, unit) {
-  const track = it.track ? ` ${num(it.track / unit)} ` : "";
-  const word = (wd) => track ? wd.bytes.map((b) => encodePdfBytes([b])).join(track) : wd.pdfLiteral;
-  return it.words.map(word).join(` ${num(-it.inner / unit)} `);
+function itemTjText(it) {
+  const track = it.track ? ` ${num(it.track / it.unit)} ` : "";
+  const literal = (chunk) => it.codeBytes === 2 ? encodePdfHex(chunk) : encodePdfBytes(chunk);
+  const glyphs = (wd) => Array.from({ length: wd.bytes.length / it.codeBytes }, (_, k) => wd.bytes.slice(k * it.codeBytes, (k + 1) * it.codeBytes));
+  const word = (wd) => track ? glyphs(wd).map(literal).join(track) : wd.pdfLiteral;
+  return it.words.map(word).join(` ${num(-it.inner / it.unit)} `);
 }
-function tokenTjText(t, unit) {
-  if (t.kind === "item") return t.pinned || !t.words.length ? num(-t.w / unit) : itemTjText(t, unit);
-  if (t.kind === "gap" && (t.text === void 0 || Math.abs(t.w - t.w0) > 1e-6)) return num(-t.w / unit);
+function tokenTjText(t) {
+  if (t.kind === "item") return t.pinned || !t.words.length ? num(-t.w / t.unit) : itemTjText(t);
+  if (t.kind === "gap" && (t.text === void 0 || Math.abs(t.w - t.w0) > 1e-6)) return num(-t.w / t.unit);
   return t.text;
 }
-function renderShowTokens(show, tokens, unit) {
-  const [a, b, c, d] = show.textMatrix;
-  let x = show.textMatrix[4];
+function renderChainTokens(chain, tokens, pinnedOps) {
+  const y = chain.y;
+  let x = chain.x;
   let out = "[";
   let split = false;
+  const runs = [];
+  const close = () => out.endsWith("[") ? out.slice(0, -1) : out + "]TJ";
   for (const t of tokens) {
-    out += tokenTjText(t, unit) + " ";
-    x += t.w;
-    if (t.kind === "item" && t.pinned && t.ops) {
+    if (t.kind === "join") {
+      out = close() + t.raw + "[";
+      continue;
+    }
+    const startX = x;
+    x = startX + t.w;
+    if (t.kind === "str" || t.pinned) runs.push({ y, oldX0: t.x0, oldX1: t.x0 + t.w0, newX0: startX, newX1: x });
+    out += tokenTjText(t) + " ";
+    const ops = t.pinned ? pinnedOps(t, startX - t.x0) : "";
+    if (ops) {
+      const [a, b, c, d] = t.show.textMatrix;
       out += `]TJ ET
-${t.ops}${restoreTextStateOps(show, [a, b, c, d, x, show.textMatrix[5]])}[`;
+${ops}${restoreTextStateOps(t.show, [a, b, c, d, x, y])}[`;
       split = true;
     }
   }
-  return out + "]TJ" + (split ? ` ${show.lineMatrix.map(num).join(" ")} Tm` : "");
+  const last = chain.shows[chain.shows.length - 1];
+  return { piece: close() + (split ? ` ${last.lineMatrix.map(num).join(" ")} Tm` : ""), runs };
 }
-function fitShowEdits(page, model, group, scan, strict) {
-  const { entry, show, holes, layout: layout2 } = group;
-  const { tokens, unit } = buildShowTokens(page, entry, show, layout2, holes, scan.measure);
+function fitChainEdits(page, model, group, scan, strict) {
+  const tokens = buildChainTokens(page, group.chain, group.holes, scan);
   const overflows = [];
   let carry = 0;
   for (const seg of splitSegments(tokens)) {
@@ -3269,27 +3672,30 @@ function fitShowEdits(page, model, group, scan, strict) {
       carry = 0;
       continue;
     }
-    const fit = fitSegment(seg, model, show, show.textMatrix[5]);
+    const fit = fitSegment(seg, model, group.chain.y);
     if (fit === "overflow" && strict) overflows.push(...seg.filter((t) => t.kind === "item" && t.w > t.w0).map((t) => t.hole.plan));
     for (const t of seg) {
       if (t.kind === "item" && fit !== "ok") Object.assign(t, { pinned: true, w: t.w0, track: 0 });
       if (t.kind === "gap" && fit !== "ok") t.w = t.w0;
-      carry += t.w - t.w0;
+      if (t.kind !== "join") carry += t.w - t.w0;
     }
   }
-  return { tokens, unit, overflows };
+  return { tokens, overflows };
 }
-function groupInlineEdits(scan, plans) {
+function colorAtFn(model, y) {
+  return (part) => {
+    const ch = model.chars.find((c) => c.c.trim() && Math.abs(c.pdfOrigin[1] - y) < 0.5 && c.pdfOrigin[0] >= part.x0 - 0.5 && c.pdfOrigin[0] < part.x1 - 0.01);
+    return ch ? colorKey(ch.color) : null;
+  };
+}
+function groupInlineEdits(chains, plans, model) {
   const groups = /* @__PURE__ */ new Map();
   for (const plan of plans) {
-    for (const { entry, show } of plan.src ? inlineShowsAt(scan, plan.src.y) : []) {
-      if (show.fontName !== plan.src.fontName || Math.abs(show.textMatrix[4] - plan.src.tmX) > 0.5) continue;
-      const layout2 = nextOpAllowsSplice(entry.latin1, show.end) ? layoutShow(show, scan.measure) : null;
-      const hole = layout2 && findHole(layout2, plan.src);
-      if (hole && !groups.has(show)) groups.set(show, { entry, show, layout: layout2, holes: [] });
-      if (hole) groups.get(show).holes.push({ ...hole, src: plan.src, plan });
-      break;
-    }
+    const chain = plan.src ? chainForEdit(chains, plan.src) : null;
+    const hole = chain && findChainHole(chain, plan.src, colorAtFn(model, chain.y));
+    if (!hole) continue;
+    if (!groups.has(chain)) groups.set(chain, { chain, holes: [] });
+    groups.get(chain).holes.push({ ...hole, src: plan.src, plan });
   }
   for (const group of groups.values()) {
     group.holes.sort((x, y) => x.a - y.a);
@@ -3301,14 +3707,82 @@ function groupInlineEdits(scan, plans) {
 }
 function writeShowSplices(fitted) {
   const byEntry = /* @__PURE__ */ new Map();
-  for (const { group, tokens, unit } of fitted) {
-    byEntry.set(group.entry, [...byEntry.get(group.entry) || [], { start: group.show.start, end: group.show.end, piece: renderShowTokens(group.show, tokens, unit) }]);
+  for (const { group, piece } of fitted) {
+    const { entry, shows } = group.chain;
+    byEntry.set(entry, [...byEntry.get(entry) || [], { start: shows[0].start, end: shows[shows.length - 1].end, piece }]);
   }
   for (const [entry, splices] of byEntry) {
     let next = entry.latin1;
     for (const sp of splices.sort((x, y) => y.start - x.start)) next = next.slice(0, sp.start) + sp.piece + next.slice(sp.end);
     writeStreamLatin1(entry.streamObj, next);
   }
+}
+function pdfQuadBox(toPdf, quad) {
+  const pts = [0, 2, 4, 6].map((i) => apply(toPdf, quad[i], quad[i + 1]));
+  return [Math.min(...pts.map((p) => p[0])), Math.min(...pts.map((p) => p[1])), Math.max(...pts.map((p) => p[0])), Math.max(...pts.map((p) => p[1]))];
+}
+function pageLinks(page) {
+  const annots = page.getObject().get("Annots");
+  const arr = annots.isNull() ? null : annots.resolve();
+  const out = [];
+  for (let i = 0; arr && arr.isArray() && i < arr.length; i++) {
+    const ref = arr.get(i);
+    const obj = ref.resolve();
+    const isLink = obj.isDictionary() && obj.get("Subtype").isName() && obj.get("Subtype").asName() === "Link";
+    const rectObj = isLink ? obj.get("Rect").resolve() : null;
+    if (!rectObj || !rectObj.isArray() || rectObj.length !== 4) continue;
+    const v = [0, 1, 2, 3].map((k) => rectObj.get(k));
+    if (v.some((o) => !o.isNumber())) continue;
+    const [ax, ay, bx, by] = v.map((o) => o.asNumber());
+    out.push({ ref, obj, rectObj, rect: [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)] });
+  }
+  return out;
+}
+function captureRedactedLinks(page, pagePlans, model) {
+  const boxes = pagePlans.filter((p) => rewriteLineText(p.newText).trim().length > 0).flatMap((p) => p.selectedChars.filter((ch) => ch.c.trim()).map((ch) => pdfQuadBox(model.toPdf, ch.quad)));
+  if (!boxes.length) return [];
+  return pageLinks(page).filter((l) => l.ref.isIndirect() && boxes.some((b) => intersects(b, l.rect, 0))).map((l) => l.ref);
+}
+function restoreRedactedLinks(doc, page, saved) {
+  if (!saved.length) return;
+  const obj = page.getObject();
+  let annots = obj.get("Annots");
+  if (annots.isNull()) {
+    annots = doc.newArray();
+    obj.put("Annots", annots);
+  } else annots = annots.resolve();
+  const present = /* @__PURE__ */ new Set();
+  for (let i = 0; i < annots.length; i++) if (annots.get(i).isIndirect()) present.add(annots.get(i).asIndirect());
+  for (const ref of saved) if (!present.has(ref.asIndirect())) annots.push(ref);
+}
+function pageUserBox(page) {
+  const obj = page.getObject();
+  const box = [obj.getInheritable("CropBox"), obj.getInheritable("MediaBox")].map((b) => b.isNull() ? null : b.resolve()).find((b) => b && b.isArray() && b.length === 4);
+  const [ax, ay, bx, by] = [0, 1, 2, 3].map((k) => box.get(k).asNumber());
+  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+}
+function linkShift(link, runs) {
+  const [x0, y0, x1, y1] = link.rect;
+  const dxs = runs.filter((r) => r.y >= y0 - 2 && r.y <= y1 + 2 && r.oldX0 < x1 && r.oldX1 > x0).map((r) => r.newX0 - r.oldX0);
+  if (!dxs.length || Math.max(...dxs) - Math.min(...dxs) >= 0.5 || Math.abs(dxs[0]) <= 0.05) return 0;
+  return dxs[0];
+}
+function shiftInlineLinkAnnots(page, runs) {
+  if (!runs.some((r) => Math.abs(r.newX0 - r.oldX0) > 0.05)) return;
+  const [bx0, , bx1] = pageUserBox(page);
+  const links = pageLinks(page);
+  const shifts = links.map((l) => linkShift(l, runs));
+  const moved = (l, dx) => [l.rect[0] + dx, l.rect[1], l.rect[2] + dx, l.rect[3]];
+  links.forEach((l, i) => {
+    const dx = shifts[i];
+    const next = moved(l, dx);
+    if (!dx || next[0] < bx0 || next[2] > bx1) return;
+    if (links.some((o, j) => j !== i && intersects(next, moved(o, shifts[j]), 0) && !intersects(l.rect, o.rect, 0))) return;
+    for (const k of [0, 2]) l.rectObj.put(k, l.rectObj.get(k).asNumber() + dx);
+    const quads = l.obj.get("QuadPoints");
+    const qp = quads.isNull() ? null : quads.resolve();
+    for (let k = 0; qp && qp.isArray() && k < qp.length; k += 2) qp.put(k, qp.get(k).asNumber() + dx);
+  });
 }
 var LIGATURE_ASCII = { "\uFB00": "ff", "\uFB01": "fi", "\uFB02": "fl", "\uFB03": "ffi", "\uFB04": "ffl" };
 function plainText(text) {
@@ -3356,28 +3830,32 @@ function uniquePhrases(model, plan) {
     if (2 * k + 1 >= left.length && 2 * k + 1 >= right.length) return { uniqueBefore: null, uniqueAfter: null };
   }
 }
-function emitPagePlans(doc, page, model, plans, cidState, run) {
+function emitPagePlans(doc, page, model, plans, cidState, run, links) {
   const allSelectedSet = new Set(plans.flatMap((p) => p.selectedChars));
   const scan = scanPageShows(page);
   const overflow = /* @__PURE__ */ new Set();
-  const fitted = [...groupInlineEdits(scan, plans).values()].map((group) => {
-    const res = fitShowEdits(page, model, group, scan, run.strict);
-    res.overflows.forEach((p) => overflow.add(p));
-    return { group, ...res };
-  });
-  const legacyOps = (plan) => {
+  const legacyOps = (plan, dx) => {
+    const slots = plan.slots.map((s) => ({ ...s, ox: s.ox + dx }));
     const right = findRightSibling(plan.selectedChars, model.chars, allSelectedSet, plan.slots[0]);
-    const ops = emitRewriteEdit(doc, page, plan.slots, plan.newText, cidState, right, plan, run.strict);
+    const shiftedRight = right && { ...right, origin: [right.origin[0] + dx, right.origin[1]] };
+    const usedCids = plan.src ? scan.usedCids(plan.src.fontName) : void 0;
+    const ops = emitRewriteEdit(doc, page, slots, plan.newText, cidState, shiftedRight, { ...plan, slots, usedCids }, run.strict);
     if (ops === null) overflow.add(plan);
     return ops || "";
   };
-  const appended = plans.filter((p) => !p.inline).map(legacyOps).join("");
-  for (const t of fitted.flatMap((f) => f.tokens)) if (t.pinned) t.ops = legacyOps(t.hole.plan);
+  const fitted = [...groupInlineEdits(buildInlineChains(scan), plans, model).values()].map((group) => {
+    const res = fitChainEdits(page, model, group, scan, run.strict);
+    res.overflows.forEach((p) => overflow.add(p));
+    return { group, ...renderChainTokens(group.chain, res.tokens, (t, dx) => legacyOps(t.hole.plan, dx)) };
+  });
+  const appended = plans.filter((p) => !p.inline).map((p) => legacyOps(p, 0)).join("");
   for (const plan of plans.filter((p) => overflow.has(p))) {
     run.overflows.push({ editId: plan.edit.id ?? null, pageIndex: plan.edit.pageIndex, ...uniquePhrases(model, plan) });
   }
   if (run.overflows.length) return;
+  restoreRedactedLinks(doc, page, links);
   writeShowSplices(fitted);
+  shiftInlineLinkAnnots(page, fitted.flatMap((f) => f.runs));
   if (appended) appendStream(doc, page, appended);
 }
 function dedupeRewritePlans(pagePlans, model) {
@@ -3418,8 +3896,10 @@ function applyRewritePage(doc, pageIndex, pageEdits, cidState, run) {
     if (!pagePlans.length) return;
     const before = scanPageShows(page);
     for (const plan of pagePlans) plan.src = captureEditSpan(before, plan);
+    const links = captureRedactedLinks(page, pagePlans, model);
     redactRewritePage(page, pagePlans, model.chars);
-    emitPagePlans(doc, page, model, pagePlans, cidState, run);
+    for (const plan of pagePlans) ensurePageFontResource(doc, page, plan.src?.fontName, plan.src?.fontRef);
+    emitPagePlans(doc, page, model, pagePlans, cidState, run, links);
   } finally {
     try {
       page.destroy();

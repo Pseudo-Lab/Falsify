@@ -1,3 +1,7 @@
+## 0.2.0-alpha.102 — 2026-12-21
+
+- Phase 7–17 통합 릴리스입니다. 호스티드 BLUE v8.1(2단계 검증·시각 검증·경계 오라클·참고문헌 파서), Batch DOE 대량 실행·통계·세션 캐시, 격리 OCI CLI 브로커(`fable-5-2`·`opus-5-5`·`gpt-6.3-astra`·`gemini-4-neon`, 모델별 effort), 폐기 부스/보조 페이지 정리, `editcore.wasm` 2슬롯 풀·4종 LRU 캐시·프리뷰 전용 경로·Apply 디바운스 제거, 실시간 WYSIWYG 미리보기·`/Differences`/합자/어간 균일화, 연속 멀티-쇼 라인 체인 재분배 및 인용 `/Link` 복구·동반 이동, 임베디드 `Type0`/`CIDFont`(`/Identity-H`) 원본 폰트 인라인 재작성, DOE `resolveAuthBase`·워크벤치 내보내기 검증(`v: 'p17'`)·`blind-pdf` 의존성 해시·DOE 테스트 플레이크 수정을 반영했습니다.
+
 ## 0.2.0-alpha.101 — 2026-12-11
 
 - Phase 5 BLUE 하네스 정확도 보강과 Paper Workbench(`workbench.html`) UI/UX 개선을 반영했습니다. 호스티드 BLUE(`useEvidence=True`)에 Layer-0 오프라인 8-pack 센서 브릿지·`sensor.json`·5필드 `sensorSummary`·단일 패스 PDF 인용 검증(`quoteStatus`)을 추가했고(`harness.instructions`·`harnessHash` 보존), `v036`–`v038` 본문·재읽기 참고문헌 추출/자기 논문 DOI 필터와 `blue_structured_reread` 저예산 표 헤더 보존 축약을 보강했습니다. 워크벤치는 랜딩/RED 레이아웃 정렬(`L-1`/`L-2`/`R-1`/`R-2`)·`내 AI에게` KO/EN 다중 줄 `find` 안내(`R-3`), BLUE 결과 2행 필터·동일 판정 다중 실행 합의·복합 필터 0건 상태 유지·`Layer-0 자동 점검` 접이식 카드·인용 신뢰도/제외 건수 배지·수동 간략 보기·스텝퍼/`J`/`K` 탐색·PDF `이 쪽 지적 N건` 역방향 이동 및 `1단 위아래 보기` 유지를 지원합니다.

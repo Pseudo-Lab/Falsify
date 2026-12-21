@@ -242,3 +242,12 @@ test('source release ZIP archives the committed tree', () => {
     assert.equal(names.some(name => name.endsWith('app/dist/index.html')), true);
   } finally { rmSync(dir, {recursive: true, force: true}); }
 });
+
+test('workbench.html versions blind-pdf.js by the modules it loads at run time', () => {
+  const dist = name => readFileSync(join(root, 'app/dist', name), 'utf8');
+  const hash = createHash('sha256');
+  for (const name of ['blind-pdf.js', 'blind-pdf-worker.mjs', 'blind-pdf.mjs']) hash.update(dist(name));
+  const version = dist('workbench.html').match(/<script src="blind-pdf\.js\?v=([0-9a-f]{12})" defer>/);
+  assert.ok(version, 'workbench.html loads blind-pdf.js with a 12-hex version');
+  assert.equal(version[1], hash.digest('hex').slice(0, 12));
+});

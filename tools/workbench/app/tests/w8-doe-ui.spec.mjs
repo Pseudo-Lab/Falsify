@@ -8,6 +8,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const { mount } = require('../dist/w8-doe-ui.js');
+const PaperSync = require('../dist/w8-paper-sync.js');
 const read = rel => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const SRC = read('../dist/w8-doe-ui.js');
 const CSS = read('../dist/w8-doe.css');
@@ -49,9 +50,10 @@ class El extends EventTarget {
   all() { return [this, ...this.children.filter(c => typeof c !== 'string').flatMap(c => c.all())]; }
 }
 
-function makeDoc() {
+function makeDoc(search = null) {
   const doc = new EventTarget();
   Object.assign(doc, { created: [], blobs: [], dispatched: [] });
+  doc.getElementById = id => (id === 'w8-search' ? search : null);
   doc.createElement = tag => { const node = new El(tag); doc.created.push(node); return node; };
   doc.dispatchEvent = event => { doc.dispatched.push(event.type); return EventTarget.prototype.dispatchEvent.call(doc, event); };
   doc.defaultView = { URL: { createObjectURL: blob => { doc.blobs.push(blob); return 'blob:doe'; }, revokeObjectURL() {} }, Blob, setTimeout: () => 0 };
@@ -59,11 +61,12 @@ function makeDoc() {
 }
 
 function makeTeam({ connected = true, attachments = [], keys = {} } = {}) {
-  const calls = { aiRequest: [], getPaperAttachment: [], getAnswerKeyMeta: [], listAnswerKeyMetas: 0 };
+  const calls = { aiRequest: [], getPaperAttachment: [], getAnswerKeyMeta: [], listAnswerKeyMetas: 0, connect: [] };
   const team = {
     connected, gen: 3,
     isConnected: () => team.connected,
     connectionGeneration: () => team.gen,
+    async connect(opts) { calls.connect.push(opts); team.connected = true; team.gen++; },
     async aiRequest(base, path, opts = {}) { calls.aiRequest.push({ base, path, opts }); return path === '/v1/ai/capabilities' ? CAPS : {}; },
     listPaperAttachments: async () => ({ items: attachments, nextCursor: '' }),
     async getPaperAttachment(id) { calls.getPaperAttachment.push(id); return new Blob([PDF_TEAM]); },
@@ -131,18 +134,18 @@ function makeStorage(map = new Map()) {
 const mounted = [];
 after(() => { for (const view of mounted) view.destroy(); });
 
-async function mountView({ team: teamOpts, storage = makeStorage(), reconnect } = {}) {
-  const doc = makeDoc();
+async function mountView({ team: teamOpts, storage = makeStorage(), reconnect, search = null, apiBase } = {}) {
+  const doc = makeDoc(search);
   const host = doc.createElement('section');
   const { team, calls } = makeTeam(teamOpts);
   const { core, rec } = makeCore();
   const downloads = [];
   const view = mount(host, {
-    doc, team, core, storage, reconnect, prompts: PROMPTS, crypto: globalThis.crypto,
+    doc, team, core, storage, reconnect, prompts: PROMPTS, crypto: globalThis.crypto, paperSync: PaperSync,
     csv: { triggerDownload: (d, text, name) => downloads.push({ text, name }) },
     blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
     grading: { canScore: () => true },
-    config: { hostedAi: { apiBase: AI } },
+    config: { apiBase, hostedAi: { apiBase: AI } },
   });
   mounted.push(view);
   await view.ready;
@@ -287,6 +290,14 @@ test('external oracle needs consent in this session and consent is not restored 
   assert.equal(again.inputIn('w8-doe-oracle')[0].checked, false);
   assert.equal(storage.map.size, 0);
   again.view.destroy();
+});
+
+test('default Confluence 연결 signs in on the page auth base (data-sync-base) and refreshes the team view', async () => {
+  const search = { dataset: { syncBase: 'https://staging.example.test' }, getAttribute: () => null };
+  const t = await mountView({ team: { connected: false }, search, apiBase: 'https://prod.example.test' });
+  t.button('Confluence 연결').click();
+  await until(() => t.calls.aiRequest.some(c => c.opts.auth), 'refreshTeam reloads capabilities with auth after connect');
+  assert.deepEqual(t.calls.connect, [{ base: 'https://staging.example.test', paperLibrary: true }]);
 });
 
 test('a lost Confluence connection pauses the batch and reconnecting resumes it on the same auth', async () => {

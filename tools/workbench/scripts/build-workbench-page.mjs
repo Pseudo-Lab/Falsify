@@ -21,6 +21,7 @@ const scriptFiles = [
 ];
 // A script's version also covers the modules it loads at run time.
 const dependencies = {
+  'blind-pdf': ['blind-pdf-worker.mjs', 'blind-pdf.mjs'],
   'browser-pdf': ['browser-pdf-worker.mjs', 'browser-pdf.mjs'],
   'paragraph-pdf': ['paragraph-pdf-worker.mjs', 'paragraph-pdf.mjs']
 };

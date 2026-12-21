@@ -220,8 +220,7 @@ test('exports carry sequence numbers, factor labels and numbers only, with formu
 });
 
 /* ---------- runner fakes ---------- */
-const flush = async () => { for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve)); };
-function fakeClock() {
+function fakeClock(drain) {
   let now = 1_700_000_000_000, seq = 0;
   const timers = new Map();
   return {
@@ -231,7 +230,7 @@ function fakeClock() {
     async advance(ms) {
       now += ms;
       for (const [id, t] of [...timers].sort((a, b) => a[1].at - b[1].at)) if (t.at <= now) { timers.delete(id); t.fn(); }
-      await flush();
+      await drain();
     },
   };
 }
@@ -247,7 +246,27 @@ function completedJob(id) {
       sensorSummary: { oracle: { mismatches: 2 } } } };
 }
 function harness({ runs, authMode = 'atl', handlers = {}, grade, gen = { value: 1 }, storage } = {}) {
-  const clock = fakeClock();
+  // Real SHA-256 digests settle off the event loop; drain waits for exactly those, never for parked submit/grade promises.
+  const pendingDigests = new Set();
+  const cryptoApi = {
+    getRandomValues: a => globalThis.crypto.getRandomValues(a),
+    subtle: {
+      digest: (...args) => {
+        const p = globalThis.crypto.subtle.digest(...args);
+        pendingDigests.add(p);
+        p.finally(() => pendingDigests.delete(p));
+        return p;
+      },
+    },
+  };
+  const drain = async () => {
+    do {
+      await new Promise(resolve => setImmediate(resolve));
+      if (pendingDigests.size) await Promise.allSettled([...pendingDigests]);
+    } while (pendingDigests.size);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const clock = fakeClock(drain);
   const calls = [];
   const jobs = new Map();
   const route = path => (path === '/v1/ai/uploads' ? 'upload' : path === '/v1/ai/jobs' ? 'submit' : path.endsWith('/cancel') ? 'cancel' : 'poll');
@@ -278,10 +297,10 @@ function harness({ runs, authMode = 'atl', handlers = {}, grade, gen = { value: 
     apiBase: 'https://api.example.test', authMode, getConnectionGen: () => gen.value,
     storage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
     normalizeFinding: W8Blue.normalizeHostedFinding, projectGradeFindings: W8Blue.projectGradeFindings, canScore,
-    nowFn: clock.now, setTimeoutFn: clock.set, clearTimeoutFn: clock.clear, cryptoApi: globalThis.crypto,
+    nowFn: clock.now, setTimeoutFn: clock.set, clearTimeoutFn: clock.clear, cryptoApi,
   });
   const of = name => calls.filter(c => c.route === name);
-  return { runner, clock, calls, of, grades, gen, store, start: async list => { runner.start(list || runs); await flush(); } };
+  return { runner, clock, calls, of, grades, gen, store, flush: drain, start: async list => { runner.start(list || runs); await drain(); } };
 }
 const plan = over => Doe.expandMatrix(baseSpec(over), CAPS).runs;
 
@@ -334,7 +353,7 @@ test('a lost response or a 429 resends the same key and body; only retryFailed i
   await h.clock.advance(60000);
   assert.equal(h.of('submit').length, 1, 'a lost response is not resent on its own');
   h.runner.resume();
-  await flush();
+  await h.flush();
   assert.equal(h.of('submit').length, 2);
   assert.equal(h.runner.getState().cooldown.submit.until, h.clock.now() + 5000);
   await h.clock.advance(5000);
@@ -342,7 +361,7 @@ test('a lost response or a 429 resends the same key and body; only retryFailed i
   await h.clock.advance(600000);
   assert.equal(h.of('submit').length, 3, 'a 429 without Retry-After waits for the person');
   h.runner.resume();
-  await flush();
+  await h.flush();
   const bodies = h.of('submit').map(c => JSON.stringify(c.body));
   assert.equal(new Set(bodies).size, 1, 'every resend is the same key and body');
   assert.equal(run.state, 'running');
@@ -351,7 +370,7 @@ test('a lost response or a 429 resends the same key and body; only retryFailed i
   assert.equal(run.state, 'failed');
   assert.equal(run.error, 'provider_error');
   h.runner.retryFailed();
-  await flush();
+  await h.flush();
   assert.equal(h.runner.getRuns().length, 1, 'the retry replaces the repeat slot');
   assert.notEqual(h.of('submit').at(-1).body.idempotencyKey, firstKey);
   assert.equal(run.idempotencyKey, h.of('submit').at(-1).body.idempotencyKey);
@@ -373,7 +392,7 @@ test('a 401 or a changed connection stops new work without switching identity', 
   g.runner.start(plan({ repeats: 5 }));
   gen.value = 2;
   g.runner.resume();
-  await flush();
+  await g.flush();
   assert.equal(g.of('submit').length, 3, 'resume binds the batch to the connection the person resumed with');
   gen.value = 3;
   await g.clock.advance(2000);
@@ -393,17 +412,17 @@ test('grading runs two at a time, a grading failure keeps the BLUE result and re
   await h.clock.advance(2000);
   assert.equal(h.grades.length, 2, 'at most two grading calls at once');
   waiters.shift()();
-  await flush();
+  await h.flush();
   const failed = h.runner.getRuns().find(r => r.gradeState === 'error');
   assert.equal(failed.state, 'completed');
   assert.equal(failed.gradeError, 'ai_unavailable');
   assert.equal(h.grades.length, 3);
-  while (waiters.length) { waiters.shift()(); await flush(); }
+  while (waiters.length) { waiters.shift()(); await h.flush(); }
   const jobsBefore = h.of('submit').length, pollsBefore = h.of('poll').length;
   assert.equal(h.runner.retryGrade(failed.runKey), true);
-  await flush();
+  await h.flush();
   waiters.shift()();
-  await flush();
+  await h.flush();
   assert.equal(failed.gradeState, 'graded');
   assert.equal(h.of('submit').length, jobsBefore);
   assert.equal(h.of('poll').length, pollsBefore);
@@ -413,7 +432,7 @@ test('grading runs two at a time, a grading failure keeps the BLUE result and re
 test('cancelAll cancels queued runs, running jobs and a job id that arrives after the click', async () => {
   let release;
   const handlers = {
-    submit: (call, calls, defaults) => calls.filter(c => c.route === 'submit').length === 2
+    submit: (call, calls, defaults) => call.body.idempotencyKey === h.runner.getRuns()[1].idempotencyKey
       ? new Promise(resolve => { release = () => resolve(defaults.submit(call)); })
       : defaults.submit(call),
     poll: call => ({ job: { id: call.path.split('/')[4], state: call.path.endsWith(h.runner.getRuns()[0].jobId) ? 'completed' : 'cancelled', result: { status: 'ok', findings: [] } } }),
@@ -421,12 +440,12 @@ test('cancelAll cancels queued runs, running jobs and a job id that arrives afte
   const h = harness({ runs: plan({ repeats: 5 }), handlers, grade: null });
   await h.start();
   h.runner.cancelAll();
-  await flush();
+  await h.flush();
   const runs = h.runner.getRuns();
   assert.deepEqual(runs.slice(3).map(r => r.state), ['cancelled', 'cancelled']);
   assert.equal(runs[1].state, 'submitting');
   release();
-  await flush();
+  await h.flush();
   assert.equal(h.of('cancel').length, 3, 'two running jobs and the late one');
   assert.equal(runs[1].state, 'cancelling');
   await h.clock.advance(2000);

@@ -6,6 +6,8 @@ import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import * as mupdf from '../dist/browser-pdf-vendor/mupdf.js';
 import {rewrite, warm} from '../dist/browser-pdf.mjs';
+import {prepare} from '../src/browser-pdf.mjs';
+import {parseToUnicode2Byte} from '../src/browser-pdf-source-font.mjs';
 
 const require = createRequire(import.meta.url);
 const pdfOracle = require('./helpers/pdf-oracle.cjs');
@@ -1283,5 +1285,570 @@ test('RAGAS table replacements retain the original numeric font and size', {skip
     const revisedCell = after.lines.find(line => line.text.trim() === replacement);
     assert.ok(originalCell && revisedCell, replacement);
     assert.deepEqual(revisedCell.chars.map(ch => [ch.font, ch.size.toFixed(2)]), originalCell.chars.map(ch => [ch.font, ch.size.toFixed(2)]));
+  }
+});
+
+/* ---- Phase 17: multi-show chains, link annotations and Type0 source fonts ---- */
+
+const NOTO_BYTES = new Uint8Array(readFileSync(new URL('../dist/recomposition-vendor/NotoSerif-Regular.ttf', import.meta.url)));
+
+function savePdf(doc) {
+  const buf = doc.saveToBuffer('garbage=compact');
+  try { return buf.asUint8Array().slice(); } finally { buf.destroy(); doc.destroy(); }
+}
+
+/* One page with simple Helvetica F1 and Times F2; links: [{rect, dest, quads?, indirectRect?}]. */
+function makeLinkedPdf(content, {links = [], rotate = 0, media = [0, 0, 612, 792]} = {}) {
+  const doc = new mupdf.PDFDocument();
+  const fonts = {F1: doc.addSimpleFont(new mupdf.Font('Helvetica'), 'Latin'), F2: doc.addSimpleFont(new mupdf.Font('Times-Roman'), 'Latin')};
+  const pageObj = doc.addPage(media, rotate, {Font: fonts}, content);
+  const annots = doc.newArray();
+  for (const l of links) {
+    const a = doc.newDictionary();
+    a.put('Type', doc.newName('Annot'));
+    a.put('Subtype', doc.newName('Link'));
+    const rect = doc.newArray();
+    l.rect.forEach(v => rect.push(v));
+    a.put('Rect', l.indirectRect ? doc.addObject(rect) : rect);
+    if (l.quads) { const q = doc.newArray(); l.quads.forEach(v => q.push(v)); a.put('QuadPoints', q); }
+    a.put('Dest', doc.newString(l.dest));
+    annots.push(doc.addObject(a));
+  }
+  if (links.length) pageObj.put('Annots', annots);
+  doc.insertPage(-1, pageObj);
+  return savePdf(doc);
+}
+
+/* Type0/Identity-H page; words are drawn as 2-byte glyph ids of the font. */
+function makeType0Pdf(lines, {noto = false, subset = false, tweak = null, size = 10} = {}) {
+  const doc = new mupdf.PDFDocument();
+  const font = noto ? new mupdf.Font('NotoSerif', NOTO_BYTES) : new mupdf.Font('Times-Roman');
+  const ref = doc.addFont(font);
+  const hex = (t) => '<' + [...t].map(ch => font.encodeCharacter(ch.codePointAt(0)).toString(16).padStart(4, '0')).join('') + '>';
+  const content = lines.map(([x, y, words, gap]) => 'BT /F1 ' + size + ' Tf 1 0 0 1 ' + x + ' ' + y + ' Tm [' + words.map(hex).join(' ' + (-gap) + ' ') + ']TJ ET').join('\n') + '\n';
+  doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, {Font: {F1: ref}}, content));
+  if (tweak) tweak(doc, ref.resolve(), font);
+  if (subset) doc.subsetFonts();
+  return savePdf(doc);
+}
+
+const fontUnits = (font, s) => [...s].reduce((sum, ch) => sum + font.advanceGlyph(font.encodeCharacter(ch.codePointAt(0)), 0) * 1000, 0);
+const HELV = new mupdf.Font('Helvetica');
+const NOTO = new mupdf.Font('NotoSerif', NOTO_BYTES);
+
+/* Structured-text chars with their box in PDF user space (x0..y1) and in the page view (disp). */
+function pageChars(pdf) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+  try {
+    const page = doc.loadPage(0);
+    const inv = mupdf.Matrix.invert(page.getTransform());
+    const box = (pts) => [Math.min(...pts.map(p => p[0])), Math.min(...pts.map(p => p[1])), Math.max(...pts.map(p => p[0])), Math.max(...pts.map(p => p[1]))];
+    const out = [];
+    page.toStructuredText('preserve-whitespace').walk({
+      onChar(c, origin, font, size, q, color) {
+        const pts = [0, 2, 4, 6].map(i => [q[i], q[i + 1]]);
+        const [x0, y0, x1, y1] = box(pts.map(([x, y]) => [inv[0] * x + inv[2] * y + inv[4], inv[1] * x + inv[3] * y + inv[5]]));
+        out.push({c, x0, y0, x1, y1, disp: box(pts), color: [...(color || [])], font: font.getName()});
+      },
+    });
+    return out;
+  } finally { doc.destroy(); }
+}
+
+/* Words on the baseline whose text contains needle, left to right; a word
+ * ends at a space or a > 1 pt gap (split text objects are separate stext lines). */
+function lineWordsOf(pdf, needle) {
+  const byLine = new Map();
+  for (const ch of pageChars(pdf)) {
+    const key = Math.round(ch.y0 * 2);
+    byLine.set(key, [...(byLine.get(key) || []), ch]);
+  }
+  for (const chars of byLine.values()) {
+    chars.sort((p, q) => p.x0 - q.x0);
+    if (!chars.map(ch => ch.c).join('').includes(needle.replace(/ /g, '')) && !chars.map(ch => ch.c).join('').includes(needle)) continue;
+    const words = [];
+    let cur = null;
+    for (const ch of chars) {
+      if (!ch.c.trim()) { cur = null; continue; }
+      if (cur && ch.x0 - cur.x1 > 1) cur = null;
+      if (!cur) words.push(cur = {t: '', x0: ch.x0, chars: []});
+      cur.t += ch.c;
+      cur.x1 = ch.x1;
+      cur.chars.push(ch);
+    }
+    return words;
+  }
+  assert.fail('no line containing ' + needle);
+}
+
+function wordEdit(pdf, needle, word, newText, id = word) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+  const [, , pw, ph] = doc.loadPage(0).getBounds();
+  doc.destroy();
+  const w = lineWordsOf(pdf, needle).find(x => x.t === word);
+  assert.ok(w, 'fixture word ' + word);
+  return {id, pageIndex: 0, rects: [dispRect(w.chars, pw, ph)], originalText: word, newText, source: 'tap'};
+}
+
+function dispRect(chars, pw, ph) {
+  const [x0, y0, x1, y1] = [0, 1, 2, 3].map(k => (k < 2 ? Math.min : Math.max)(...chars.map(c => c.disp[k])));
+  return {x: x0 / pw, y: y0 / ph, w: (x1 - x0) / pw, h: (y1 - y0) / ph};
+}
+
+/* Edit of chars [from, to) of a word, e.g. the "11" inside "[11]". */
+function partEdit(pdf, needle, word, from, to, newText) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+  const [, , pw, ph] = doc.loadPage(0).getBounds();
+  doc.destroy();
+  const chars = lineWordsOf(pdf, needle).find(x => x.t === word).chars.slice(from, to);
+  return {id: word + from, pageIndex: 0, rects: [dispRect(chars, pw, ph)], originalText: word.slice(from, to), newText, source: 'tap'};
+}
+
+function pageLinkInfo(pdf) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf').asPDF();
+  try {
+    const annots = doc.findPage(0).get('Annots');
+    const out = [];
+    for (let i = 0; !annots.isNull() && i < annots.resolve().length; i++) {
+      const a = annots.resolve().get(i).resolve();
+      const nums = (o) => (o.isNull() ? null : Array.from({length: o.resolve().length}, (_, k) => o.resolve().get(k).asNumber()));
+      out.push({rect: nums(a.get('Rect')), quads: nums(a.get('QuadPoints')), dest: a.get('Dest').isNull() ? null : a.get('Dest').asString()});
+    }
+    return out;
+  } finally { doc.destroy(); }
+}
+
+function pageContent(pdf) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf').asPDF();
+  try {
+    const c = doc.findPage(0).get('Contents');
+    const list = c.isArray() ? Array.from({length: c.length}, (_, i) => c.get(i)) : [c];
+    return list.map(s => new TextDecoder('latin1').decode(s.readStream().asUint8Array())).join('\n');
+  } finally { doc.destroy(); }
+}
+
+/* Dark pixels (gray < 128) of the page rendered at 1x inside a page-view box. */
+function inkIn(pdf, [x0, y0, x1, y1]) {
+  const doc = mupdf.Document.openDocument(pdf, 'application/pdf');
+  try {
+    const pix = doc.loadPage(0).toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceGray, false);
+    const w = pix.getWidth();
+    const px = pix.getPixels();
+    let n = 0;
+    for (let y = Math.floor(y0); y < Math.ceil(y1); y++) for (let x = Math.floor(x0); x < Math.ceil(x1); x++) if (px[y * w + x] < 128) n++;
+    pix.destroy();
+    return n;
+  } finally { doc.destroy(); }
+}
+
+/* PDF-space box of a word, or its page-view box with disp. */
+const wordBox = (pdf, needle, word, disp = false) => {
+  const w = lineWordsOf(pdf, needle).find(x => x.t === word);
+  assert.ok(w, 'output word ' + word);
+  const k = (c, i) => (disp ? c.disp[i] : [c.x0, c.y0, c.x1, c.y1][i]);
+  return [0, 1, 2, 3].map(i => (i < 2 ? Math.min : Math.max)(...w.chars.map(c => k(c, i))));
+};
+
+function assertNoOverlap(words, label) {
+  for (let i = 1; i < words.length; i++) assert.ok(words[i].x0 >= words[i - 1].x1 - 0.1, label + ': ' + words[i].t + ' overlaps ' + words[i - 1].t);
+}
+
+const GREEN = '0 1 0 rg 0 1 0 RG';
+
+/* The 2201.00978 p.0 citation line: black text, green citation numbers in their own TJ. */
+function citationPdf() {
+  const tj = (s) => '[' + s + ']TJ';
+  const line0 = [tj('(original)-368(TNT)92(-S)-368([)'), GREEN, tj('(11)'), '0 g 0 G', tj('(])-368(and)-368(Swin-T)-368([)'), GREEN, tj('(22)'), '0 g 0 G', tj('(].)-665(F)15(or)-368(COCO)-368(detec-)')].join('\n');
+  const content = 'BT /F2 9.963 Tf 11.955 TL 1 0 0 1 308.862 209.662 Tm ' + line0 + ' T* [(tion,)-377(PyramidTNT)92(-S)-351(achie)25(v)15(es)-351(42.0)-352(mAP)-351(with)-351(fe)25(wer)-352(com-)]TJ ET\n';
+  const draft = makeLinkedPdf(content);
+  const box = (word) => { const [x0, , x1] = wordBox(draft, 'original', word); return [x0, x1]; };
+  const [l11x0, l11x1] = box('[11]');
+  const [l22x0, l22x1] = box('[22].');
+  const links = [
+    {rect: [l11x0 + 2.3, 208.666, l11x1 - 2.3, 217.453], dest: 'cite.tnt'},
+    {rect: [l22x0 + 2.3, 208.666, l22x0 + 14.3, 217.453], dest: 'cite.liu2021swin'},
+  ];
+  return {pdf: makeLinkedPdf(content, {links}), links};
+}
+
+/* Each link still covers the centre of the glyphs it covered before. */
+function assertLinksFollow(before, after, srcPdf, outPdf, words) {
+  for (const [dest, word, outWord] of words) {
+    const l0 = before.find(l => l.dest === dest);
+    const l1 = after.find(l => l.dest === dest);
+    assert.ok(l1, 'link ' + dest + ' kept');
+    const [w0x0, , w0x1] = wordBox(srcPdf, 'TNT', word);
+    const [w1x0, , w1x1] = wordBox(outPdf, 'TNT', outWord);
+    const dx = (w1x0 + w1x1) / 2 - (w0x0 + w0x1) / 2;
+    assert.ok(Math.abs(l1.rect[0] - l0.rect[0] - dx) < 0.3 && Math.abs(l1.rect[2] - l0.rect[2] - dx) < 0.3, dest + ' moved with its glyphs by ' + dx.toFixed(2));
+    assert.equal(l1.rect[1], l0.rect[1]);
+  }
+}
+
+test('multi-show line with colour and font switches: first, middle and last word edits redistribute gaps and keep right margin, colour and font', async () => {
+  const TIMESF = new mupdf.Font('Times-Roman');
+  const words = [['Alpha', 'F1', '0 g'], ['beta', 'F1', '0 g'], ['red', 'F1', '1 0 0 rg'], ['times', 'F2', '0 g'], ['gamma', 'F2', '0 g'], ['delta', 'F1', '0 g'], ['omega', 'F1', '0 g']];
+  const width = (w, f) => fontUnits(f === 'F1' ? HELV : TIMESF, w) / 100;
+  const natural = words.reduce((s, [w, f]) => s + width(w, f), 0);
+  const lineW = natural + 6 * 3.5;
+  const gapUnits = ((lineW - natural) / 6 * 100).toFixed(3);
+  // each run of one font and colour is its own TJ; the gap after a run's last word stays in that run
+  const runs = [];
+  for (const [w, f, color] of words) {
+    const last = runs[runs.length - 1];
+    if (last && last.f === f && last.color === color) last.parts.push('(' + w + ')');
+    else runs.push({f, color, parts: ['(' + w + ')']});
+  }
+  const line0 = runs.map((r, i) => r.color + ' /' + r.f + ' 10 Tf [' + r.parts.join(' -' + gapUnits + ' ') + (i < runs.length - 1 ? ' -' + gapUnits : '') + ']TJ').join('\n');
+  const tail = ['and', 'all', 'the', 'tail', 'words'];
+  const tailGap = ((lineW - fontUnits(HELV, tail.join('')) / 100) / (tail.length - 1) * 100).toFixed(3);
+  const line1 = '0 g /F1 10 Tf [' + tail.map(w => '(' + w + ')').join(' -' + tailGap + ' ') + ']TJ';
+  const src = makeLinkedPdf('BT 1 0 0 1 72 700 Tm ' + line0 + '\n1 0 0 1 72 688 Tm ' + line1 + ' ET\n');
+  const before = lineWordsOf(src, 'Alpha');
+  assert.deepEqual(before.map(w => w.t), words.map(w => w[0]));
+  const out = await rewrite(src, [wordEdit(src, 'Alpha', 'Alpha', 'Omega'), wordEdit(src, 'Alpha', 'times', 'serif'), wordEdit(src, 'Alpha', 'omega', 'end')]);
+  const after = lineWordsOf(out, 'Omega');
+  assert.deepEqual(after.map(w => w.t), ['Omega', 'beta', 'red', 'serif', 'gamma', 'delta', 'end']);
+  assertNoOverlap(after, 'edited line');
+  assert.ok(Math.abs(after[0].x0 - before[0].x0) < 0.5, 'left edge kept');
+  assert.ok(Math.abs(after[6].x1 - before[6].x1) < 0.5, 'right margin kept: ' + after[6].x1 + ' vs ' + before[6].x1);
+  assert.deepEqual(after[2].chars.map(c => c.color.join(',')), ['1,0,0', '1,0,0', '1,0,0'], 'red word stays red');
+  assert.equal(after[3].chars[0].font, before[3].chars[0].font, 'serif drawn in the Times show');
+  assert.equal(after[0].chars[0].font, before[0].chars[0].font, 'first word keeps its font');
+  assert.ok(after[1].chars.every(c => c.color.join(',') === '0,0,0') && after[6].chars.every(c => c.color.join(',') === '0,0,0'), 'black words stay black');
+  assert.deepEqual(pageFontNames(out), ['F1', 'F2'], 'no fallback font');
+  assert.doesNotMatch(pageContent(out), /\((Omega|serif|end)\)\]?\s*TJ\s*\nET Q/, 'edits are spliced, not appended');
+});
+
+test('B1 post-redaction boundaries: Tj mid-word delete, a-side and b-side deletes across a show join', async () => {
+  const one = makeLinkedPdf('BT /F1 10 Tf 1 0 0 1 72 700 Tm (foo bar baz) Tj ET\n');
+  const out1 = await rewrite(one, [wordEdit(one, 'foo', 'bar', '')]);
+  const w1 = lineWordsOf(out1, 'foo');
+  assert.deepEqual(w1.map(w => w.t), ['foo', 'baz']);
+  assertNoOverlap(w1, 'Tj delete');
+  assert.match(pageContent(out1), /\[[^\]]*\(foo\)?[^\]]*-?\d[^\]]*\]TJ/, 'the hole is a numeric TJ adjustment');
+  assert.ok(pageFontNames(out1).every(n => n === 'F1' || n === 'F2'), 'no fallback font');
+
+  const chain = 'BT /F1 10 Tf 1 0 0 1 72 700 Tm [(one)-278(two)-278]TJ 1 0 0 rg [(red)-278(three)]TJ 0 g [-278(four)]TJ ET\n';
+  const src = makeLinkedPdf(chain);
+  const before = lineWordsOf(src, 'one');
+  const colors = (words) => Object.fromEntries(words.map(w => [w.t, w.chars[0].color.join(',')]));
+  for (const [word, kept] of [['two', ['one', 'red', 'three', 'four']], ['red', ['one', 'two', 'three', 'four']], ['three', ['one', 'two', 'red', 'four']]]) {
+    const out = await rewrite(src, [wordEdit(src, 'one', word, '')]);
+    const after = lineWordsOf(out, 'one');
+    assert.deepEqual(after.map(w => w.t), kept, 'delete ' + word);
+    assertNoOverlap(after, 'delete ' + word);
+    const c = colors(after);
+    if (c.red) assert.equal(c.red, '1,0,0', 'red stays red after deleting ' + word);
+    if (c.three) assert.equal(c.three, '1,0,0');
+    assert.equal(c.four, '0,0,0', 'four stays black after deleting ' + word);
+    assert.ok(Math.abs(after[0].x0 - before[0].x0) < 0.5);
+  }
+});
+
+test('B1 vanished green [(11)]TJ with a simultaneous earlier edit: no overlap, green kept, links kept and shifted', async () => {
+  const {pdf: src} = citationPdf();
+  const linksBefore = pageLinkInfo(src);
+  const single = await rewrite(src, [wordEdit(src, 'TNT', 'original', 'prior')]);
+  const sw = lineWordsOf(single, 'TNT');
+  assert.deepEqual(sw.map(w => w.t), ['prior', 'TNT-S', '[11]', 'and', 'Swin-T', '[22].', 'For', 'COCO', 'detec-']);
+  assert.ok(Math.abs(sw[8].x1 - lineWordsOf(src, 'TNT')[8].x1) < 0.5, 'right edge kept');
+  assert.ok(Math.abs(sw[1].x0 - sw[0].x1 - 5.33) < 0.6, 'gap after prior ' + (sw[1].x0 - sw[0].x1));
+  assertLinksFollow(linksBefore, pageLinkInfo(single), src, single, [['cite.tnt', '[11]', '[11]'], ['cite.liu2021swin', '[22].', '[22].']]);
+
+  const out = await rewrite(src, [wordEdit(src, 'TNT', 'original', 'prior'), partEdit(src, 'TNT', '[11]', 1, 3, '12')]);
+  const words = lineWordsOf(out, 'TNT');
+  assert.equal(words.map(w => w.t).join(' '), 'prior TNT-S [12] and Swin-T [22]. For COCO detec-');
+  assertNoOverlap(words, 'simultaneous');
+  const cite = words[2].chars;
+  assert.deepEqual(cite.map(c => c.color.join(',')), ['0,0,0', '0,1,0', '0,1,0', '0,0,0'], 'only 12 is green');
+  assert.ok(cite[3].x0 >= cite[2].x1 - 0.1, '] does not overlap 12');
+  const linksAfter = pageLinkInfo(out);
+  assert.equal(linksAfter.length, linksBefore.length, 'link annotations preserved');
+  assertLinksFollow(linksBefore, linksAfter, src, out, [['cite.tnt', '[11]', '[12]'], ['cite.liu2021swin', '[22].', '[22].']]);
+  assert.match(await pdfOracle.extractText(out, 0), /prior TNT-S \[12\] and Swin-T \[22\]\. For COCO detec-/);
+});
+
+test('B1 deleting a linked citation number drops its link like MuPDF redaction does', async () => {
+  const {pdf: src} = citationPdf();
+  const out = await rewrite(src, [partEdit(src, 'TNT', '[11]', 1, 3, '')]);
+  assert.deepEqual(pageLinkInfo(out).map(l => l.dest), ['cite.liu2021swin']);
+});
+
+/* Two ragged lines; "later" carries a link with QuadPoints and an indirect /Rect. */
+function linkedRaggedPdf(opts = {}) {
+  const content = 'BT /F1 10 Tf 1 0 0 1 72 700 Tm [(short)-278(text)-278(then)-278(later)-278(words)]TJ 1 0 0 1 72 688 Tm [(and)-278(a)-278(second)-278(line)-278(that)-278(runs)-278(much)-278(longer)]TJ ET\n';
+  const [x0, y0, x1, y1] = wordBox(makeLinkedPdf(content, opts), 'short', 'later');
+  return makeLinkedPdf(content, {...opts, links: [{rect: [x0, y0, x1, y1], quads: [x0, y1, x1, y1, x0, y0, x1, y0], dest: 'sec.later', indirectRect: true}]});
+}
+
+for (const [label, opts] of [['unrotated', {}], ['/Rotate 90', {rotate: 90}]]) {
+  test('B2 ' + label + ': a /Link with indirect /Rect and QuadPoints moves with the words after a shorter edit', async () => {
+    const src = linkedRaggedPdf(opts);
+    const [l0] = pageLinkInfo(src);
+    const out = await rewrite(src, [wordEdit(src, 'short', 'text', 'tx')]);
+    const [l1] = pageLinkInfo(out);
+    const [ax, ay] = wordBox(src, 'short', 'later');
+    const [bx, by] = wordBox(out, 'short', 'later');
+    const dx = bx - ax;
+    assert.ok(Math.abs(by - ay) < 0.05 && dx < -1, 'later moved left in PDF space by ' + dx.toFixed(2));
+    assert.equal(l1.dest, 'sec.later');
+    assert.ok(Math.abs(l1.rect[0] - l0.rect[0] - dx) < 0.2 && Math.abs(l1.rect[2] - l0.rect[2] - dx) < 0.2, 'rect shifted');
+    assert.deepEqual([l1.rect[1], l1.rect[3]], [l0.rect[1], l0.rect[3]]);
+    for (let k = 0; k < 8; k++) assert.ok(Math.abs(l1.quads[k] - l0.quads[k] - (k % 2 ? 0 : dx)) < 0.2, 'quad point ' + k);
+  });
+}
+
+/* A justified two-line paragraph (the second line reversed) with gaps of gap pt, optionally led by a Helvetica show. */
+function tightPdf(words, {font = 'F1', tz = 100, size = 10, gap = 2, lead = null} = {}) {
+  const unit = size * tz / 100 / 1000;
+  const tj = (ws) => '[' + ws.map(w => '(' + w + ')').join(' -' + (gap / unit).toFixed(3) + ' ') + ']TJ';
+  const head = lead ? '/F1 ' + size + ' Tf 100 Tz [(' + lead + ') -' + (gap / (size / 1000)).toFixed(3) + ']TJ ' : '';
+  const line = (ws) => head + '/' + font + ' ' + size + ' Tf ' + tz + ' Tz ' + tj(ws);
+  return makeLinkedPdf('BT 1 0 0 1 72 700 Tm ' + line(words) + ' 1 0 0 1 72 688 Tm ' + line([...words].reverse()) + ' ET\n');
+}
+
+test('B3 strictFit: a replacement wider than gap compression plus tracking is reported as edit_overflow', async () => {
+  const src = tightPdf(['one', 'two', 'three', 'four']);
+  await assert.rejects(rewrite(src, [wordEdit(src, 'one two', 'two', 'twentytwo')], {strictFit: true}), e => e.code === 'edit_overflow');
+});
+
+test('B3 one-glyph widening i -> w has no tracking capacity and never emits NaN', async () => {
+  const src = tightPdf(['a', 'i', 'b', 'c']);
+  const out = await rewrite(src, [wordEdit(src, 'a i', 'i', 'w')]);
+  assert.doesNotMatch(pageContent(out), /NaN|Infinity|null/);
+  // no gap or tracking room: without strictFit the glyph is drawn in its old slot
+  assert.equal(lineWordsOf(out, 'a').flatMap(w => w.chars).map(c => c.c).join(''), 'awbc');
+  await assert.rejects(rewrite(src, [wordEdit(src, 'a i', 'i', 'wwwww')], {strictFit: true}), e => e.code === 'edit_overflow');
+  // with room in the gaps the single glyph widens inline without tracking
+  const roomy = tightPdf(['a', 'i', 'b', 'c'], {gap: 6});
+  const wide = await rewrite(roomy, [wordEdit(roomy, 'a i', 'i', 'w')], {strictFit: true});
+  assert.doesNotMatch(pageContent(wide), /NaN|Infinity|null/);
+  assert.equal(lineWordsOf(wide, 'a w').map(w => w.t).join(' '), 'a w b c');
+});
+
+/* Numbers between single-glyph strings of the new word are tracking, in 1/1000 text space units. */
+function trackingUnits(content, word, hex = null) {
+  const glyphs = hex || [...word].map(ch => '\\(' + ch + '\\)');
+  const re = new RegExp(glyphs.join('\\s*(-?[\\d.]+)\\s*'), 'i');
+  const m = content.match(re);
+  return m ? m.slice(1).map(Number) : null;
+}
+
+test('B3 tracking stays within 0.010 em in a 90% Tz Times show next to a Helvetica show', async () => {
+  const T = new mupdf.Font('Times-Roman');
+  const pick = 'gammas';
+  const extra = (fontUnits(T, pick) - fontUnits(T, 'gamma')) * 10 * 0.9 / 1000;
+  // five gaps compress by 0.30 of their width; the rest needs half the tracking capacity
+  const gap = (extra - 0.5 * 0.010 * 10 * 0.9 * (pick.length - 1)) / (5 * 0.3);
+  const src = tightPdf(['alpha', 'beta', 'gamma', 'delta', 'kappa'], {font: 'F2', tz: 90, gap, lead: 'Lead'});
+  const out = await rewrite(src, [wordEdit(src, 'alpha beta', 'gamma', pick)], {strictFit: true});
+  const units = trackingUnits(pageContent(out), pick);
+  assert.ok(units && units.length === pick.length - 1, 'per-glyph tracked TJ');
+  for (const u of units) assert.ok(u > 0.1 && u <= 10 + 1e-6, 'tracking ' + u + ' within 0.010 em');
+  const after = lineWordsOf(out, 'alpha beta');
+  const before = lineWordsOf(src, 'alpha beta');
+  assert.equal(after.map(w => w.t).join(' '), 'Lead alpha beta gammas delta kappa');
+  assert.ok(Math.abs(after[5].x1 - before[5].x1) < 0.3, 'right edge kept');
+  assert.equal(after[0].chars[0].font, before[0].chars[0].font, 'Helvetica lead keeps its font');
+});
+
+test('B3 appended replacement text resets Tc/Tw/Ts/Tr so an outer 1 Tc does not leak', async () => {
+  const src = makeLinkedPdf('1 Tc 2 Tw BT /F1 10 Tf 1 0 0 1 72 700 Tm (alpha beta) Tj ET\n');
+  const out = await rewrite(src, [wordEdit(src, 'alpha', 'beta', 'gamma')]);
+  const content = pageContent(out);
+  assert.match(content, /BT 0 Tc 0 Tw 0 Ts 0 Tr/);
+  const [, tz, size] = content.match(/0 Tc 0 Tw 0 Ts 0 Tr\n[^\n]*?([\d.]+) Tz [^\n]*\/F1 ([\d.]+) Tf \(gamma\) Tj/).map(Number);
+  const g = lineWordsOf(out, 'gamma').find(w => w.t === 'gamma').chars;
+  const natural = (ch) => fontUnits(HELV, ch) * size * tz / 100 / 1000;
+  for (let i = 1; i < g.length; i++) assert.ok(Math.abs(g[i].x0 - g[i - 1].x0 - natural(g[i - 1].c)) < 0.05, 'no extra char spacing after ' + g[i - 1].c);
+});
+
+/* ---- Type0 / Identity-H source fonts ---- */
+
+const cidOf = (font, ch) => font.encodeCharacter(ch.codePointAt(0));
+const GLYPH_SET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ';
+
+/* /W with alternating c [w] and c c w entries for every glyph of GLYPH_SET. */
+function mixedWidths(doc, fontObj, font) {
+  const desc = fontObj.get('DescendantFonts').get(0).resolve();
+  const cids = [...new Set([...GLYPH_SET].map(ch => cidOf(font, ch)))].sort((p, q) => p - q);
+  const w = doc.newArray();
+  cids.forEach((cid, i) => {
+    const width = Math.round(font.advanceGlyph(cid, 0) * 1000);
+    w.push(cid);
+    if (i % 2) { w.push(cid); w.push(width); } else { const one = doc.newArray(); one.push(width); w.push(one); }
+  });
+  desc.put('W', w);
+  desc.put('DW', 1000);
+  return desc;
+}
+
+function identityGidStream(doc, count, zeroCid = -1) {
+  const bytes = new Uint8Array(count * 2);
+  for (let c = 0; c < count; c++) if (c !== zeroCid) { bytes[2 * c] = c >> 8; bytes[2 * c + 1] = c & 255; }
+  return doc.addStream(bytes, doc.newDictionary());
+}
+
+const TYPE0_VARIANTS = [
+  ['CIDFontType0 /W mixed', {noto: false, tweak: (doc, f, font) => mixedWidths(doc, f, font)}],
+  ['CIDFontType2 /Identity', {noto: true, tweak: (doc, f, font) => mixedWidths(doc, f, font).put('CIDToGIDMap', doc.newName('Identity'))}],
+  ['CIDFontType2 CIDToGIDMap stream', {noto: true, tweak: (doc, f, font) => mixedWidths(doc, f, font).put('CIDToGIDMap', identityGidStream(doc, 4096))}],
+];
+
+const type0Font = (noto) => (noto ? NOTO : new mupdf.Font('Times-Roman'));
+const type0Units = (noto, s) => fontUnits(type0Font(noto), s);
+
+/* Justified two lines of Type0 text (the second reversed) with gap pt between words. */
+const type0Paragraph = (words, opts, gap = 3) => makeType0Pdf([[72, 700, words, gap * 100], [72, 688, [...words].reverse(), gap * 100]], opts);
+
+const textOf = (pdf) => { const d = mupdf.Document.openDocument(pdf, 'application/pdf'); try { return d.loadPage(0).toStructuredText().asText().replace(/\s+/g, ' ').trim(); } finally { d.destroy(); } };
+
+for (const [label, opts] of TYPE0_VARIANTS) {
+  test('B5 ' + label + ': inline 2-byte rewrite redistributes gaps and keeps the right edge', async () => {
+    const words = ['Alpha', 'beta', 'gamma', 'delta'];
+    const src = type0Paragraph(words, opts);
+    const before = lineWordsOf(src, 'Alpha beta');
+    const out = await rewrite(src, [wordEdit(src, 'Alpha beta', 'beta', 'bet'), wordEdit(src, 'Alpha beta', 'delta', 'deltas')], {strictFit: true});
+    const after = lineWordsOf(out, 'Alpha bet');
+    assert.equal(after.map(w => w.t).join(' '), 'Alpha bet gamma deltas');
+    assertNoOverlap(after, label);
+    assert.ok(Math.abs(after[3].x1 - before[3].x1) < 0.3, 'right edge kept ' + after[3].x1 + ' vs ' + before[3].x1);
+    assert.deepEqual(pageFontNames(out), ['F1'], 'source Type0 font only');
+    assert.match(pageContent(out), /<[0-9a-f]{12}>/, 'bet as 2-byte hex codes');
+  });
+
+  test('B5 ' + label + ': 2-byte tracking stays within 0.010 em', async () => {
+    const words = ['Alpha', 'beta', 'gamma', 'delta'];
+    const font = type0Font(opts.noto);
+    const pick = 'gammas';
+    const extra = (type0Units(opts.noto, pick) - type0Units(opts.noto, 'gamma')) / 100;
+    const gap = (extra - 0.5 * 0.1 * (pick.length - 1)) / (3 * 0.3);
+    const src = makeType0Pdf([[72, 700, words, gap * 100], [72, 688, [...words].reverse(), gap * 100]], opts);
+    const out = await rewrite(src, [wordEdit(src, 'Alpha beta', 'gamma', pick)], {strictFit: true});
+    const hex = [...pick].map(ch => '<' + cidOf(font, ch).toString(16).padStart(4, '0') + '>');
+    const units = trackingUnits(pageContent(out), pick, hex);
+    assert.ok(units && units.length === pick.length - 1, 'per-glyph tracked hex TJ');
+    for (const u of units) assert.ok(u > 0.1 && u <= 10 + 1e-6, 'tracking ' + u);
+    assert.equal(lineWordsOf(out, 'Alpha beta').map(w => w.t).join(' '), 'Alpha beta gammas delta');
+  });
+
+  test('B5 ' + label + ': sole-text page keeps the source font for same-length and multi-word numerics', async () => {
+    const src = makeType0Pdf([[72, 700, ['1234'], 0]], opts);
+    const out = await rewrite(src, [wordEdit(src, '1234', '1234', '4321')]);
+    assert.equal(textOf(out), '4321');
+    assert.deepEqual(pageFontNames(out), ['F1'], 'redaction-dropped resource re-attached');
+    const wide = makeType0Pdf([[72, 700, ['123456'], 0]], opts);
+    const spaced = await rewrite(wide, [wordEdit(wide, '123456', '123456', '43 21')]);
+    assert.deepEqual(pageFontNames(spaced), ['F1'], 'multi-word numeric stays in the source font');
+    assert.doesNotMatch(pageContent(spaced), /null/);
+    assert.equal(textOf(spaced), '43 21');
+    const result = await prepare({file: {name: 'n.pdf', bytes: src}, edits: [{id: 'n', pageIndex: 0, before: '1234', after: '4321'}]});
+    assert.equal(result.verification.edits[0].fontSubstituted, false);
+    assert.equal(result.verification.edits[0].encoding, 'source-font');
+    const prepared = new Uint8Array(await result.file.arrayBuffer());
+    assert.equal(textOf(prepared), '4321');
+    assert.deepEqual(pageFontNames(prepared), ['F1']);
+  });
+}
+
+test('B5 spaceless Type0 font: 123456 -> 43 21 draws two words with a -250 TJ gap', async () => {
+  const digitsOnly = (doc, f, font) => {
+    const entries = [...'0123456789'].map(ch => '<' + cidOf(font, ch).toString(16).padStart(4, '0') + '> <' + ch.codePointAt(0).toString(16).padStart(4, '0') + '>');
+    const cmap = '/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n'
+      + entries.length + ' beginbfchar\n' + entries.join('\n') + '\nendbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end\n';
+    f.put('ToUnicode', doc.addStream(cmap, doc.newDictionary()));
+  };
+  const src = makeType0Pdf([[72, 700, ['123456'], 0]], {tweak: digitsOnly});
+  const out = await rewrite(src, [wordEdit(src, '123456', '123456', '43 21')]);
+  assert.deepEqual(pageFontNames(out), ['F1']);
+  const T = new mupdf.Font('Times-Roman');
+  const hex = (s) => '<' + [...s].map(ch => cidOf(T, ch).toString(16).padStart(4, '0')).join('') + '>';
+  assert.ok(pageContent(out).includes('[' + hex('43') + ' -250 ' + hex('21') + '] TJ'), 'words joined by -250, no space glyph');
+  const words = lineWordsOf(out, '43');
+  assert.equal(words.map(w => w.t).join(' '), '43 21');
+  for (const w of words) assert.ok(inkIn(out, wordBox(out, '43', w.t, true)) > 0, w.t + ' has ink');
+});
+
+test('B4 subset CIDFontType0: missing glyphs fall back, present glyphs stay native, all with ink', async () => {
+  const ab = makeType0Pdf([[72, 700, ['AB'], 0]], {subset: true});
+  const z = await rewrite(ab, [wordEdit(ab, 'AB', 'AB', 'Z')]);
+  assert.ok(pageFontNames(z).length > 1, 'Z is not in the AB subset: fallback font');
+  assert.ok(inkIn(z, wordBox(z, 'Z', 'Z', true)) > 0, 'fallback Z has ink');
+
+  const az = makeType0Pdf([[72, 700, ['AZ'], 0]], {subset: true});
+  const zz = await rewrite(az, [partEdit(az, 'AZ', 'AZ', 0, 1, 'Z')]);
+  assert.deepEqual(pageFontNames(zz), ['F1'], 'Z is drawn by the page: native');
+  assert.equal(textOf(zz).replace(/\s/g, ''), 'ZZ');
+  const firstZ = lineWordsOf(zz, 'Z')[0].chars[0];
+  assert.ok(inkIn(zz, firstZ.disp) > 0, 'native Z has ink');
+
+  const fi = makeType0Pdf([[72, 700, ['\ufb01A'], 0]], {subset: true});
+  const fiWord = lineWordsOf(fi, 'A')[0].t;
+  const fa = await rewrite(fi, [wordEdit(fi, 'A', fiWord, 'fA')]);
+  assert.ok(pageFontNames(fa).length > 1, 'only the fi ligature is in the subset, not f');
+  assert.equal(textOf(fa), 'fA');
+  assert.ok(inkIn(fa, wordBox(fa, 'fA', 'fA', true)) > 0);
+});
+
+test('B4 CIDFontType2 with CIDToGIDMap sending the needed CID to gid 0 falls back', async () => {
+  const src = makeType0Pdf([[72, 700, ['AB'], 0]], {noto: true, tweak: (doc, f, font) => mixedWidths(doc, f, font).put('CIDToGIDMap', identityGidStream(doc, 4096, cidOf(font, 'Z')))});
+  const out = await rewrite(src, [wordEdit(src, 'AB', 'AB', 'BZ')]);
+  assert.ok(pageFontNames(out).length > 1, 'gid 0 is .notdef: fallback font');
+  assert.equal(textOf(out), 'BZ');
+  assert.ok(inkIn(out, wordBox(out, 'BZ', 'BZ', true)) > 0);
+});
+
+test('B6 2-byte ToUnicode bfrange array indexes a non-BMP target before <0042>', async () => {
+  const cmap = '/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n'
+    + '1 beginbfrange\n<0010> <0011> [<D840DC3E> <0042>]\nendbfrange\n1 beginbfchar\n<0012> <0043>\nendbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end\n';
+  const map = parseToUnicode2Byte(cmap);
+  assert.equal(map.codeToCp.get(0x11), 0x42);
+  assert.equal(map.cpToCode.get(0x42), 0x11);
+  assert.equal(map.cpToCode.get(0x43), 0x12);
+  assert.notEqual(map.codeToCp.get(0x10), 0x42);
+  assert.equal(map.cpToCode.has(0x2003e), false, 'non-BMP target is not encodable');
+  assert.equal(parseToUnicode2Byte(cmap.replace('<0010> <0011> [<D840DC3E> <0042>]', '<0010> <0012> [<D840DC3E> <0042>]')), null, 'array length must match the range');
+  assert.equal(parseToUnicode2Byte(cmap.replace('1 begincodespacerange\n<0000> <FFFF>', '1 begincodespacerange\n<00> <FF>')), null, '1-byte codespace');
+  assert.equal(parseToUnicode2Byte(cmap.replace('<0012> <0043>', '<0012> <D800>')), null, 'lone surrogate');
+
+  const noto = (tweakToUnicode) => makeType0Pdf([[72, 700, ['BC'], 0]], {noto: true, tweak: (doc, f, font) => {
+    const b = cidOf(font, 'B');
+    const h = (n) => '<' + n.toString(16).padStart(4, '0') + '>';
+    const text = tweakToUnicode(b, h);
+    f.put('ToUnicode', doc.addStream(text, doc.newDictionary()));
+  }});
+  const src = noto((b, h) => cmap.replace('<0010> <0011> [<D840DC3E> <0042>]', h(b - 1) + ' ' + h(b) + ' [<D840DC3E> <0042>]').replace('<0012> <0043>', h(b + 1) + ' <0043>'));
+  assert.equal(textOf(src), 'BC');
+  const out = await rewrite(src, [wordEdit(src, 'BC', 'BC', 'CB')]);
+  assert.deepEqual(pageFontNames(out), ['F1'], 'B and C encode through the array slot');
+  assert.equal(textOf(out), 'CB');
+});
+
+test('B6 non-Identity-H, non-embedded and ambiguous Type0 fonts fall back', async () => {
+  const customCMap = (doc, f) => {
+    const cm = '/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Custom def 1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0000> <FFFF> 0 endcidrange endcmap CMapName currentdict /CMap defineresource pop end end';
+    const dict = doc.newDictionary();
+    dict.put('Type', doc.newName('CMap'));
+    dict.put('CMapName', doc.newName('Custom'));
+    f.put('Encoding', doc.addStream(cm, dict));
+  };
+  const notEmbedded = (doc, f) => f.get('DescendantFonts').get(0).resolve().get('FontDescriptor').resolve().delete('FontFile2');
+  const twoObjects = () => {
+    const doc = new mupdf.PDFDocument();
+    const ref = doc.addFont(NOTO);
+    const hex = (t) => '<' + [...t].map(ch => cidOf(NOTO, ch).toString(16).padStart(4, '0')).join('') + '>';
+    doc.insertPage(-1, doc.addPage([0, 0, 612, 792], 0, {Font: {F1: ref, F2: doc.addObject(ref.resolve())}},
+      'BT /F1 10 Tf 1 0 0 1 72 700 Tm [' + hex('Alpha') + ']TJ /F2 10 Tf 1 0 0 1 72 680 Tm [' + hex('beta') + ']TJ ET\n'));
+    return savePdf(doc);
+  };
+  for (const [label, src] of [
+    ['custom CMap encoding', makeType0Pdf([[72, 700, ['Alpha'], 0]], {noto: true, tweak: customCMap})],
+    ['not embedded', makeType0Pdf([[72, 700, ['Alpha'], 0]], {noto: true, tweak: notEmbedded})],
+    ['two font objects with one BaseFont', twoObjects()],
+  ]) {
+    const out = await rewrite(src, [wordEdit(src, 'Alpha', 'Alpha', 'Omega')]);
+    assert.ok(pageFontNames(out).some(n => n !== 'F1' && n !== 'F2'), label + ': fallback font');
+    assert.match(textOf(out), /Omega/, label);
   }
 });

@@ -43,6 +43,7 @@
     hash_mismatch: '선택한 파일이 저장된 작업의 원본 PDF와 다릅니다.',
     aborted: '작업을 취소했습니다.',
     edit_reflow_failed: '문단 재정렬에 실패했습니다. 문구를 줄이거나 더 긴 고유 구절을 선택하세요.',
+    edit_verify_failed: 'PDF 수정 검증에 실패했습니다. 수정 위치를 확인하세요.',
   });
 
   const INTEGRATOR_NODES = Object.freeze({
@@ -231,7 +232,7 @@
 
   function canonicalSpecKey(sourceSha256, boothEdits, wsEdits) {
     return JSON.stringify({
-      v: 'p15',
+      v: 'p17',
       h: sourceSha256,
       b: boothEdits.map(normBoothEdit),
       w: wsEdits.map(normWsEdit),
@@ -1181,6 +1182,7 @@
       const ws = workspaceApi();
       const existing = ws && typeof ws.getCurrentOutput === 'function' ? ws.getCurrentOutput() : null;
       if (!existing || !existing.file || !HEX64.test(existing.sha256 || '') || existing.revision !== revisionAt) return null;
+      if (reflowFailed(existing.verification)) return null;
       const bytes = await readBytes(existing.file);
       if (!bytes || !hasPdfMagic(bytes) || await sha256Hex(bytes) !== existing.sha256) return null;
       return {bytes, sha256: existing.sha256};
@@ -1190,6 +1192,10 @@
       const usePara = wsEdits.some(e => /^(paragraph|layout):/.test(String(e.segmentId || '')));
       const para = paragraphPdfApi();
       return usePara && para && typeof para.prepare === 'function' ? para : browserPdfApi();
+    }
+
+    function checkExportVerification(exporter, res) {
+      if (reflowFailed(res && res.verification)) throw makeError(exporter === paragraphPdfApi() ? 'edit_reflow_failed' : 'edit_verify_failed');
     }
 
     async function exportWorkspaceEdits(clean, wsEdits, revisionAt, signal) {
@@ -1204,6 +1210,7 @@
         revision: revisionAt,
         signal,
       });
+      checkExportVerification(exporter, res);
       const outBytes = res && res.file ? await readBytes(res.file) : null;
       if (!outBytes || !hasPdfMagic(outBytes)) throw makeError('engine_unavailable');
       const outSha = await sha256Hex(outBytes);
