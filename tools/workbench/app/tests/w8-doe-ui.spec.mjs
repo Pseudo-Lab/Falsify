@@ -1119,3 +1119,35 @@ test('DOE view displays anonymous server queue load on open and stays hidden whe
     '서버 현황 · 실행 중 3 / 15 · 대기 0 (여유) · claude-opus-5 2, gemini-4-neon 1');
   t.view.destroy();
 });
+
+test('multiple Claude models group into one dropdown box with live selection summary and Escape close', async () => {
+  const multiCaps = { ...CAPS, models: ['claude-fable-5-2', 'claude-opus-5-6', 'claude-opus-5-5', 'claude-opus-5', 'gpt-6.3-astra', 'gemini-4-neon'] };
+  const doc = makeDoc();
+  const host = doc.createElement('section');
+  const { team } = makeTeam();
+  team.aiRequest = async (_base, path) => (path === '/v1/ai/capabilities' ? multiCaps : {});
+  const { core, rec } = makeCore();
+  const view = mount(host, {
+    doc, team, core, storage: makeStorage(), prompts: PROMPTS, crypto: globalThis.crypto, paperSync: PaperSync,
+    csv: { triggerDownload() {} }, blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
+    grading: { canScore: () => true }, config: { hostedAi: { apiBase: AI } },
+  });
+  mounted.push(view);
+  await view.ready;
+  const group = host.all().find(n => n.id === 'w8-doe-claude-group');
+  assert.ok(group, 'Claude models are grouped in #w8-doe-claude-group');
+  const summary = group.children[0];
+  assert.equal(summary.textContent, 'Claude · claude-fable-5-2');
+  assert.equal(group.getAttribute('data-selected'), 'true');
+  const checks = group.all().filter(n => n.tagName === 'INPUT' && n.type === 'checkbox');
+  assert.equal(checks.length, 4);
+  checks[1].checked = true;
+  checks[1].dispatchEvent(new Event('change'));
+  assert.equal(summary.textContent, 'Claude · 2개 선택');
+  assert.deepEqual(rec.specs.at(-1).models, ['claude-fable-5-2', 'gemini-4-neon', 'claude-opus-5-6']);
+  group.open = true;
+  const esc = new Event('keydown'); esc.key = 'Escape';
+  group.dispatchEvent(esc);
+  assert.equal(group.open, false);
+  view.destroy();
+});

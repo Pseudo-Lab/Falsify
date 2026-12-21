@@ -446,18 +446,51 @@
       on(select, 'change', () => { st.effortByModel[model] = select.value; paintPreview(); });
       return select;
     }
-    function modelRow(model) {
+    function modelRow(model, onToggle) {
       const select = effortSelect(model);
       const box = checkbox(model, st.models.has(model), checked => {
         if (checked) st.models.add(model); else st.models.delete(model);
         select.disabled = !checked || !modelEfforts(model, st.caps).length;
+        onToggle?.();
         paintPreview();
       });
       return el(doc, 'div', { className: 'w8-doe-model' }, box, select);
     }
+    function claudeSummary(claudeModels) {
+      const picked = claudeModels.filter(m => st.models.has(m));
+      if (!picked.length) return 'Claude · 선택 안 함';
+      return picked.length === 1 ? 'Claude · ' + picked[0] : 'Claude · ' + picked.length + '개 선택';
+    }
+    function claudeGroup(claudeModels) {
+      const summary = el(doc, 'summary', { className: 'w8-doe-group-btn' });
+      const details = el(doc, 'details', { className: 'w8-doe-group', id: 'w8-doe-claude-group' });
+      const sync = () => {
+        summary.textContent = claudeSummary(claudeModels);
+        details.setAttribute('data-selected', String(claudeModels.some(m => st.models.has(m))));
+      };
+      const menu = el(doc, 'div', { className: 'w8-doe-group-menu' }, ...claudeModels.map(m => modelRow(m, sync)));
+      details.append(summary, menu);
+      on(details, 'keydown', event => {
+        if (event.key !== 'Escape' || !details.open) return;
+        event.preventDefault();
+        details.open = false;
+        summary.focus?.();
+      });
+      sync();
+      return details;
+    }
     function paintModels() {
       const models = Array.isArray(st.caps?.models) ? st.caps.models : [];
-      n.models.replaceChildren(...models.map(modelRow));
+      const claude = models.filter(m => m.startsWith('claude-'));
+      if (claude.length < 2) { n.models.replaceChildren(...models.map(m => modelRow(m))); return; }
+      const nodes = [];
+      let placed = false;
+      for (const model of models) {
+        if (model.startsWith('claude-')) {
+          if (!placed) { nodes.push(claudeGroup(claude)); placed = true; }
+        } else nodes.push(modelRow(model));
+      }
+      n.models.replaceChildren(...nodes);
     }
     function factorSelect(key, label) {
       const select = el(doc, 'select', { 'aria-label': label }, ...LEVEL_LABELS.map(([value, text]) => el(doc, 'option', { value, text })));
@@ -825,11 +858,16 @@
       void loadAttachments(false);
       void loadTeamPrompts(false);
     }
+    function onDocClick(event) {
+      const group = n.models.all ? n.models.all().find(x => x.id === 'w8-doe-claude-group') : doc.getElementById?.('w8-doe-claude-group');
+      if (group?.open && (!group.contains || !group.contains(event.target))) group.open = false;
+    }
     function destroy() {
       st.destroyed = true;
       clearDetailUi();
       root.removeEventListener?.('storage', onStorage);
       doc.removeEventListener('falsify:w8-paper-sync', onSync);
+      doc.removeEventListener('click', onDocClick);
       if (st.clock) root.clearInterval(st.clock);
       if (st.queueClock) root.clearInterval(st.queueClock);
       st.runner?.destroy();
@@ -839,6 +877,7 @@
     host.replaceChildren(buildHead(), buildPapers(), buildFactors(), buildQueue(), buildDashboard());
     root.addEventListener?.('storage', onStorage);
     doc.addEventListener('falsify:w8-paper-sync', onSync);
+    doc.addEventListener('click', onDocClick);
     paintPrompts();
     const ready = loadCaps().then(() => {
       paintModels();

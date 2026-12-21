@@ -24,7 +24,7 @@ repository):
 | `HOSTED_AI_CLI_SOCKET` | yes | Unix socket of `cli_broker` (production `/run/falsify-cli/broker.sock`). The runtime exits 2 with `configuration error: HOSTED_AI_CLI_SOCKET is required` when it is unset. The runtime user must be in the socket group (`falsify-production`). |
 | `HOSTED_AI_BIND` | no | Bind address (default `127.0.0.1`). |
 | `HOSTED_AI_PORT` | no | Bind port (default `8787`). |
-| `HOSTED_AI_MODELS` | no | Comma-separated model allowlist. Production: `claude-fable-5-2,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon`. |
+| `HOSTED_AI_MODELS` | no | Comma-separated model allowlist. Production: `claude-fable-5-2,claude-opus-5-6,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon`. |
 | `HOSTED_AI_DEFAULT_MODEL` | no | Default model (must be in the allowlist). |
 | `HOSTED_AI_BLUE_DEFAULT_MODEL` | no | Default for BLUE when a client omits its model. Production uses `gemini-4-neon`; BLUE Gemini accepts `low`, `medium`, `high` and `xhigh` effort. |
 | `HOSTED_AI_DEFAULT_EFFORT` | no | Default effort (must be in the effort allowlist). |

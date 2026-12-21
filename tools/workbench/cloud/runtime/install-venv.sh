@@ -165,7 +165,7 @@ if [ ! -e "$ENV_FILE" ]; then
 # Optional overrides:
 # HOSTED_AI_BIND=127.0.0.1
 # HOSTED_AI_PORT=8787
-# HOSTED_AI_MODELS=claude-fable-5-2,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon
+# HOSTED_AI_MODELS=claude-fable-5-2,claude-opus-5-6,claude-opus-5-5,claude-opus-5,gpt-6.3-astra,gemini-4-neon
 # HOSTED_AI_DEFAULT_MODEL=claude-opus-5-5
 # HOSTED_AI_BLUE_DEFAULT_MODEL=gemini-4-neon
 # HOSTED_AI_DEFAULT_EFFORT=high

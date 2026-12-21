@@ -3095,6 +3095,7 @@ test('exact gemini-4-neon maps to agy-cli, defaults BLUE via AI_BLUE_DEFAULT_MOD
   const wranglerJson = JSON.parse(wranglerRaw.split('\n').filter(line => !/^\s*\/\//.test(line)).join('\n'));
   assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('gemini-4-neon'));
   assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('claude-opus-5'));
+  assert.ok(wranglerJson.vars.AI_MODELS.split(',').includes('claude-opus-5-6'));
   assert.equal(wranglerJson.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
   assert.equal(wranglerJson.env.staging.vars.AI_BLUE_DEFAULT_MODEL, 'gemini-4-neon');
   assert.equal(wranglerJson.env.staging.vars.AI_MODELS, wranglerJson.vars.AI_MODELS);
