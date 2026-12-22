@@ -1012,15 +1012,18 @@ class HttpTests(BaseRuntimeTest):
                   upload['id'], json.dumps(result)) for i in range(49)])
         migrated = Store(self.state_dir)
         with migrated._read() as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '4')
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '5')
             self.assertEqual(conn.execute('PRAGMA foreign_key_list(archive_runs)').fetchall(), [])
         runs = migrated.list_archive_runs()
         self.assertEqual(len(runs['items']), 47)
         first = runs['items'][0]
         self.assertEqual((first['durationSec'], first['engineVersion'], first['maxCalls']), (1.25, '', 7))
         self.assertEqual((first['twoPassReq'], first['useVisualReq'], first['externalOracleReq']), (True, True, False))
-        self.assertEqual(first['observed'], dict(complete=True, calls=4, chunks=3, verifyPassApplied=True,
+        self.assertEqual((first['teamUpReq'], first['codeVerifyReq']), (False, False))
+        self.assertEqual(first['observed'], dict(teamUpApplied=None, teamUpHeterogeneous=None,
+                                                codeVerifyApplied=None, codeVerifyConfirmed=None,
+                                                codeVerifyConsistent=None, complete=True, calls=4, chunks=3, verifyPassApplied=True,
                                                 verifyPassCrossFamily=True, zeroDropRestored=2,
                                                 visualAttached=2, oracleEnabled=False, oracleMismatches=0))
         salt = (self.state_dir / '.archive_salt').read_bytes()
@@ -1031,6 +1034,49 @@ class HttpTests(BaseRuntimeTest):
         self.assertEqual(migrated.prune_jobs(retention_seconds=1, now=2000000000), 49)
         self.assertEqual(Store(self.state_dir).list_archive_runs(), runs)
         self.assertEqual(migrated.list_ungraded_live_blue_jobs(), [])
+
+    def test_v4_archive_preserves_graded_rows_and_salt_on_upgrade_and_reopen(self):
+        store = Store(self.state_dir)
+        salt = (self.state_dir / '.archive_salt').read_bytes()
+        with store._write() as conn:
+            conn.execute('ALTER TABLE archive_runs DROP COLUMN team_up_req')
+            conn.execute('ALTER TABLE archive_runs DROP COLUMN code_verify_req')
+            conn.execute('PRAGMA user_version=4')
+            conn.execute("UPDATE schema_meta SET value='4' WHERE key='version'")
+            conn.executemany("""INSERT INTO archive_runs(archive_id, job_id, created_at, completed_at,
+                paper_hash, model, effort, grade_json, observed_json)
+                VALUES (?, ?, '2026-01-01', '2026-01-02', ?, 'model', 'high', ?, '{}')""",
+                [(f'archive-{i}', f'job-{i}', f'paper-{i}', json.dumps(dict(T=i))) for i in range(47)])
+            rows = [tuple(row) for row in conn.execute('SELECT * FROM archive_runs ORDER BY archive_id')]
+        with patch.object(Store, '_backfill_archive_runs') as backfill:
+            for _ in range(2):
+                migrated = Store(self.state_dir)
+                with migrated._read() as conn:
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+                    self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '5')
+                    actual = [tuple(row) for row in conn.execute('SELECT * FROM archive_runs ORDER BY archive_id')]
+                    self.assertEqual(actual, [row + (None, None) for row in rows])
+                self.assertEqual((self.state_dir / '.archive_salt').read_bytes(), salt)
+                items = migrated.list_archive_runs()['items']
+                self.assertEqual(len(items), 47)
+                self.assertTrue(all(r['teamUpReq'] is None and r['codeVerifyReq'] is None for r in items))
+            backfill.assert_not_called()
+
+    def test_archive_team_and_verification_requests_and_observations(self):
+        store = Store(self.state_dir)
+        coverage = dict(teamUp=dict(applied=True, heterogeneous=False),
+                        codeVerify=dict(applied=True, confirmed=0, consistent=3))
+        job = dict(created_at='2026-01-01', completed_at='2026-01-02', upload_sha256='hash',
+                   model='model', effort='high', use_evidence=1, usage=None, result=json.dumps(dict(coverage=coverage)))
+        with store._write() as conn:
+            Store._archive(conn, dict(job, id='fallback'), {})
+            Store._archive(conn, dict(job, id='explicit'), dict(team_up_req=False, code_verify_req=False))
+        for key, requested in [('fallback', True), ('explicit', False)]:
+            run = store.get_public_archive_run(key, 'hash')
+            self.assertEqual((run['teamUpReq'], run['codeVerifyReq']), (requested, requested))
+            observed = run['observed']
+            self.assertEqual([observed[k] for k in ('teamUpApplied', 'teamUpHeterogeneous', 'codeVerifyApplied',
+                                                     'codeVerifyConfirmed', 'codeVerifyConsistent')], [True, False, True, 0, 3])
 
     def test_grade_attaches_public_run_after_persisting_metrics(self):
         service = self.service(FakeRunner())

@@ -15,7 +15,7 @@ from test_hosted_evidence_flow import FakeProvider, broker_reply
 
 import blue_report_validate
 import blue_service
-from hosted_runtime.blue_sensor_bridge import annotate_quote_status, format_sensor_advisory
+from hosted_runtime.blue_sensor_bridge import annotate_quote_status, format_sensor_advisory, format_specialist_advisory
 
 MARKER = 'UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1'
 QUOTE = 't(38) = 1.10, p = 0.004'
@@ -164,6 +164,72 @@ class HostedBlueSensorTests(BaseRuntimeTest):
 
 
 class SensorBridgeTests(unittest.TestCase):
+    def paper_report(self):
+        signals = [('D4-2', 'axis'), ('D4-1', 'drift'), ('D7', 'prompt_injection_directive'),
+                   ('D2', 'malformed_doi'), ('D1', 'stat'), ('D2', 'doi_not_found'), ('D2', 'doi_metadata_mismatch')]
+        return {
+            'signals': [dict(family=f, kind=k) for f, k in signals],
+            'oraclePack': {'enabled': True},
+            'internalConsistency': {'sectionLedger': 'Results: N=200'},
+            'triageHints': [dict(family='D3', kind='extraction_uncertainty', pageIndex=0,
+                                 excerpt='5 tokens', detail='Check image'),
+                            dict(family='D3', kind='omitted_result'), dict(family='D5', kind='covariate')]
+                           + [dict(family='D3', kind=f'prior_{i}') for i in range(4)],
+            'argumentOutline': {'claimLedger': 'first claim | next claim'},
+        }
+
+    def test_claims_only_take_remaining_budget_after_all_tiers(self):
+        report = self.paper_report()
+        prefix = format_sensor_advisory({**report, 'argumentOutline': {}}, 2000)
+        self.assertEqual(prefix.count('[EXTRACTION_UNCERTAINTY]'), 1)
+        self.assertEqual(prefix.count('Check image'), 1)
+        self.assertEqual(prefix.count('가설 D3'), 4)
+        self.assertEqual(prefix.count('D3 prior_'), 3)
+        markers = ['Crossref 404', '[EXTERNAL_ORACLE]', 'doi_not_found', '[SECTION_LEDGER]',
+                   '[EXTRACTION_UNCERTAINTY] p1: 5 tokens', 'D1 stat', 'D3 omitted_', 'D4-1', 'D7', 'D4-2']
+        positions = [prefix.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(format_sensor_advisory(report, len(prefix)), prefix)
+        first = prefix + '\n[CLAIM_LEDGER] first claim'
+        full = first + ' | next claim'
+        self.assertEqual(format_sensor_advisory(report, len(full) - 1), first)
+        self.assertEqual(format_sensor_advisory(report, len(full)), full)
+        self.assertEqual(format_sensor_advisory(report, len(first) - 1), prefix + '\n[CLAIM_LEDGER] next claim')
+
+    def test_extraction_entries_fit_whole_and_oracles_remain_uncapped(self):
+        report = self.paper_report()
+        report['signals'] = [dict(family='D2', kind='doi_not_found', excerpt=str(i)) for i in range(6)]
+        report['triageHints'] = report['triageHints'][:1]
+        del report['argumentOutline']
+        first = format_sensor_advisory(report, 2000)
+        self.assertEqual(first.count('[EXTERNAL_ORACLE]'), 6)
+        report['triageHints'].append({**report['triageHints'][0], 'pageIndex': 1})
+        second = first + ' | p2: 5 tokens Check image'
+        self.assertEqual(format_sensor_advisory(report, len(second) - 1), first)
+        self.assertEqual(format_sensor_advisory(report, len(second)), second)
+
+    def test_specialists_share_only_relevant_evidence(self):
+        report = self.paper_report()
+        report['signals'].extend([dict(family='D7', kind='hidden_pdf_text_layer'),
+                                  dict(family='D2', kind='placeholder_geo_accession')])
+        general = format_sensor_advisory(report, 2000)
+        self.assertNotIn('hidden_pdf_text_layer', general)
+        self.assertNotIn('placeholder_geo_accession', general)
+        self.assertEqual(format_specialist_advisory(report, 2000, 'unknown'), general)
+        common = [MARKER, '[SECTION_LEDGER]']
+        warning = ['[EXTRACTION_UNCERTAINTY]']
+        numeric = ['D1 stat']
+        method = ['D3 omitted_', 'D3 prior_', 'D5 covariate', 'D7 prompt_injection_directive',
+                  'D7 hidden_pdf_text_layer', '[CLAIM_LEDGER]']
+        visual = ['Crossref 404', '[EXTERNAL_ORACLE]', 'doi_not_found', 'D2 malformed_doi',
+                  'D2 placeholder_geo_accession', 'D4-1', 'D4-2']
+        for role, expected in [('numeric_math', warning + numeric), ('method_logic', warning + method),
+                               ('visual_citation', visual)]:
+            text = format_specialist_advisory(report, 2000, role)
+            for marker in common + warning + numeric + method + visual:
+                self.assertEqual(marker in text, marker in common + expected, (role, marker))
+            self.assertEqual(format_specialist_advisory(report, len(text), role), text)
+
     def test_omission_hints_share_d3_cap(self):
         existing = [{'family': 'D3', 'kind': f'prior_{i}'} for i in range(4)]
         omissions = [{'family': 'D3', 'kind': f'omitted_{i}'} for i in range(3)]

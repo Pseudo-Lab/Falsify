@@ -16,6 +16,7 @@
   const FACTORS = [
     ['model', '모델', false], ['promptLabel', '프롬프트', false], ['twoPass', '2단계 검증', true],
     ['useVisual', '시각 입력', true], ['externalOracle', '외부 오라클', true],
+    ['teamUp', '팀업 분업', true], ['codeVerify', '수치 검증', true],
   ];
   const METRICS = {
     weightedRecall: m => m.weightedRecall, strictRecall: m => m.strictRecall,
@@ -49,22 +50,26 @@
       durationSec: null, usage: null };
   }
   function cellKeyOf(cell) {
-    return [cell.model, cell.prompt.id, 'tp' + onOff(cell.twoPass), 'vis' + onOff(cell.useVisual), 'orc' + onOff(cell.externalOracle)].join('|');
+    const base = [cell.model, cell.prompt.id, 'tp' + onOff(cell.twoPass), 'vis' + onOff(cell.useVisual), 'orc' + onOff(cell.externalOracle)].join('|');
+    return base + (cell.teamUp ? '|tuON' : '') + (cell.codeVerify ? '|cvON' : '');
   }
-  function visualLevels(model, levels, caps, notes) {
-    if (sibling('FalsifyW8Blue', './w8-blue.js').supportsVisual(model, caps)) return levels;
+  function visualLevels(model, levels, caps, notes, { teamUp }) {
+    if (sibling('FalsifyW8Blue', './w8-blue.js').supportsVisual(model, caps, teamUp)) return levels;
     const kept = levels.filter(v => !v);
     if (kept.length < levels.length) {
-      notes.push(model + (kept.length ? ': 시각 입력 미지원 — 시각 입력 OFF로만 실행합니다.' : ': 시각 입력 미지원 — 시각 입력 ON만 선택되어 이 모델을 건너뜁니다.'));
+      notes.push(model + ' · 팀업 ' + onOff(teamUp) + (kept.length
+        ? ': 시각 입력 미지원 — 시각 입력 OFF로만 실행합니다.' : ': 시각 입력 미지원 — 시각 입력 ON만 선택되어 이 조합을 건너뜁니다.'));
     }
     return kept;
   }
   function matrixCells(spec, caps, notes) {
     const cells = [];
-    for (const model of new Set(spec.models)) {
-      const visual = visualLevels(model, toggles(spec.useVisualLevels), caps, notes);
+    for (const model of new Set(spec.models)) for (const teamUp of toggles(spec.teamUpLevels)) {
+      const visual = visualLevels(model, toggles(spec.useVisualLevels), caps, notes, { teamUp });
       for (const prompt of spec.prompts) for (const twoPass of toggles(spec.twoPassLevels)) for (const useVisual of visual) {
-        for (const externalOracle of toggles(spec.externalOracleLevels)) cells.push({ model, prompt, twoPass, useVisual, externalOracle });
+        for (const externalOracle of toggles(spec.externalOracleLevels)) for (const codeVerify of toggles(spec.codeVerifyLevels)) {
+          cells.push({ model, prompt, twoPass, useVisual, externalOracle, teamUp, codeVerify });
+        }
       }
     }
     return cells;
@@ -75,6 +80,7 @@
       paperHash: paper.hash, paperLabel: paper.label || paperTag(paperIndex), cellKey, model: cell.model,
       effort: (spec.effortByModel || {})[cell.model] || '', promptId: cell.prompt.id, promptLabel: cell.prompt.label,
       promptText: cell.prompt.text, privatePrompt: cell.prompt.privatePrompt === true, twoPass: cell.twoPass,
+      teamUp: cell.teamUp, codeVerify: cell.codeVerify,
       useVisual: cell.useVisual, externalOracle: cell.externalOracle, repeatIndex, maxCalls: spec.maxCalls || 0,
       ...(paper.hasAnswerKey !== undefined ? { hasAnswerKey: paper.hasAnswerKey } : {}), ...runDefaults(),
     };
@@ -185,17 +191,17 @@
   }
   function cellRows(runs) {
     return [...groupBy(runs, r => r.cellKey).values()].map(group => {
-      const { cellKey, model, promptLabel, twoPass, useVisual, externalOracle } = group[0];
+      const { cellKey, model, promptLabel, twoPass, useVisual, externalOracle, teamUp, codeVerify } = group[0];
       const flags = group.filter(isCleanRun).map(r => r.metrics.cleanFlagCount);
       const n = flags.length, flaggedRuns = flags.filter(x => x > 0).length;
       const perPaper = [...groupBy(group, r => r.paperIndex)].map(([paperIndex, list]) =>
         ({ paperIndex, weightedRecall: stat(list.filter(scored).map(r => r.metrics.weightedRecall)) }));
-      return { cellKey, model, promptLabel, twoPass, useVisual, externalOracle, plannedN: group.length, ...quality(group),
+      return { cellKey, model, promptLabel, twoPass, useVisual, externalOracle, teamUp, codeVerify, plannedN: group.length, ...quality(group),
         cleanControl: { n, flaggedRuns, flagRate: n ? flaggedRuns / n : null, meanFlags: stat(flags).mean },
         durationSec: stat(group.filter(r => !isCleanRun(r)).map(r => r.durationSec)), perPaper };
     });
   }
-  // Stratum = paper + the other four factors; repeats are averaged inside the stratum first.
+  // Stratum = paper + the other factors; repeats are averaged inside the stratum first.
   function strataMeans(runs, field, level) {
     const others = FACTORS.map(f => f[0]).filter(f => f !== field);
     const groups = groupBy(runs.filter(r => r[field] === level), r => JSON.stringify([r.paperHash, ...others.map(f => r[f])]));
@@ -253,7 +259,7 @@
     };
   }
 
-  const runOptionFlags = run => [run.twoPass && '2P', run.useVisual && 'V', run.externalOracle && 'O'].filter(Boolean).join('·');
+  const runOptionFlags = run => [run.twoPass && '2P', run.useVisual && 'V', run.externalOracle && 'O', run.teamUp && 'T', run.codeVerify && 'C'].filter(Boolean).join('·');
   function exportFindingsCsv(runs, getDetail, options = {}) {
     const csvApi = options.csv || root.FalsifyW8Csv || (typeof require === 'function' ? require('./w8-csv.js') : null);
     const projected = [];
@@ -282,11 +288,15 @@
     return {
       seq: run.seq, paper: paperTag(run.paperIndex), model: run.model, effort: run.effort, prompt: run.promptLabel,
       twoPass: onOff(run.twoPass), useVisual: onOff(run.useVisual), externalOracle: onOff(run.externalOracle),
+      teamUp: onOff(run.teamUp), codeVerify: onOff(run.codeVerify),
       repeat: run.repeatIndex, state: run.state, gradeState: run.gradeState, defects: m.T, detected: m.detected,
       partial: m.partial, missed: m.missed, strictRecall: m.strictRecall, weightedRecall: m.weightedRecall,
       effectivePrecision: m.effectivePrecision, unmatched: m.U_count, findingCount: m.findingCount,
       contradiction: m.contradiction, verifyPassApplied: o.verifyPassApplied, verifyPassSkippedReason: o.verifyPassSkippedReason,
       visualAttached: o.visualAttached, visualSkippedReason: o.visualSkippedReason, oracleMismatches: o.oracleMismatches,
+      teamUpApplied: o.teamUpApplied ?? null, teamUpHeterogeneous: o.teamUpHeterogeneous ?? null,
+      codeVerifyApplied: o.codeVerifyApplied ?? null, codeVerifyConfirmed: o.codeVerifyConfirmed ?? null,
+      codeVerifyConsistent: o.codeVerifyConsistent ?? null,
       durationSec: run.durationSec, inputTokens: run.usage?.inputTokens, outputTokens: run.usage?.outputTokens,
     };
   }
@@ -298,7 +308,8 @@
     return Object.entries(stats).map(([metric, s]) => ({ section, group, level, metric, value: s.mean, sd: s.sd, n: s.n }));
   }
   function cellSummaryRows(c) {
-    const group = [c.model, c.promptLabel, '2단계 ' + onOff(c.twoPass), '시각 ' + onOff(c.useVisual), '오라클 ' + onOff(c.externalOracle)].join(' / ');
+    const group = [c.model, c.promptLabel, '2단계 ' + onOff(c.twoPass), '시각 ' + onOff(c.useVisual), '오라클 ' + onOff(c.externalOracle),
+      '팀업 ' + onOff(c.teamUp), '수치 검증 ' + onOff(c.codeVerify)].join(' / ');
     const { weightedRecall, strictRecall, effectivePrecision, unmatched, durationSec } = c;
     return [{ section: 'cell', group, metric: 'plannedN', value: c.plannedN }, { section: 'cell', group, metric: 'scoredN', value: c.scoredN },
       ...statRows('cell', group, '', { weightedRecall, strictRecall, effectivePrecision, unmatched, durationSec }),
@@ -341,7 +352,7 @@
 
   /* ---------- batch runner ---------- */
   const PERSIST_FIELDS = ['runKey', 'batchId', 'seq', 'paperIndex', 'paperHash', 'cellKey', 'model', 'effort', 'promptId',
-    'promptLabel', 'twoPass', 'useVisual', 'externalOracle', 'repeatIndex', 'state', 'jobId', 'gradeState', 'gradeError',
+    'promptLabel', 'twoPass', 'useVisual', 'externalOracle', 'teamUp', 'codeVerify', 'repeatIndex', 'state', 'jobId', 'gradeState', 'gradeError',
     'observed', 'error', 'startedAt', 'completedAt', 'durationSec', 'usage', 'hasAnswerKey'];
   function persistable(run) {
     const out = {};
@@ -350,9 +361,15 @@
     out.metrics = run.metrics && { ...run.metrics, byDefect: run.metrics.byDefect.map(({ defectId, ...rest }) => rest) };
     return out;
   }
+  function observedOptions({ teamUp, codeVerify }) {
+    return { teamUpApplied: teamUp?.applied ?? null, teamUpHeterogeneous: teamUp?.heterogeneous ?? null,
+      codeVerifyApplied: codeVerify?.applied ?? null, codeVerifyConfirmed: codeVerify?.confirmed ?? null,
+      codeVerifyConsistent: codeVerify?.consistent ?? null };
+  }
   function observe(result, findings) {
     const cov = result?.coverage || {};
     return {
+      ...observedOptions(cov),
       partial: result?.partial === true || cov.complete === false, findingCount: findings ? findings.length : null,
       verifyPassApplied: cov.verifyPass?.applied ?? null, verifyPassSkippedReason: cov.verifyPass?.skippedReason || '',
       visualAttached: cov.visual?.attached ?? null, visualSkippedReason: cov.visual?.skippedReason || '',
@@ -483,6 +500,8 @@
       const options = { role: 'blue', uploadId, prompt: String(run.promptText).normalize('NFC').trim(), model: run.model,
         ...(run.effort ? { effort: run.effort } : {}), useEvidence: true, twoPass: run.twoPass, useVisual: run.useVisual,
         externalOracle: run.externalOracle };
+      if (run.teamUp) options.teamUp = true;
+      if (run.codeVerify) options.codeVerify = true;
       const budget = run.maxCalls ? { budget: { maxCalls: run.maxCalls } } : {};
       const requestHash = await sha256Text(JSON.stringify({ ...options, ...budget }));
       if (!run.idempotencyKey || run.requestHash !== requestHash) {
@@ -768,7 +787,7 @@
         st.autoGrade = typeof saved.autoGrade === 'boolean' ? saved.autoGrade : true;
         st.teamBatchGen = restoredTeamGen(saved);
         Object.assign(st, { batchId: saved.batchId, createdAt: saved.createdAt, startGen: scope.connectionGen });
-        st.runs = saved.runs.map(r => ({ ...runDefaults(), ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false }));
+        st.runs = saved.runs.map(r => ({ ...runDefaults(), teamUp: false, codeVerify: false, ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false }));
         for (const run of st.runs) if (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)) void poll(run);
         kickPolls();
         changed();

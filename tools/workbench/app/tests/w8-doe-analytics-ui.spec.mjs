@@ -51,6 +51,12 @@ function run(i, overrides) {
 }
 const page = (items, nextBefore = null) => ({ items, nextBefore });
 
+test('history identifies requested team and verification options', async () => {
+  const t = view(() => page([run(1, { teamUpReq: true, codeVerifyReq: true })]));
+  await t.load();
+  assert.match(t.rows('history')[0].textContent, /T · C/);
+});
+
 test('clean runs appear in history and backup while normal KPIs, plots and diagnostics stay unchanged', async () => {
   const clean = { cleanControl: true, cleanFlagCount: 3, weightedRecall: 1, effectivePrecision: 1, unmatched: 8 };
   const items = [...sample(), run(8, { grade: clean, model: 'control', paperSlot: 'new' }),

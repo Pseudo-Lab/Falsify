@@ -70,56 +70,114 @@ def _advisory_line(signal):
     return "\n" + " ".join(line.split())
 
 
-def _ledger_line(ledger, budget):
+def _ledger_line(ledger, budget, label="SECTION_LEDGER"):
     line = ""
     for entry in ledger.split(" | "):
-        candidate = (line + " | " if line else "\n[SECTION_LEDGER] ") + entry
+        candidate = (line + " | " if line else f"\n[{label}] ") + entry
         if entry and len(candidate) <= budget:
             line = candidate
     return line
 
 
+def _triage_hints(report):
+    for pack in (report, report.get("internalConsistency", {}), report.get("flowAndSpinTriage", {})):
+        yield from pack.get("triageHints", [])
+
+
 def _advisory_signals(report):
     signals, omissions = list(report["signals"]), []
-    for pack in (report, report.get("internalConsistency", {}), report.get("flowAndSpinTriage", {})):
-        for hint in pack.get("triageHints", []):
-            if hint.get("family") == "D3" and hint.get("kind", "").startswith("omitted_"):
-                omissions.append(hint)
-            elif hint.get("family") in ("D3", "D5"):
-                signals.append(hint)
+    for hint in _triage_hints(report):
+        if hint.get("kind") == "extraction_uncertainty":
+            continue
+        if hint.get("family") == "D3" and hint.get("kind", "").startswith("omitted_"):
+            omissions.append(hint)
+        elif hint.get("family") in ("D3", "D5"):
+            signals.append(hint)
     return sorted(omissions[:2] + signals, key=_priority)
 
 
-def format_sensor_advisory(report, max_chars):
+def _extraction_entry(hint):
+    page = hint.get("pageIndex")
+    location = f"p{page + 1}" if page is not None else "p?"
+    return " ".join(f"{location}: {hint.get('excerpt', '')} {hint.get('detail', '')}".split())
+
+
+_ROLE_FAMILIES = {
+    "numeric_math": {"D1"},
+    "method_logic": {"D3", "D5", "D7"},
+    "visual_citation": {"D2", "D4-1", "D4-2"},
+}
+
+
+def _scoped_signals(report, role):
+    oracles, remaining = [], []
+    for signal in _advisory_signals(report):
+        kind = signal.get("kind", signal.get("subtype"))
+        tier = _priority(signal)
+        if tier == 0 or kind == "doi_not_found":
+            oracles.append(signal)
+        elif role is None:
+            if tier != 4:
+                remaining.append(signal)
+        elif signal["family"] in _ROLE_FAMILIES[role] or (role == "visual_citation" and kind in _BIB):
+            remaining.append(signal)
+    return oracles, remaining
+
+
+def _oracle_lines(oracles, oracle_pack, budget):
+    note = "\nCrossref 404는 미검색으로 기록하고 PDF 서지와 대조하세요."
+    lines = note if oracle_pack and len(note) <= budget else ""
+    for signal in oracles:
+        line = _advisory_line(signal)
+        if len(lines) + len(line) <= budget:
+            lines += line
+    return lines
+
+
+def _signal_lines(signals, budget):
+    lines = ""
+    counts = Counter()
+    for signal in signals:
+        tier = _priority(signal)
+        key = tier, signal["family"]
+        if counts[key] >= {2: 4, 3: 2}.get(tier, len(signals)):
+            continue
+        line = _advisory_line(signal)
+        if len(lines) + len(line) <= budget:
+            lines += line
+            counts[key] += 1
+    return lines
+
+
+def _format_advisory(report, max_chars, role):
     advisory = ("UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1. "
                 "Verify each signal and manuscript conclusion against the supplied paper text before reporting it.")
     if len(advisory) > max_chars:
         return ""
-    note = "\nCrossref 404는 미검색으로 기록하고 PDF 서지와 대조하세요."
-    if report.get("oraclePack") and len(advisory) + len(note) <= max_chars:
-        advisory += note
-    signals = _advisory_signals(report)
-    remaining = []
-    for signal in signals:
-        if _priority(signal) == 0 or signal.get("kind", signal.get("subtype")) == "doi_not_found":
-            line = _advisory_line(signal)
-            if len(advisory) + len(line) <= max_chars:
-                advisory += line
-        else:
-            remaining.append(signal)
+    oracles, remaining = _scoped_signals(report, role)
+    if role in (None, "visual_citation"):
+        advisory += _oracle_lines(oracles, report.get("oraclePack"), max_chars - len(advisory))
     ledger = report.get("internalConsistency", {}).get("sectionLedger", "")
     advisory += _ledger_line(ledger, max_chars - len(advisory))
-    counts = Counter()
-    for signal in remaining:
-        tier = _priority(signal)
-        key = tier, signal["family"]
-        if tier == 4 or counts[key] >= {2: 4, 3: 2}.get(tier, len(signals)):
-            continue
-        line = _advisory_line(signal)
-        if len(advisory) + len(line) <= max_chars:
-            advisory += line
-            counts[key] += 1
+    if role != "visual_citation":
+        warnings = " | ".join(_extraction_entry(h) for h in _triage_hints(report)
+                              if h.get("kind") == "extraction_uncertainty")
+        advisory += _ledger_line(warnings, max_chars - len(advisory), "EXTRACTION_UNCERTAINTY")
+    advisory += _signal_lines(remaining, max_chars - len(advisory))
+    if role in (None, "method_logic"):
+        claims = report.get("argumentOutline", {}).get("claimLedger", "")
+        advisory += _ledger_line(claims, max_chars - len(advisory), "CLAIM_LEDGER")
     return advisory
+
+
+def format_sensor_advisory(report, max_chars):
+    return _format_advisory(report, max_chars, None)
+
+
+def format_specialist_advisory(report, max_chars, role):
+    if role not in _ROLE_FAMILIES:
+        return format_sensor_advisory(report, max_chars)
+    return _format_advisory(report, max_chars, role)
 
 
 def annotate_quote_status(result, raw_pdf):

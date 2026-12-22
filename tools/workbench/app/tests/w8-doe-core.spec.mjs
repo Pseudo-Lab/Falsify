@@ -68,7 +68,7 @@ test('expandMatrix keeps repeats, drops accidental duplicates and limits visual 
   assert.deepEqual({ ...run }, {
     runKey: run.runKey, batchId: 'batch-1', seq: 1, paperIndex: 0, paperHash: PAPER_A.hash, paperLabel: PAPER_A.label,
     cellKey: run.cellKey, model: 'claude-opus-5-5', effort: 'high', promptId: PROMPT_1.id, promptLabel: '기본 지시',
-    promptText: PROMPT_1.text, privatePrompt: false, twoPass: false, useVisual: false, externalOracle: false, repeatIndex: 1,
+    promptText: PROMPT_1.text, privatePrompt: false, twoPass: false, useVisual: false, externalOracle: false, teamUp: false, codeVerify: false, repeatIndex: 1,
     maxCalls: 8, state: 'pending', idempotencyKey: '', requestHash: '', jobId: '', uploadId: '', gradeState: 'none',
     gradeResult: null, gradeError: '', metrics: null, observed: null, error: '', startedAt: 0, completedAt: 0,
     durationSec: null, usage: null,
@@ -227,7 +227,7 @@ test('exports carry sequence numbers, factor labels and numbers only, with formu
     assert.equal(csv.replace(/\r\n/g, '').includes('\n'), false);
   }
   assert.match(runsCsv, /^﻿seq,paper,model,/);
-  assert.match(runsCsv, /\r\n1,P1,"'=HYPERLINK\(""x""\)",,기본 지시,OFF,OFF,OFF,1,completed,graded,4,1,0,3,0\.25,0\.25,1,0,1,false,true,,false,unsupported,0,12\.5,100,20\r\n/);
+  assert.match(runsCsv, /\r\n1,P1,"'=HYPERLINK\(""x""\)",,기본 지시,OFF,OFF,OFF,OFF,OFF,1,completed,graded,4,1,0,3,0\.25,0\.25,1,0,1,false,true,,false,unsupported,0,,,,,,12\.5,100,20\r\n/);
   // A negative delta is a plain number cell: no quote marks, no apostrophe prefix.
   assert.match(summaryCsv, /\r\nmainEffect,모델,m-low,"'=HYPERLINK\(""x""\)",deltaWeightedRecall,-12\.5,,2,1\r\n/);
   assert.equal(summaryCsv.includes("'-12.5"), false);
@@ -394,12 +394,15 @@ test('team origin survives consecutive reloads, including legacy ATL and explici
       const saved = JSON.parse(h.store.get(Doe.STORAGE_KEY));
       delete saved.teamBatchGen;
       delete saved.autoGrade;
+      delete saved.runs[0].teamUp;
+      delete saved.runs[0].codeVerify;
       h.store.set(Doe.STORAGE_KEY, JSON.stringify(saved));
     }
     for (let i = 0; i < 2; i++) {
       const reload = harness({ storage: h.store, authMode });
       const [run] = reload.runner.resumePersisted();
       assert.equal(run.hasAnswerKey, undefined);
+      assert.deepEqual([run.teamUp, run.codeVerify], [false, false]);
       assert.equal(reload.runner.getTeamBatchGen(), expected);
       assert.equal(JSON.parse(h.store.get(Doe.STORAGE_KEY)).teamBatchGen, expected);
       if (i === 1) {
@@ -408,6 +411,44 @@ test('team origin survives consecutive reloads, including legacy ATL and explici
       }
     }
   }
+});
+
+test('team and verification axes preserve legacy keys and allow Gemini images only with a vision teammate', () => {
+  const axes = { teamUpLevels: [false, true], codeVerifyLevels: [false, true] };
+  const runs = plan(axes);
+  const legacy = 'claude-opus-5-5|page-777001|tpOFF|visOFF|orcOFF';
+  assert.deepEqual(runs.map(r => r.cellKey), ['', '|cvON', '|tuON', '|tuON|cvON'].map(s => legacy + s));
+  const summary = Doe.summarizeBatch(runs);
+  assert.deepEqual(summary.cells.map(c => [c.teamUp, c.codeVerify]), runs.map(r => [r.teamUp, r.codeVerify]));
+  const spec = baseSpec({ ...axes, models: ['gemini-4-neon'], useVisualLevels: [true] });
+  const { runs: gemini, skippedNotes } = Doe.expandMatrix(spec, CAPS);
+  assert.equal(skippedNotes.length, 1);
+  assert.match(skippedNotes[0], /팀업 OFF/);
+  assert.equal(gemini.length, 2);
+  assert.ok(gemini.every(r => r.teamUp && r.useVisual));
+  assert.equal(Doe.expandMatrix(spec, { models: spec.models }).totalCount, 0);
+});
+
+test('batch sends enabled options, persists them, and exports actual coverage', async () => {
+  const runs = plan({ teamUpLevels: [true], codeVerifyLevels: [true] });
+  const h = harness({ runs, handlers: { poll(call, calls, defaults) {
+    const response = defaults.poll(call);
+    Object.assign(response.job.result.coverage, { teamUp: { applied: true, heterogeneous: false },
+      codeVerify: { applied: true, confirmed: 0, consistent: 3 } });
+    return response;
+  } } });
+  await h.start();
+  const { body } = h.of('submit')[0];
+  assert.deepEqual([body.teamUp, body.codeVerify], [true, true]);
+  await h.clock.advance(2000);
+  const [run] = harness({ storage: h.store }).runner.resumePersisted();
+  assert.deepEqual([run.teamUp, run.codeVerify], [true, true]);
+  const fields = ['teamUpApplied', 'teamUpHeterogeneous', 'codeVerifyApplied', 'codeVerifyConfirmed', 'codeVerifyConsistent'];
+  const expected = [true, false, true, 0, 3];
+  const row = JSON.parse(Doe.exportBatchJson([run], h.runner.summary())).runs[0];
+  for (const obj of [run.observed, row]) assert.deepEqual(fields.map(k => obj[k]), expected);
+  const [columns, values] = Doe.exportRunsCsv([run]).split('\r\n').map(line => line.split(','));
+  assert.deepEqual(fields.map(k => values[columns.indexOf(k)]), expected.map(String));
 });
 
 test('runner shares one upload per paper, sends only the BLUE allowlist and grades the shared projection', async () => {
@@ -424,7 +465,8 @@ test('runner shares one upload per paper, sends only the BLUE allowlist and grad
   const [run] = h.runner.getRuns();
   assert.equal(run.state, 'completed');
   assert.equal(run.durationSec, 90);
-  assert.deepEqual(run.observed, { partial: false, findingCount: 3, verifyPassApplied: true, verifyPassSkippedReason: '', visualAttached: false, visualSkippedReason: 'off', oracleMismatches: 2 });
+  assert.deepEqual(run.observed, { teamUpApplied: null, teamUpHeterogeneous: null, codeVerifyApplied: null,
+    codeVerifyConfirmed: null, codeVerifyConsistent: null, partial: false, findingCount: 3, verifyPassApplied: true, verifyPassSkippedReason: '', visualAttached: false, visualSkippedReason: 'off', oracleMismatches: 2 });
   assert.equal(run.gradeState, 'none', 'a public batch stays ungraded');
   assert.equal(h.grades.length, 0);
 

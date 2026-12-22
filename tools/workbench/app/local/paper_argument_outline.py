@@ -703,11 +703,23 @@ def _digest(outline, claims):
     return text[:DIGEST_CAP]
 
 
+def _claim_entry(row):
+    page, ev = row["pageIndex"], row["evidencePageIndex"]
+    claim_p = f"p{page + 1}" if type(page) is int and page >= 0 else "p?"
+    status = row["status"]
+    if type(ev) is int and ev >= 0:
+        status += f" p{ev + 1}"
+    value = f"{row['value']}: " if row.get("value") else ""
+    short_claim = _norm(row["claim"]).replace(" | ", "|")[:120]
+    return f"{row['section']}({claim_p}) [{status}] {value}{short_claim}"
+
+
 def _report(outline, claims, hints, truncated, digest):
     return {
         "schema": SCHEMA,
         "outline": outline,
         "claimEvidenceMap": claims,
+        "claimLedger": " | ".join(_claim_entry(row) for row in claims),
         "triageHints": hints,
         "hintCount": len(hints),
         "truncatedHints": truncated,

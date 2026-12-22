@@ -1116,7 +1116,7 @@ test('BLUE options preserve the legacy hash and payload when omitted or false', 
     const { token } = (await register(mf, call, 'bluelegacy')).body;
     const up = await upload(call, token, pdfBytes('blue-legacy'));
     const body = jobBody(up.body.upload.id, { role: 'blue' });
-    const off = { externalOracle: false, useVisual: false, twoPass: false };
+    const off = { externalOracle: false, useVisual: false, twoPass: false, teamUp: false, codeVerify: false };
     const plain = await postJob(call, token, body);
     assert.equal(plain.status, 202);
     const payload = await stubJobPayload(mf, plain.body.job.id);
@@ -1146,11 +1146,11 @@ test('BLUE forwards only enabled options and replays only the same selection', a
   await withApp({ CONFLUENCE_ONLY: 'false', AI_ACTIVE_JOBS_PER_OWNER: '8' }, async (mf, call) => {
     const { token } = (await register(mf, call, 'blueoptions')).body;
     const up = await upload(call, token, pdfBytes('blue-options'));
-    const keys = ['externalOracle', 'useVisual', 'twoPass'];
+    const keys = ['externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify'];
     const selections = [...keys.map(key => [key]), keys];
     for (const [index, enabled] of selections.entries()) {
       const body = jobBody(up.body.upload.id, { role: 'blue', idempotencyKey: `op-blue-flags-000${index}` });
-      const options = { twoPass: false, useVisual: false, externalOracle: false };
+      const options = Object.fromEntries(keys.map(key => [key, false]));
       for (const key of enabled) options[key] = true;
       const created = await postJob(call, token, { ...body, ...options });
       assert.equal(created.status, 202);
@@ -1179,7 +1179,7 @@ test('BLUE options reject non-booleans and are forbidden on RED even when false'
   await withApp({ CONFLUENCE_ONLY: 'false' }, async (mf, call) => {
     const { token } = (await register(mf, call, 'bluevalidation')).body;
     const up = await upload(call, token, pdfBytes('blue-validation'));
-    for (const key of ['externalOracle', 'useVisual', 'twoPass']) {
+    for (const key of ['externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify']) {
       for (const [role, values] of [['blue', [0, 1, 'true', null]], ['red', [false, true]]]) {
         for (const value of values) {
           const res = await postJob(call, token, jobBody(up.body.upload.id, { role, [key]: value }));
@@ -3440,7 +3440,7 @@ test('public archive paginates and projects only public fields at every level', 
   const fields = {
     archiveId: UUID_A, createdAt, completedAt: createdAt, durationSec: 10, paperSlot: 1, model: 'claude-opus-5',
     effort: 'high', promptLabel: 'standard', promptSlot: 2, twoPassReq: true, useVisualReq: false,
-    externalOracleReq: true, useEvidence: true, maxCalls: 12, harnessId: 'base', engineVersion: '1', findingCount: 2,
+    teamUpReq: true, codeVerifyReq: false, externalOracleReq: true, useEvidence: true, maxCalls: 12, harnessId: 'base', engineVersion: '1', findingCount: 2,
     gradedAt: createdAt,
   };
   const privateFields = {
@@ -3449,7 +3449,8 @@ test('public archive paginates and projects only public fields at every level', 
     ownerId: 'secret', filename: 'secret', findings: [], instructions: 'secret',
   };
   const stats = { n: 2, detected: 1, partial: 1, weightedScore: 1.5 };
-  const observed = { verifyPassCrossFamily: false, zeroDropRestored: 0, complete: true, calls: 4, chunks: 3, verifyPassApplied: true, visualAttached: false, oracleEnabled: false, oracleMismatches: 0 };
+  const observed = { teamUpApplied: true, teamUpHeterogeneous: false, codeVerifyApplied: false, codeVerifyConfirmed: 2,
+    codeVerifyConsistent: 0, verifyPassCrossFamily: false, zeroDropRestored: 0, complete: true, calls: 4, chunks: 3, verifyPassApplied: true, visualAttached: false, oracleEnabled: false, oracleMismatches: 0 };
   const grade = { cleanControl: false, cleanFlagCount: 0, judgeModel: 'claude-haiku-5-5', rubricHash: '012345abcdef',
     T: 2, strictRecall: 0.5, weightedRecall: 0.75, contradiction: false, incomplete: false };
   const item = {
@@ -3460,7 +3461,7 @@ test('public archive paginates and projects only public fields at every level', 
     } },
   };
   const clean = { cleanControl: true, cleanFlagCount: 2 };
-  const control = { observed: { verifyPassCrossFamily: null, zeroDropRestored: null },
+  const control = { observed: { verifyPassCrossFamily: null, zeroDropRestored: null, codeVerifyConfirmed: 'secret', teamUpApplied: {} },
     grade: { ...clean, judgeModel: 'bad/model', rubricHash: 'a'.repeat(65) } };
   const archive = { items: [item, control], nextBefore, ownerId: 'secret' };
   await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_ARCHIVE: JSON.stringify(archive) }, async (_mf, call) => {

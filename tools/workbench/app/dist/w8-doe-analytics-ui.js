@@ -234,7 +234,7 @@
     function historyRow(r) {
       const grade = analytics.isScored(r) ? r.grade : null;
       const recall = analytics.isCleanControl(r) ? '무결함 대조 (지적 ' + (r.grade.cleanFlagCount ?? 0) + ')' : pct(grade?.weightedRecall);
-      const options = [r.twoPassReq && '2P', r.useVisualReq && 'V', r.externalOracleReq && 'O'].filter(Boolean);
+      const options = [r.twoPassReq && '2P', r.useVisualReq && 'V', r.externalOracleReq && 'O', r.teamUpReq && 'T', r.codeVerifyReq && 'C'].filter(Boolean);
       const total = r.usage ? (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0) : null;
       return [r.completedAt, r.paperSlot, r.model, r.promptLabel, options.join(' · ') || '—', r.findingCount,
         recall, pct(grade?.effectivePrecision), secs(r.durationSec), num(total)];

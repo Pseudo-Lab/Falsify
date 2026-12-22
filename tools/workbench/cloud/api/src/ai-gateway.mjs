@@ -1061,7 +1061,7 @@ async function reconcileActiveJobs(db, env, ownerId, excludeId, limit) {
 
 // ---- job submission -----------------------------------------------------------------------
 
-const BLUE_OPTION_KEYS = ['externalOracle', 'useVisual', 'twoPass'];
+const BLUE_OPTION_KEYS = ['externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify'];
 const JOB_KEYS = [
   'role', 'prompt', 'uploadId', 'idempotencyKey', 'model', 'effort', 'budget', 'harness',
   'applyOnly', 'edits', 'visualEdits', 'useEvidence', ...BLUE_OPTION_KEYS,
@@ -1791,13 +1791,14 @@ function sanitizeArchiveItem(item) {
   const result = archiveFields(item, [
     'archiveId', 'createdAt', 'completedAt', 'durationSec', 'paperSlot', 'model', 'effort', 'promptLabel',
     'promptSlot', 'twoPassReq', 'useVisualReq', 'externalOracleReq', 'useEvidence', 'maxCalls', 'harnessId',
-    'engineVersion', 'findingCount', 'gradedAt',
+    'teamUpReq', 'codeVerifyReq', 'engineVersion', 'findingCount', 'gradedAt',
   ], value => value === null || typeof value === 'string' || archiveMetric(value));
   result.usage = archiveFields(item.usage, [
     'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
   ], Number.isFinite);
   result.observed = archiveFields(item.observed, [
-    'verifyPassCrossFamily', 'zeroDropRestored',
+    'verifyPassCrossFamily', 'zeroDropRestored', 'teamUpApplied', 'teamUpHeterogeneous',
+    'codeVerifyApplied', 'codeVerifyConfirmed', 'codeVerifyConsistent',
     'complete', 'calls', 'chunks', 'verifyPassApplied', 'visualAttached', 'oracleEnabled', 'oracleMismatches',
   ], archiveMetric);
   result.grade = archiveGrade(item.grade);

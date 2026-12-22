@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 KNOWN_PRESET_HASHES = {
     '7aa78b8c9a2722212c81a2e57306884a6a5edc04ac38b08b3f2e64cd0b55c45f': 'P0',
     'e85b3e3a2ce76890cf284e4fe4c675acda87c195a58e76035fc9d640639949f6': 'P2',
@@ -146,7 +146,7 @@ class Store:
         with contextlib.closing(self._raw_connection(init=True)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
                 raise StoreError('state_schema_unsupported')
             conn.execute("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             meta = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
@@ -189,13 +189,17 @@ class Store:
             archive_id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
             completed_at TEXT NOT NULL, duration_sec REAL, paper_hash TEXT NOT NULL, model TEXT NOT NULL,
             effort TEXT NOT NULL, prompt_hash TEXT NOT NULL DEFAULT '', prompt_label TEXT NOT NULL DEFAULT 'custom',
-            two_pass_req INTEGER, use_visual_req INTEGER, external_oracle_req INTEGER,
+            two_pass_req INTEGER, use_visual_req INTEGER, external_oracle_req INTEGER, team_up_req INTEGER, code_verify_req INTEGER,
             use_evidence INTEGER NOT NULL DEFAULT 1, max_calls INTEGER, harness_id TEXT NOT NULL DEFAULT '',
             harness_hash TEXT NOT NULL DEFAULT '', engine_version TEXT NOT NULL DEFAULT '',
             finding_count INTEGER NOT NULL DEFAULT 0, usage_json TEXT, observed_json TEXT, grade_json TEXT, graded_at TEXT)""")
         conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_cursor ON archive_runs(completed_at DESC, archive_id DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_paper ON archive_runs(paper_hash)')
-        if version < SCHEMA_VERSION:
+        columns = {row['name'] for row in conn.execute('PRAGMA table_info(archive_runs)')}
+        for name in ('team_up_req', 'code_verify_req'):
+            if name not in columns:
+                conn.execute(f'ALTER TABLE archive_runs ADD COLUMN {name} INTEGER')
+        if version < 4:
             self._backfill_archive_runs(conn)
 
     def _backfill_archive_runs(self, conn):
@@ -212,13 +216,14 @@ class Store:
         duration = datetime.fromisoformat(job['completed_at']) - datetime.fromisoformat(job['created_at'])
         conn.execute("""INSERT INTO archive_runs (archive_id, job_id, created_at, completed_at, duration_sec,
             paper_hash, model, effort, prompt_hash, prompt_label, two_pass_req, use_visual_req, external_oracle_req,
-            use_evidence, max_calls, harness_id, harness_hash, engine_version, finding_count, usage_json, observed_json)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
+            team_up_req, code_verify_req, use_evidence, max_calls, harness_id, harness_hash, engine_version, finding_count, usage_json, observed_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
             (str(uuid.uuid4()), job['id'], job['created_at'], job['completed_at'], duration.total_seconds(),
              job['upload_sha256'], job['model'], job['effort'], digest, KNOWN_PRESET_HASHES.get(digest, 'custom'),
              meta.get('two_pass_req', 'verifyPass' in cov),
              meta.get('use_visual_req', visual.get('requested') is True if 'visual' in cov else None),
              meta.get('external_oracle_req', oracle.get('enabled') is True if 'oracle' in sensor else None),
+             meta.get('team_up_req', 'teamUp' in cov), meta.get('code_verify_req', 'codeVerify' in cov),
              meta.get('use_evidence', job['use_evidence']), meta.get('max_calls', harness.get('maxCalls')),
              harness.get('id', ''), result.get('harnessHash', ''), meta.get('engine_version', ''),
              len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle))))
@@ -227,7 +232,11 @@ class Store:
     def _observed(cov, visual, oracle):
         chunks = next((cov[k] for k in ('chunks', 'textBatches') if type(cov.get(k)) is int), None)
         vp = cov.get('verifyPass') or {}
-        return dict(complete=cov.get('complete'), calls=cov.get('calls'), chunks=chunks,
+        tu, cv = cov.get('teamUp') or {}, cov.get('codeVerify') or {}
+        return dict(teamUpApplied=tu.get('applied'), teamUpHeterogeneous=tu.get('heterogeneous'),
+                    codeVerifyApplied=cv.get('applied'), codeVerifyConfirmed=cv.get('confirmed'),
+                    codeVerifyConsistent=cv.get('consistent'),
+                    complete=cov.get('complete'), calls=cov.get('calls'), chunks=chunks,
                     verifyPassApplied=vp.get('applied'), verifyPassCrossFamily=vp.get('crossFamily'),
                     zeroDropRestored=vp.get('zeroDropRestored'), visualAttached=visual.get('attached'),
                     oracleEnabled=oracle.get('enabled'), oracleMismatches=oracle.get('mismatches'))
@@ -243,6 +252,7 @@ class Store:
                     durationSec=r['duration_sec'], paperSlot='p_' + slot('paper_hash', 16), model=r['model'],
                     effort=r['effort'], promptLabel=r['prompt_label'], promptSlot='pr_' + slot('prompt_hash', 12),
                     twoPassReq=flag('two_pass_req'), useVisualReq=flag('use_visual_req'),
+                    teamUpReq=flag('team_up_req'), codeVerifyReq=flag('code_verify_req'),
                     externalOracleReq=flag('external_oracle_req'), useEvidence=flag('use_evidence'),
                     maxCalls=r['max_calls'], harnessId=r['harness_id'], engineVersion=r['engine_version'],
                     findingCount=r['finding_count'], usage=_load(r['usage_json']), observed=_load(r['observed_json']),

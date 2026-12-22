@@ -114,7 +114,7 @@ class SocketRequiredTests(TempDirTest):
     def test_two_pass_uses_distinct_cli_brokers_and_shared_billing(self):
         service = RuntimeService(self.config(cli_socket=self.sock))
         self.addCleanup(service.close)
-        request = SimpleNamespace(role='blue', two_pass=True, model=MODELS[0], effort='high',
+        request = SimpleNamespace(role='blue', two_pass=True, team_up=False, code_verify=False, model=MODELS[0], effort='high',
                                   cancelled=threading.Event())
         data = review_data('blue', MODELS[0])
         evidence = [dict(segmentId='s0', quote='12 events', relation='source')]

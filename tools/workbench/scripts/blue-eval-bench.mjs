@@ -13,7 +13,7 @@ const save = (path, data) => writeFile(path, JSON.stringify(data, null, 2) + '\n
 function options() {
   const required = ['manifest', 'split', 'model', 'effort', 'prompt', 'runtime-url', 'token-env', 'out'];
   const strings = [...required, 'max-calls', 'owner-id', 'split-map-out'];
-  const flags = ['two-pass', 'visual', 'oracle', 'no-evidence'];
+  const flags = ['two-pass', 'visual', 'oracle', 'no-evidence', 'team-up', 'code-verify'];
   const { values: args } = parseArgs({ options: Object.fromEntries([
     ...strings.map(k => [k, { type: 'string' }]), ...flags.map(k => [k, { type: 'boolean' }]),
   ]) });
@@ -93,6 +93,8 @@ async function main() {
   const prompt = preset?.prompt ?? await readFile(args.prompt, 'utf8');
   const config = { ownerId, role: 'blue', model, effort, prompt, budget: { maxCalls }, useEvidence: !args['no-evidence'],
     twoPass: !!args['two-pass'], useVisual: !!args.visual, externalOracle: !!args.oracle };
+  if (args['team-up']) config.teamUp = true;
+  if (args['code-verify']) config.codeVerify = true;
   const request = runtime(args), report = { suite, split, items: [], splitMap: {}, errors: [] };
   for (const paper of papers) {
     if (split === 'all' || paper.split === split) await evaluate(paper, dirname(args.manifest), request, config, report);

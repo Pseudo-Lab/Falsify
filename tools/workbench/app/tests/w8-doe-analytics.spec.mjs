@@ -184,18 +184,43 @@ test('ranking and paired judgments handle repeats, zero denominators and unequal
   assert.deepEqual([j.k, j.dWR, j.dDurPct, j.dUPct, j.verdict], [1, 0, null, null, 'HOLD']);
 });
 
+test('archive flags retain legacy champion keys and pool missing, null and explicit OFF', () => {
+  const legacy = '["P0","gpt-base","high",1,false,false,false,true,10,"v1"]';
+  const rows = [run(.1), run(.2, { teamUpReq: null, codeVerifyReq: null }),
+    run(.3, { teamUpReq: false, codeVerifyReq: false }), run(.5, { teamUpReq: true }), run(.6, { codeVerifyReq: true })];
+  for (const r of rows.slice(0, 3)) assert.equal(A.configKeyOf(r), legacy);
+  assert.equal(A.configKeyOf(rows[3]), legacy.slice(0, -1) + ',true,false]');
+  assert.equal(A.configKeyOf(rows[4]), legacy.slice(0, -1) + ',false,true]');
+  const configs = A.aggregateConfigs(rows);
+  assert.deepEqual(configs.map(c => c.n), [3, 1, 1]);
+  assert.deepEqual([configs[0].teamUpReq, configs[0].codeVerifyReq], [false, false]);
+  assert.match(configs[1].label, /팀업/);
+  assert.match(configs[2].label, /수치검증/);
+  const effects = A.pooledMainEffects(rows);
+  assert.deepEqual(effects.map(e => e.factor), ['teamUpReq', 'codeVerifyReq']);
+  for (const [i, effect] of effects.entries()) {
+    assert.equal(effect.baseline, false);
+    assert.equal(effect.comparisons[0].validRunsCount, 4);
+    near(effect.comparisons[0].deltaWeightedRecall, [.3, .4][i]);
+  }
+  const { judgments } = A.rankAndJudge(configs, rows, legacy);
+  assert.equal(judgments.find(j => j.configKey === legacy).verdict, 'CHAMPION');
+  assert.equal(judgments.find(j => j.configKey === A.configKeyOf(rows[3])).dWR, .3);
+});
+
 test('recommendations expand to exactly two DOE cells, never supply consent or custom text', () => {
   for (const factor of ['model', 'twoPass', 'externalOracle']) {
-    const c = run(.5, { promptLabel: 'custom', externalOracleReq: true });
+    const c = run(.5, { promptLabel: 'custom', externalOracleReq: true, teamUpReq: true, codeVerifyReq: true });
     const signals = { oracleMismatchRuns: Number(factor === 'externalOracle') };
     const ab = A.recommendSingleFactorAb(c, [], { signals }, factor === 'model' ? [c.model, 'gpt-b', 'gpt-c'] : []);
     assert.equal(ab.factor, factor);
+    assert.deepEqual([ab.teamUpLevels, ab.codeVerifyLevels], [[true], [true]]);
     assert.equal(ab.consent, false);
     assert.equal(ab.needsManualPrompt, true);
     assert.equal(ab.prompts[0].text, undefined);
     const matrix = Doe.expandMatrix({ ...ab, papers: [{ hash: 'synthetic' }], repeats: 1 });
     assert.equal(matrix.cellCount, 2);
     const [a, b] = matrix.runs;
-    assert.deepEqual(['model', 'twoPass', 'useVisual', 'externalOracle', 'effort', 'promptId'].filter(k => a[k] !== b[k]), [factor]);
+    assert.deepEqual(['model', 'twoPass', 'useVisual', 'externalOracle', 'teamUp', 'codeVerify', 'effort', 'promptId'].filter(k => a[k] !== b[k]), [factor]);
   }
 });

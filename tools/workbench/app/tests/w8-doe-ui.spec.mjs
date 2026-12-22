@@ -86,12 +86,14 @@ function makeCore() {
     STORAGE_KEY: 'falsify.w8.doe.v1',
     expandMatrix(spec) {
       rec.specs.push(spec);
-      const cellCount = spec.models.length * spec.prompts.length * spec.twoPassLevels.length * spec.useVisualLevels.length * spec.externalOracleLevels.length;
+      const cellCount = spec.models.length * spec.prompts.length * spec.twoPassLevels.length * spec.useVisualLevels.length * spec.externalOracleLevels.length
+        * spec.teamUpLevels.length * spec.codeVerifyLevels.length;
       const runs = [];
       spec.papers.forEach((paper, paperIndex) => {
         for (let cell = 0; cell < cellCount; cell++) for (let repeatIndex = 1; repeatIndex <= spec.repeats; repeatIndex++) {
           runs.push({ runKey: paperIndex + ':' + cell + ':' + repeatIndex, seq: runs.length + 1, paperHash: paper.paperHash, paperLabel: paper.paperLabel, model: spec.models[cell % spec.models.length],
-            promptLabel: spec.prompts[0].promptLabel, twoPass: false, useVisual: false, externalOracle: false, repeatIndex, state: 'pending', gradeState: 'none', metrics: null, durationSec: null, startedAt: 0, completedAt: 0 });
+            promptLabel: spec.prompts[0].promptLabel, twoPass: false, useVisual: false, externalOracle: false,
+            teamUp: spec.teamUpLevels[cell % spec.teamUpLevels.length], codeVerify: spec.codeVerifyLevels[0], repeatIndex, state: 'pending', gradeState: 'none', metrics: null, durationSec: null, startedAt: 0, completedAt: 0 });
         }
       });
       return { runs, skippedNotes: ['gemini-4-neon: 시각 첨부 미지원'], cellCount, paperCount: spec.papers.length, totalCount: runs.length };
@@ -253,7 +255,8 @@ test('local PDFs run publicly with server limits, BLUE presets only and no RED t
   assert.deepEqual(spec.models, ['claude-fable-5-2', 'gemini-4-neon']);
   assert.deepEqual(spec.effortByModel, { 'claude-fable-5-2': 'xhigh', 'gemini-4-neon': 'low' });
   assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.2)', text: 'BLUE P0 BODY', privatePrompt: false }]);
-  assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.repeats], [[false], [false], [false], 2]);
+  assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.teamUpLevels, spec.codeVerifyLevels, spec.repeats],
+    [[false], [false], [false], [false], [false], 2]);
   assert.doesNotMatch(JSON.stringify(t.rec.specs), /RED_SECRET_PROMPT/);
   await runner.deps.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify({ role: 'blue' }) });
   assert.equal(t.calls.aiRequest.at(-1).opts.auth, false, 'a public batch never sends the Confluence bearer');
@@ -276,6 +279,21 @@ test('custom prompts have no count cap and show the server prompt limit', async 
   await addLocal(t, [new File([PDF_A], 'a.pdf')]);
   assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => [p.id, p.text, p.privatePrompt]), [['p0', 'BLUE P0 BODY', false], ['user:3', 'MY PROMPT', true]]);
   assert.match(t.host.textContent, /서버 한도 32,000자/);
+  t.view.destroy();
+});
+
+test('team and verification controls expand the batch and label the queue', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  for (const [label, value] of [['팀업 분업', 'both'], ['수치 검증', 'on']]) {
+    const select = t.host.all().find(node => node.getAttribute('aria-label') === label);
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+  }
+  t.byId('w8-doe-start').click();
+  const spec = t.rec.specs.at(-1);
+  assert.deepEqual([spec.teamUpLevels, spec.codeVerifyLevels], [[false, true], [true]]);
+  assert.match(t.host.textContent, /T·C/);
   t.view.destroy();
 });
 

@@ -107,7 +107,7 @@ test('OCI job and grade failures stay separate, successful archives feed the spl
   const states = ['interrupted', 'cancelled', 'failed'];
   const incomplete = ['partial', 'noList', 'abstain', 'coverage', 'batch', 'rejected'];
   const f = await fixture(t, [...states, ...incomplete, 'unprocessable', 'missing', 'clean', 'normal', 'blind']);
-  await f.run('all', 'p2', '--two-pass', '--visual', '--oracle', '--no-evidence', '--max-calls', '512');
+  await f.run('all', 'p2', '--two-pass', '--visual', '--oracle', '--team-up', '--code-verify', '--no-evidence', '--max-calls', '512');
   const report = await read(f.out);
   assert.deepEqual([report.suite, report.split, report.items.length], ['offline', 'all', 3]);
   assert.deepEqual(f.grades, ['unprocessable', 'missing', 'clean', 'normal', 'blind']);
@@ -119,6 +119,7 @@ test('OCI job and grade failures stay separate, successful archives feed the spl
   ]);
   assert.ok(f.owners.every(x => x === 'atl:bench-eval'));
   for (const job of f.jobs.values()) {
+    assert.deepEqual([job.teamUp, job.codeVerify], [true, true]);
     assert.deepEqual(job.budget, { maxCalls: 512 });
     assert.equal(job.prompt, prompts.PRESETS.blue[1].prompt);
     assert.deepEqual([job.twoPass, job.useVisual, job.externalOracle, job.useEvidence], [true, true, true, false]);
@@ -142,6 +143,7 @@ test('runner selects papers before upload and loads preset or UTF-8 file prompts
   assert.equal(preset.prompt, prompts.PRESETS.blue[0].prompt);
   assert.equal(custom.prompt, '테스트');
   assert.deepEqual([custom.twoPass, custom.useVisual, custom.externalOracle, custom.useEvidence], [false, false, false, true]);
+  assert.equal('teamUp' in custom || 'codeVerify' in custom, false);
   assert.equal(custom.budget.maxCalls, 12);
 });
 

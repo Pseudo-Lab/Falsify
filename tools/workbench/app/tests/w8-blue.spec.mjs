@@ -1199,7 +1199,7 @@ function change(node, value){
 
 async function blueOptionsHarness(options = {}){
   const bodies = [];
-  const caps = { ...CAPS, models: [...CAPS.models, 'gemini-test', 'local-model'],
+  const caps = { ...CAPS, models: [...CAPS.models, 'gemini-test', 'local-model', 'gemini-4-neon'],
     modelProviders: { ...CAPS.modelProviders, 'local-model': 'agy' } };
   const h = createHarness({ ...options, routes: rec => {
     if(rec.path === '/v1/ai/capabilities') return { status: 200, body: caps };
@@ -1243,6 +1243,7 @@ test('v8 hosted options follow Claude, OpenAI and Gemini, and unanswered retries
   const model = q('hosted-model'), visual = q('hosted-visual'), note = q('hosted-gemini-note');
   const first = await submit();
   assert.equal(first.model, CAPS.models[0]);
+  assert.equal('teamUp' in first || 'codeVerify' in first, false);
   assert.deepEqual([first.twoPass, first.useVisual, first.externalOracle], [true, true, false]);
   assert.doesNotMatch(first.prompt, /candidateLedger|맞음/);
   assert.deepEqual(await submit(), first);
@@ -1275,6 +1276,57 @@ test('v8 hosted options follow Claude, OpenAI and Gemini, and unanswered retries
   change(model, 'gpt-5');
   assert.equal(visual.checked, false);
   assert.deepEqual(await submit(), textOnly);
+});
+
+test('unanswered BLUE reload retries restore all options, request digest, upload and key', async () => {
+  for(const enabled of [false, true]){
+    const { h, q, submit } = await blueOptionsHarness();
+    change(q('hosted-model'), 'gpt-5');
+    change(q('hosted-effort'), 'low');
+    typeInto(q('hosted-budget'), '7');
+    for(const name of ['evidence', 'two-pass', 'visual']) change(q('hosted-' + name), false);
+    change(q('hosted-external-oracle'), true);
+    change(q('hosted-team-up'), enabled);
+    change(q('hosted-code-verify'), enabled);
+    const first = await submit();
+    const pending = () => JSON.parse(h.ls.getItem(W8Blue.PENDING_STORE_KEY)).jobs[0];
+    const digest = pending().requestHash;
+    assert.deepEqual([first.useEvidence, first.twoPass, first.useVisual, first.externalOracle], [false, false, false, true]);
+    assert.deepEqual([first.teamUp, first.codeVerify], enabled ? [true, true] : [undefined, undefined]);
+    h.handle.destroy();
+    const reload = await blueOptionsHarness({ ls: h.ls });
+    const input = name => reload.q('hosted-' + name);
+    assert.deepEqual(['model', 'effort', 'budget'].map(k => input(k).value), ['gpt-5', 'low', '7']);
+    assert.deepEqual(['evidence', 'two-pass', 'visual', 'external-oracle', 'team-up', 'code-verify'].map(k => input(k).checked),
+      [false, false, false, true, enabled, enabled]);
+    assert.deepEqual(await reload.submit(), first);
+    assert.equal(pending().requestHash, digest);
+    assert.equal(reload.h.calls.some(c => c.path === '/v1/ai/uploads'), false);
+    reload.h.handle.destroy();
+  }
+});
+
+test('Gemini can request images with a vision teammate', async () => {
+  const { q, submit } = await blueOptionsHarness();
+  change(q('hosted-model'), 'gemini-4-neon');
+  assert.equal(q('hosted-visual').disabled, true);
+  change(q('hosted-team-up'), true);
+  assert.equal(q('hosted-visual').disabled, false);
+  assert.equal(q('hosted-gemini-note').hidden, true);
+  const body = await submit();
+  assert.deepEqual([body.teamUp, body.useVisual, body.codeVerify], [true, true, undefined]);
+  change(q('hosted-team-up'), false);
+  assert.equal((await submit()).useVisual, false);
+});
+
+test('hosted code verification retains scalar results and error reasons only', () => {
+  const normalize = codeVerification => W8Blue.normalizeHostedFinding({ codeVerification }, 0, []).codeVerification;
+  assert.deepEqual(normalize({ status: 'confirmed', computed: 0, reported: ' 5% ', note: 'ok', private: 'x' }),
+    { status: 'confirmed', computed: 0, reported: '5%', note: 'ok' });
+  assert.deepEqual(normalize({ status: 'confirmed', computed: false, reported: true, note: 'Matrix chain valid: False' }),
+    { status: 'confirmed', computed: false, reported: true, note: 'Matrix chain valid: False' });
+  assert.deepEqual(normalize({ status: 'error', reason: 'timeout', computed: {} }), { status: 'error', reason: 'timeout' });
+  assert.equal(normalize(null), undefined);
 });
 
 test('only direct P2 selection opts in, and only external copy adds the ledger and resolved verdict', async () => {
@@ -2307,7 +2359,9 @@ test('oracle summary keeps only five fields and displays zero signals, timeout a
   await record('1', { signalCount: 1, byFamily: { 'D4-2': 1 }, oracle: { enabled: false } },
     { verifyPass: { applied: false, pass1Count: 1, pass2Count: 0 }, visual: { attached: 0, skippedReason: 'provider_text_only' } }, [FIVE_FINDINGS[0]]);
   await record('2', { signalCount: 0, byFamily: {}, oracle: { ...oracle, raw: 'PRIVATE_LOOKUP', retracted: -3 } },
-    { verifyPass: { applied: true, pass1Count: 2, pass2Count: 0 }, visual: { attached: 3 } }, []);
+    { verifyPass: { applied: true, pass1Count: 2, pass2Count: 0 }, visual: { attached: 3 },
+      teamUp: { applied: true, heterogeneous: true, failedRoles: ['reviewer'] },
+      codeVerify: { confirmed: 2, consistent: 3, errors: 0 } }, []);
   const [first, second] = JSON.parse(ls.getItem(W8Blue.RUNS_STORE_KEY)).runs;
   assert.deepEqual(first.sensorSummary.byFamily, { 'D4-2': 1 });
   assert.equal('oracle' in first.sensorSummary, false);
@@ -2321,6 +2375,7 @@ test('oracle summary keeps only five fields and displays zero signals, timeout a
   assert.equal(card().open, true);
   assert.match(card().textContent, /신호 0건.*외부 조회 7편.*불일치 0건.*철회 0건.*일부 시간 초과/);
   assert.match(meta.textContent, /2차 검증 후 0건 · 이미지 3장 함께 검토/);
+  assert.match(meta.textContent, /팀업 적용 .*이종 모델.*역할 실패 1건.*수치 검증.*확인 2.*일치 3.*오류 0/);
   assert.match(meta.textContent, /^1차 2건 → 2차 검증 후 0건/);
   host.find(n => n.tagName === 'BUTTON' && n.textContent.startsWith('#1 ')).click();
   assert.match(card().textContent, /D4-2 1건/);

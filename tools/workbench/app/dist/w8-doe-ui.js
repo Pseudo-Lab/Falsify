@@ -10,7 +10,8 @@
 
   const DEFAULT_MODELS = ['claude-fable-5-2', 'gemini-4-neon'];
   const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-  const OPTION_FACTORS = [['twoPass', '2단계 자체 검증'], ['useVisual', '그림·수식 시각 첨부'], ['externalOracle', '외부 오라클']];
+  const OPTION_FACTORS = [['twoPass', '2단계 자체 검증'], ['useVisual', '그림·수식 시각 첨부'], ['externalOracle', '외부 오라클'],
+    ['teamUp', '팀업 분업'], ['codeVerify', '수치 검증']];
   const LEVELS = { off: [false], on: [true], both: [false, true] };
   const LEVEL_LABELS = [['off', 'OFF'], ['on', 'ON'], ['both', '둘 다(A/B)']];
   const ORACLE_SCOPE = '서지 메타데이터(제목·저자·연도·인용문 일부, DOI, NCT)를 외부 API(Crossref/Europe PMC/OpenAlex/DataCite/ClinicalTrials.gov)로 조회합니다.';
@@ -82,7 +83,7 @@
     return value === null || value === undefined ? '—' : String(value);
   }
   function positiveInt(value, fallback) { const n = Number(value); return Number.isInteger(n) && n >= 1 ? n : fallback; }
-  function optionFlags(x) { return [x.twoPass && '2P', x.useVisual && 'V', x.externalOracle && 'O'].filter(Boolean).join('·') || '—'; }
+  function optionFlags(x) { return [x.twoPass && '2P', x.useVisual && 'V', x.externalOracle && 'O', x.teamUp && 'T', x.codeVerify && 'C'].filter(Boolean).join('·') || '—'; }
   async function sha256Hex(cryptoApi, bytes) {
     const digest = await cryptoApi.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
@@ -198,7 +199,7 @@
         { id: 'p0', label: '기본 BLUE (P0 v8.2)', text: presetText('P0'), selected: true, privatePrompt: false },
         { id: 'p2', label: '교차 검증 BLUE (P2 v8.2)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
-      models: new Set(), effortByModel: {}, levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
+      models: new Set(), effortByModel: {}, levels: Object.fromEntries(OPTION_FACTORS.map(([key]) => [key, 'off'])),
       consent: false, authMode: '', aiAuth: false, runner: null, clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
     };
     // Session memory only: a new connection generation empties each cache on its next use, and a failed load is forgotten.
@@ -509,9 +510,7 @@
         papers: readyPapers().map(p => ({ hash: p.hash, label: p.label, hasAnswerKey: !!p.answerKey?.available })),
         models: [...st.models],
         prompts: st.prompts.filter(p => p.selected && p.text.trim()).map(p => ({ id: p.id, label: p.label, text: p.text.trim(), privatePrompt: p.privatePrompt })),
-        twoPassLevels: LEVELS[st.levels.twoPass],
-        useVisualLevels: LEVELS[st.levels.useVisual],
-        externalOracleLevels: LEVELS[st.levels.externalOracle],
+        ...Object.fromEntries(OPTION_FACTORS.map(([key]) => [key + 'Levels', LEVELS[st.levels[key]]])),
         repeats: positiveInt(n.repeats.value, 1),
         effortByModel: Object.fromEntries([...st.models].map(model => [model, st.effortByModel[model] || effortFor(model, caps)])),
       };

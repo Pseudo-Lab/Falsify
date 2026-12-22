@@ -1158,10 +1158,8 @@ def _flow_signal_from_triage(sig):
     )
 
 
-def _flow_triage_pack(page_texts, max_signals, store, paper_id):
-    triage_res = audit_flow_and_spin_triage(
-        page_texts, table_items=_bound_flow_tables(store, paper_id), max_signals=max_signals,
-    )
+def _flow_triage_pack(page_texts, max_signals, tables):
+    triage_res = audit_flow_and_spin_triage(page_texts, table_items=tables, max_signals=max_signals)
     flow_sigs = [_flow_signal_from_triage(sig) for sig in triage_res.get("signals", [])]
     summary = {
         "enabled": True,
@@ -1172,10 +1170,8 @@ def _flow_triage_pack(page_texts, max_signals, store, paper_id):
     return flow_sigs, summary
 
 
-def _internal_consistency_pack(page_texts, max_signals, store, paper_id):
-    ic_res = audit_internal_consistency(
-        page_texts, table_items=_bound_flow_tables(store, paper_id), max_signals=max_signals,
-    )
+def _internal_consistency_pack(page_texts, max_signals, tables):
+    ic_res = audit_internal_consistency(page_texts, table_items=tables, max_signals=max_signals)
     ic_sigs = [_flow_signal_from_triage(sig) for sig in ic_res.get("signals", [])]
     summary = {
         "schema": ic_res.get("schema", "falsify.internal-consistency.v1"),
@@ -1209,6 +1205,7 @@ def _argument_outline_pack(page_texts, max_signals):
         "truncatedHints": bool(report.get("truncatedHints")),
         "outline": list(report.get("outline") or []),
         "claimEvidenceMap": list(report.get("claimEvidenceMap") or []),
+        "claimLedger": report.get("claimLedger", ""),
         "digest": report.get("digest") or "",
         "signals": [],
     }
@@ -1247,8 +1244,37 @@ def _verified_bibliography(refs, transport, manuscript_date, max_refs):
     return bib_out, _citation_postdate_hints(bib_out, manuscript_date)
 
 
-def _extend_report_hints(result, summaries, citation_hints):
+_GARBLED = re.compile(r"\ufffd|\(cid:\d+\)")
+_PAGE_GARBLED = re.compile(_GARBLED.pattern + r"|[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _extraction_hint(page_idx, excerpt):
+    return {
+        "advisoryOnly": True, "family": "D3", "kind": "extraction_uncertainty",
+        "pageIndex": page_idx, "excerpt": excerpt,
+        "detail": "PDF 텍스트/표 추출 손상 의심 — 원문 이미지 확인 없이 추출 오류를 논문 결함으로 단정하지 마세요.",
+    }
+
+
+def _extraction_uncertainty_hints(page_texts, bound_tables):
     hints = []
+    for page_idx, text in page_texts:
+        count = len(_PAGE_GARBLED.findall(text))
+        if count < 5:
+            continue
+        non_ws = len("".join(text.split()))
+        if non_ws and count / non_ws >= 0.03:
+            hints.append(_extraction_hint(page_idx, f"{count} garble tokens ({count / non_ws:.2%})"))
+    for item in bound_tables:
+        cells = (item.get("table") or {}).get("cells") or []
+        damaged = sum(1 for cell in cells if _GARBLED.search(cell.get("text", "")))
+        if damaged >= 2:
+            hints.append(_extraction_hint(item.get("pageIndex"), f"{damaged} garbled table cells"))
+    return hints
+
+
+def _extend_report_hints(result, summaries, citation_hints, extraction_hints):
+    hints = list(extraction_hints)
     outline = summaries.get("argumentOutline")
     if isinstance(outline, dict):
         hints.extend(outline.get("triageHints") or [])
@@ -1258,10 +1284,8 @@ def _extend_report_hints(result, summaries, citation_hints):
     return result
 
 
-def _meta_and_tables_pack(page_texts, max_signals, store, paper_id):
-    mt_res = audit_meta_and_tables(
-        page_texts, table_items=_bound_flow_tables(store, paper_id), max_signals=max_signals,
-    )
+def _meta_and_tables_pack(page_texts, max_signals, tables):
+    mt_res = audit_meta_and_tables(page_texts, table_items=tables, max_signals=max_signals)
     mt_sigs = [_flow_signal_from_triage(sig) for sig in mt_res.get("signals", [])]
     summary = {
         "schema": mt_res.get("schema", "falsify.meta-and-table-audit.v1"),
@@ -1290,24 +1314,25 @@ def _collect_optional_packs(
 ):
     extra_sigs = []
     summaries = {}
+    tables = _bound_flow_tables(store, paper_id)
     if include_figure_forensics:
         sigs, summaries["figureForensics"] = _figure_forensics(paper_id, actual_hash, max_signals, store)
         extra_sigs.extend(sigs)
     if include_flow_triage:
-        sigs, summaries["flowAndSpinTriage"] = _flow_triage_pack(page_texts, max_signals, store, paper_id)
+        sigs, summaries["flowAndSpinTriage"] = _flow_triage_pack(page_texts, max_signals, tables)
         extra_sigs.extend(sigs)
     if include_internal_consistency:
-        sigs, summaries["internalConsistency"] = _internal_consistency_pack(page_texts, max_signals, store, paper_id)
+        sigs, summaries["internalConsistency"] = _internal_consistency_pack(page_texts, max_signals, tables)
         extra_sigs.extend(sigs)
     if include_meta_and_tables:
-        sigs, summaries["metaAndTables"] = _meta_and_tables_pack(page_texts, max_signals, store, paper_id)
+        sigs, summaries["metaAndTables"] = _meta_and_tables_pack(page_texts, max_signals, tables)
         extra_sigs.extend(sigs)
     if include_pdf_security:
         sigs, summaries["pdfSecurity"] = _pdf_security_pack(raw, max_signals)
         extra_sigs.extend(sigs)
     if include_argument_outline:
         summaries["argumentOutline"] = _argument_outline_pack(page_texts, max_signals)
-    return extra_sigs, summaries
+    return extra_sigs, summaries, _extraction_uncertainty_hints(page_texts, tables)
 
 
 def _attach_named(result, key, summary):
@@ -1390,7 +1415,7 @@ def run_blue_sensor(
         )
         if include_external_oracle else ([], None, [])
     )
-    opt_sigs, opt_summaries = ([], {}) if oracle_only else _collect_optional_packs(
+    opt_sigs, opt_summaries, extraction_hints = ([], {}, []) if oracle_only else _collect_optional_packs(
         paper_id, actual_hash, raw, page_texts, max_signals, store,
         include_figure_forensics, include_flow_triage, include_internal_consistency,
         include_meta_and_tables, include_pdf_security, include_argument_outline,
@@ -1420,6 +1445,6 @@ def run_blue_sensor(
     }
     for key, pack_summary in opt_summaries.items():
         _attach_named(result, key, pack_summary)
-    _extend_report_hints(result, opt_summaries, citation_hints)
+    _extend_report_hints(result, opt_summaries, citation_hints, extraction_hints)
     _assert_no_red_keys(result)
     return result

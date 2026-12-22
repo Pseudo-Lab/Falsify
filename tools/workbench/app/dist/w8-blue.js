@@ -542,6 +542,15 @@
     return summary;
   }
 
+  function cleanCodeVerification(value){
+    if(!isObj(value)) return {};
+    const fields = {};
+    for(const key of ['status', 'computed', 'reported', 'note', 'reason']){
+      if(Number.isFinite(value[key]) || typeof value[key] === 'boolean') fields[key] = value[key];
+      else if(typeof value[key] === 'string') fields[key] = cleanStr(value[key]);
+    }
+    return { codeVerification: fields };
+  }
   function normalizeHostedFinding(item, idx, segments){
     const src = isObj(item) ? item : { rationale: cleanStr(item) };
     const pageIndex = resolvePageIndex(src, segments);
@@ -563,6 +572,7 @@
       matchStatus: pageIndex !== null ? 'matched' : 'missing',
       segmentId: cleanStr(src.segmentId) || null,
       matches: [],
+      ...cleanCodeVerification(src.codeVerification),
       zeroDropRecovered: src.zeroDropRecovered === true
     };
   }
@@ -668,7 +678,8 @@
     const efforts = Array.isArray(caps?.efforts) ? caps.efforts : [];
     return isLocalGeminiModel(model, caps) ? efforts.filter(e => GEMINI_FLEX_EFFORTS.includes(e)) : efforts;
   }
-  function supportsVisual(model, caps){
+  function supportsVisual(model, caps, teamUp = false){
+    if(teamUp && caps?.models?.some(m => supportsVisual(m, caps))) return true;
     if(isLocalGeminiModel(model, caps)) return false;
     const provider = caps?.modelProviders?.[model];
     return provider ? ['anthropic', 'openai'].includes(provider) : /^(claude-|gpt-|o\d)/.test(model);
@@ -873,6 +884,8 @@
       twoPass: true,
       useVisual: true,
       externalOracle: false,
+      teamUp: false,
+      codeVerify: false,
       maxCalls: '',
       promptSource: 'preset:p0',
       promptText: '',
@@ -1749,7 +1762,9 @@
     function buildHostedJobBody(){
       // Strict RED/BLUE separation: only allowlisted BLUE fields enter /v1/ai/jobs.
       const body = { role: 'blue', prompt: st.promptText.normalize('NFC').trim(), useEvidence: st.useEvidence,
-        twoPass: st.twoPass, useVisual: st.useVisual && supportsVisual(st.model, st.capabilities), externalOracle: st.externalOracle };
+        twoPass: st.twoPass, useVisual: st.useVisual && supportsVisual(st.model, st.capabilities, st.teamUp), externalOracle: st.externalOracle };
+      if(st.teamUp) body.teamUp = true;
+      if(st.codeVerify) body.codeVerify = true;
       if(st.model) body.model = st.model;
       const effort = effectiveHostedEffort();
       if(effort) body.effort = effort;
@@ -1757,11 +1772,13 @@
       return body;
     }
     async function prepareHostedPending(art, reusePending, paperGen){
-      // Snapshot the click before upload. Keep only its digest for comparing unanswered submissions.
+      // Snapshot options before upload. Compare retries by digest without storing prompt text.
       const body = buildHostedJobBody();
       const meta = { model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
         authSource: hostedAuthSource(),
-        promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: body.useEvidence };
+        promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, maxCalls: st.maxCalls,
+        useEvidence: body.useEvidence, twoPass: body.twoPass, useVisual: body.useVisual,
+        externalOracle: body.externalOracle, teamUp: st.teamUp, codeVerify: st.codeVerify };
       if(reusePending?.fileHash !== art.sha256) reusePending = null;
       const upload = reusePending?.uploadId
         ? { id: reusePending.uploadId, sha256: art.sha256 }
@@ -1911,11 +1928,23 @@
         createdAt: m.updatedAt || new Date(d.nowFn()).toISOString()
       };
     }
+    const hostedFlags = ['useEvidence', 'twoPass', 'useVisual', 'externalOracle', 'teamUp', 'codeVerify'];
+    function restoreHostedOptions(pending){
+      for(const key of ['model', 'effort', 'maxCalls', ...hostedFlags]){
+        if(key in pending) st[key] = pending[key];
+      }
+      fillHostedSelects();
+      nodes.hostedMaxCalls.value = st.maxCalls;
+      syncHostedOptions();
+    }
     async function restorePendingHosted(){
       if(st.hostedGate !== 'ready' || !st.apiBase) return;
       const pending = pendingForCurrent() || legacyHostedPending(st.artifact?.sha256 || '');
       st.activePending = pending;
-      if(!pending?.jobId) return;
+      if(!pending?.jobId){
+        if(pending) restoreHostedOptions(pending);
+        return;
+      }
       if(!st.session && !openMode()){
         st.hostedStatus = '진행 중이던 내장 BLUE 작업이 있습니다. 로그인하면 이어서 확인합니다.';
         render();
@@ -2308,10 +2337,10 @@
       return createEl(d.doc, 'label', { className: 'check-row', for: id }, input, createEl(d.doc, 'span', { textContent: label }));
     }
     function syncHostedOptions(){
-      nodes.useVisual.disabled = !supportsVisual(st.model, st.capabilities);
+      for(const key of hostedFlags) nodes[key].checked = st[key];
+      nodes.useVisual.disabled = !supportsVisual(st.model, st.capabilities, st.teamUp);
       nodes.useVisual.checked = !nodes.useVisual.disabled && st.useVisual;
-      nodes.geminiNote.hidden = !isLocalGeminiModel(st.model, st.capabilities);
-      nodes.externalOracle.checked = st.externalOracle;
+      nodes.geminiNote.hidden = !nodes.useVisual.disabled || !isLocalGeminiModel(st.model, st.capabilities);
       nodes.oracleNote.hidden = !st.externalOracle;
       nodes.p2OracleEnable.hidden = nodes.p2OracleWarn.hidden = !(st.promptSource === 'preset:p2' && !st.externalOracle);
       nodes.hostedAdvancedSummary.textContent = '모델 · 예산 · 검토 옵션' + (st.model ? ' · ' + st.model : '');
@@ -2372,6 +2401,8 @@
         hostedOption('useEvidence', 'evidence', '표·그림 구조화 근거 사용'),
         hostedOption('twoPass', 'two-pass', '2단계 자체 검증'),
         hostedOption('useVisual', 'visual', '그림·수식 이미지 함께 검토'),
+        hostedOption('teamUp', 'team-up', '팀업 분업 검수'),
+        hostedOption('codeVerify', 'code-verify', '수치 재계산 검증'),
         hostedOption('externalOracle', 'external-oracle', '외부 서지·임상시험 오라클'));
 
       nodes.serverQueue = createEl(d.doc, 'p', { id: 'w8-blue-server-queue', className: 'muted booth-small', 'aria-live': 'polite', hidden: true });
@@ -3210,12 +3241,19 @@
       }
       return (verifyPass.applied ? '2차 검증 후 ' : '1차 결과 ') + count + '건';
     }
+    function teamLabel(team){
+      const failed = Array.isArray(team.failedRoles) ? team.failedRoles.length : team.failedRoles;
+      return '팀업 ' + (team.applied ? '적용' : '미적용') + (team.heterogeneous ? ' (이종 모델)' : '')
+        + (failed ? ' · 역할 실패 ' + failed + '건' : '');
+    }
     function resultMeta(run, allRuns){
       const parts = [];
-      const { verifyPass, visual } = run.coverage || {};
+      const { verifyPass, visual, teamUp, codeVerify } = run.coverage || {};
       if(verifyPass) parts.push(verifyPassLabel(verifyPass, run.findings.length));
       if(visual?.attached > 0) parts.push('이미지 ' + visual.attached + '장 함께 검토');
       else if(visual?.skippedReason === 'provider_text_only' || (run.sourceKind === 'hosted' && isLocalGeminiModel(run.model, st.capabilities))) parts.push('텍스트 전용 모델');
+      if(teamUp) parts.push(teamLabel(teamUp));
+      if(codeVerify) parts.push('수치 검증 · 확인 ' + (codeVerify.confirmed ?? 0) + ' · 일치 ' + (codeVerify.consistent ?? 0) + ' · 오류 ' + (codeVerify.errors ?? 0));
       if(allRuns.length > 1){
         const total = allRuns.reduce((sum, r) => sum + r.findings.length, 0);
         parts.push('전체 실행 ' + allRuns.length + '건 · 누적 지적 ' + total + '건');

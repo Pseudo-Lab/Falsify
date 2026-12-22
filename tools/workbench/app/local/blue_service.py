@@ -307,7 +307,7 @@ def _legacy_blue_chunks(data, limits, harness):
     return chunks, required
 
 
-def _plan_review(data, *, two_pass=False):
+def _plan_review(data, *, two_pass=False, code_verify=False):
     limits = review_limits.for_data(data)
     harness, harness_hash, images, structured = _blue_envelope(data, limits)
     hosted_direct = limits['hosted'] and data.get('autoVisualReread') is not True
@@ -325,13 +325,15 @@ def _plan_review(data, *, two_pass=False):
                 raise ValueError(f'전체 추출 텍스트 검토와 근거 재독에는 {required}회 호출이 필요합니다. 현재 예산에서는 시작하지 않습니다.')
             mode = 'hosted-batches'
             chunks, required = _hosted_evidence_budget_plan(data, limits, harness, images, structured)
-    if limits['hosted'] and two_pass and required < budget:
-        required += 1
+    if limits['hosted']:
+        for requested in (code_verify, two_pass):
+            if requested and required < budget:
+                required += 1
     return mode, chunks, required, structured, harness, harness_hash, images, limits
 
 
-def validate_request(data, *, two_pass=False):
-    _, chunks, required, *_ = _plan_review(data, two_pass=two_pass)
+def validate_request(data, *, two_pass=False, code_verify=False):
+    _, chunks, required, *_ = _plan_review(data, two_pass=two_pass, code_verify=code_verify)
     return chunks, required
 
 
@@ -1135,11 +1137,54 @@ def _blue_backend_limits(limits, harness, cancelled, cli_socket):
     return backend_limits
 
 
+def _skip_reason(status, findings, exhausted):
+    if exhausted: return 'budget_exhausted'
+    if status != 'ok': return 'pass1_non_ok'
+    if not findings: return 'pass1_empty'
+
+
+def _skipped_code(reason):
+    return dict(attempted=False, applied=False, skippedReason=reason, candidates=0, executed=0,
+                confirmed=0, consistent=0, skipped=0, errors=0)
+
+
+def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, check_cancelled):
+    if reason:
+        return _skipped_code(reason)
+    if verifier is None:
+        from hosted_runtime.blue_code_verify import verify_findings_with_code as verifier
+    try:
+        checked, coverage = verifier(findings, segments, invoke, max_prompt=room, cancelled=cancelled)
+    finally:
+        check_cancelled()
+    findings[:] = checked
+    return coverage
+
+
+def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room, coverage, **options):
+    from hosted_runtime.blue_verifier import verify_findings
+    def partition(reply, delivered):
+        return _final_partition(reply, segments, delivered, allow_occ, limits)
+    def key(f):
+        return f['id'], f['segmentId'], tuple(f.get('span') or ())
+    meta = {key(f): f['codeVerification'] for f in parts[0] if isinstance(f.get('codeVerification'), dict)}
+    result = verify_findings(parts, partition, prompt, schema, invoke, room, coverage, segments=segments, **options)
+    for f in result[0]:
+        if key(f) in meta:
+            f['codeVerification'] = meta[key(f)]
+    return result
+
+
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
                hosted_factory=None, cli_socket=None, *, sensor_advisory=None, two_pass=False,
-               visual_images=None, visual_labels=(), verifier_selection=None):
-    mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass)
-    verify_pass = {}
+               visual_images=None, visual_labels=(), verifier_selection=None, code_verify=False,
+               code_verifier=None, on_model_result=None, openai_factory=None, agy_factory=None):
+    mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass, code_verify=code_verify)
+    verify_pass, code_cov = {}, {}
+    hosted = limits['hosted']
+    visual_images = visual_images if hosted else None
+    code_verify = hosted and code_verify
+    two_pass = hosted and two_pass
     sent = set()
     label_chars = 0
     max_prompt = limits['blue_max_prompt']
@@ -1151,6 +1196,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
     usage_totals = {}
     provider_state = {'request_id': None, 'models': set()}
     def accumulate(result):
+        if on_model_result is not None:
+            on_model_result(result)
         for key, value in (result.get('usage') or {}).items():
             if type(value) is int and value >= 0:
                 usage_totals[key] = usage_totals.get(key, 0) + value
@@ -1169,8 +1216,9 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         first = _first_review_prompts(policy, final, chunks, limits)
     # A new backend and ephemeral CLI session; no shared RED conversation or notes.
     backend_limits = _blue_backend_limits(limits, harness, cancelled, cli_socket)
+    factories = dict(hosted_factory=hosted_factory, openai_factory=openai_factory, agy_factory=agy_factory)
     engine = backend(data, 'blue', required, backend_factory, claude_factory,
-                    limits=backend_limits, hosted_factory=hosted_factory, cli_socket=cli_socket)
+                    limits=backend_limits, **factories, cli_socket=cli_socket)
     budget = min(int(data['maxCalls']), int(harness['maxCalls']))
     def check_cancelled():
         if cancelled.is_set():
@@ -1180,12 +1228,13 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         target = {**harness, 'adapter': {'type': 'hosted', **verifier_selection}}
         return backend({**data, 'harness': target, 'harnessCanonical': None}, 'blue', 1, backend_factory,
                        claude_factory, limits=_blue_backend_limits(limits, target, cancelled, cli_socket),
-                       hosted_factory=hosted_factory, cli_socket=cli_socket)
+                       **factories, cli_socket=cli_socket)
 
-    def invoke(prompt, call_schema, phase, call_images=(), call_refs=(), segment_ids=None, engine_override=None):
+    def invoke(prompt, call_schema, phase, call_images=(), call_refs=(), segment_ids=None,
+               engine_override=None, skip_advisory=False):
         nonlocal calls, label_chars
         check_cancelled()
-        if visual_images and limits['hosted'] and 'findings' in call_schema['properties']:
+        if not skip_advisory and visual_images and 'findings' in call_schema['properties']:
             if mode == 'hosted-batches' and phase != 'verifying' and segment_ids is None:
                 segment_ids = [s['id'] for s in chunks[calls]]
             supplemental, suffix, indices = _supplement(visual_images, visual_labels, segment_ids, max_prompt - len(prompt))
@@ -1195,7 +1244,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
                 call_images, call_refs = supplemental, None
                 sent.update(indices)
         if calls >= min(required, budget): raise ValueError('BLUE 호출 예산 초과')
-        if sensor_advisory is not None:
+        if not skip_advisory and sensor_advisory is not None:
             prompt = _with_sensor_advisory(prompt, sensor_advisory, limits['blue_max_prompt'], call_refs)
         if len(prompt) > limits['blue_max_prompt']: raise ValueError('BLUE 프롬프트 상한 초과. 호출하지 않습니다.')
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': phase})
@@ -1211,24 +1260,28 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         finally:
             check_cancelled()
 
-    def verify(status, parts):
+    def code_invoke(prompt, call_schema, phase):
+        return invoke(prompt, call_schema, phase, call_images=(), call_refs=None, skip_advisory=True)
+
+    def post_pass1(status, parts):
         nonlocal required
-        from hosted_runtime.blue_verifier import verify_findings
-        def partition(reply, delivered):
-            return _final_partition(reply, data['segments'], delivered, allow_occ, limits)
         def verify_call(*args, **kwargs):
             override = _build_verifier_engine() if verifier_selection else None
             return invoke(*args, **kwargs, engine_override=override)
-        single = mode == 'legacy' and len(chunks) == 1
-        verify_pass.update(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
+        if code_verify:
+            reason = _skip_reason(status, parts[0], calls >= budget)
+            code_cov.update(_verify_code(parts[0], data['segments'], code_invoke, max_prompt, code_verifier,
+                                         reason, cancelled, check_cancelled))
         result = parts
-        if calls >= budget:
-            verify_pass['skippedReason'] = 'budget_1' if single else 'budget_exhausted'
-        elif status != 'ok' or not parts[0]:
-            verify_pass['skippedReason'] = 'pass1_empty' if status == 'ok' else 'pass1_non_ok'
-        else:
-            result = verify_findings(parts, partition, first[0] if single else None, schema, verify_call,
-                                     max_prompt - (label_chars if single else 0), verify_pass, segments=data['segments'],
+        if two_pass:
+            single = mode == 'legacy' and len(chunks) == 1
+            verify_pass.update(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
+            reason = _skip_reason(status, parts[0], calls >= budget)
+            if reason:
+                verify_pass['skippedReason'] = 'budget_1' if single and budget == 1 else reason
+            else:
+                result = _adjudicate(parts, data['segments'], allow_occ, limits, first[0] if single else None,
+                                     schema, verify_call, max_prompt - (label_chars if single else 0), verify_pass,
                                      policy=policy, final=final, cross_family=bool(verifier_selection),
                                      requested=(verifier_selection or selection(harness))['model'])
         required = calls
@@ -1259,8 +1312,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
             'usage': usage_totals, 'provider': provider,
             'harness': harness, 'harnessHash': harness_hash, 'model': model_label(harness), **record(harness),
             'coverage': coverage, 'isolation': ISOLATION}
-    requested = two_pass and limits['hosted']
-    verifier = verify if requested else None
+    verifier = post_pass1 if two_pass or code_verify else None
     if mode == 'hosted-batches':
         result = _run_hosted_blue(data, chunks, images, initial_refs, policy, final, invoke, cancelled, limits,
                                   harness, harness_hash, usage_totals, provider_state, visual_observations,
@@ -1271,8 +1323,11 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
     else:
         result = _run_multi_chunk(data, structured, images, initial_refs, first, chunks, policy, final, source, invoke,
                                   finish, progress, visual_observations, lambda: calls, required, limits, schema, verifier)
-    return _review_coverage(result, requested, verify_pass, visual_images if limits['hosted'] else None,
-                            visual_labels, sent)
+    if code_verify:
+        coverage = result['coverage']
+        coverage['requiredCalls'] = calls
+        coverage['codeVerify'] = code_cov or _skipped_code(_skip_reason('abstain', [], calls >= budget))
+    return _review_coverage(result, two_pass, verify_pass, visual_images, visual_labels, sent)
 
 
 def _review_coverage(result, requested, verify_pass, visual_images, visual_labels, sent):

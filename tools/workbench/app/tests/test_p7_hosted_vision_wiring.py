@@ -20,7 +20,7 @@ from test_hosted_runtime import BaseRuntimeTest, MODEL, OWNER, synthetic_pdf, wa
 from test_paper_evidence import draw_table, sample_pdf, sha
 
 GEMINI = 'gemini-4-neon'
-FLAGS = ('externalOracle', 'useVisual', 'twoPass')
+FLAGS = ('externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify')
 
 
 def mixed_pdf():
@@ -136,7 +136,8 @@ class HostedVisionJobs(BaseRuntimeTest):
                 body = self.body(self.uploaded, role='blue', job_id=f'job-{i}', key=f'option-key-{i}', **options)
                 self.runtime.submit_job(body)
                 req = schedule.call_args.args[0]
-                self.assertEqual((req.external_oracle, req.use_visual, req.two_pass), (bool(value),)*3)
+                self.assertEqual((req.external_oracle, req.use_visual, req.two_pass,
+                                  req.team_up, req.code_verify), (bool(value),)*5)
 
     def test_visual_only_real_crops_and_actual_coverage(self):
         sent = {'attached': 1, 'pages': [1], 'kinds': ['figure']}
@@ -189,6 +190,27 @@ class HostedVisionJobs(BaseRuntimeTest):
         self.assertEqual(set(self.blue.call_args.kwargs), {'sensor_advisory'})
         self.assertEqual(result['coverage']['visual'],
                          {'requested': True, 'attached': 0, 'skippedReason': 'provider_text_only'})
+
+    def test_gemini_team_prepares_real_crops_and_scoped_advisory(self):
+        config = self.runtime.config
+        with patch.object(self.runtime, '_socket_kwargs', return_value={'cli_socket': 'test'}), \
+                patch('hosted_runtime.service._specialist_advisory', return_value='ROLE') as scoped, \
+                patch('hosted_runtime.blue_team.run_team_review', return_value=self.blue.return_value) as run, \
+                patch.object(self.runtime.store, 'complete_job', wraps=self.runtime.store.complete_job) as save:
+            self.review(model=GEMINI, useVisual=True, teamUp=True, codeVerify=True)
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs['available_models'], config.models)
+            self.assertEqual(len(kwargs['visual_images']), 2)
+            self.assertEqual(kwargs['specialist_advisory'](90, 'method_logic'), 'ROLE')
+            scoped.assert_called_once_with(self.sensor.return_value, 90, 'method_logic')
+            self.assertTrue(kwargs['code_verify'])
+            meta = save.call_args.kwargs['archive_meta']
+            self.assertTrue(meta['code_verify_req'] and meta['team_up_req'])
+        self.blue.assert_not_called()
+
+    def test_code_only_handoff(self):
+        self.review(useEvidence=False, codeVerify=True)
+        self.assertEqual(self.blue.call_args.kwargs, dict(code_verify=True))
 
     def test_no_evidence_no_supplements(self):
         with patch('hosted_runtime.service.prepare_evidence') as prepare:

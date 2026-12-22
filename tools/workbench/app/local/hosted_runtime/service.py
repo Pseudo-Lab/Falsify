@@ -242,6 +242,11 @@ def _agy_verifier(model, efforts):
             return dict(model=model, effort=effort)
 
 
+def _specialist_advisory(sensor, cap, role):
+    from .blue_sensor_bridge import format_specialist_advisory
+    return format_specialist_advisory(sensor, cap, role)
+
+
 def _harness_identity(model):
     provider = provider_for_model(model)
     if provider == 'agy-cli':
@@ -367,9 +372,11 @@ class _JobRequest:
     external_oracle: bool = False
     use_visual: bool = False
     two_pass: bool = False
+    team_up: bool = False
+    code_verify: bool = False
 
 
-BLUE_FLAGS = ('externalOracle', 'useVisual', 'twoPass')
+BLUE_FLAGS = ('externalOracle', 'useVisual', 'twoPass', 'teamUp', 'codeVerify')
 JOB_BODY_KEYS = {'jobId', 'ownerId', 'idempotencyKey', 'requestHash', 'role', 'prompt',
                  'uploadId', 'model', 'effort', 'budget', 'harness', 'edits',
                  'visualEdits', 'attackTypes', 'level', 'applyOnly', 'useEvidence', *BLUE_FLAGS}
@@ -703,6 +710,7 @@ class RuntimeService:
             external_oracle=validated['externalOracle'],
             use_visual=validated['useVisual'],
             two_pass=validated['twoPass'],
+            team_up=validated['teamUp'], code_verify=validated['codeVerify'],
         )
         self._schedule(request)
         return self.snapshot(job), False
@@ -819,7 +827,8 @@ class RuntimeService:
                 self._finish_cancelled(request, usage=getattr(error, 'usage', None),
                                        provider_request_id=getattr(error, 'request_id', None))
             else:
-                self._fail(request, _classify_engine_error(error, request.job_id))
+                self._fail(request, _classify_engine_error(error, request.job_id),
+                           usage=getattr(error, 'usage', None), provider_request_id=getattr(error, 'request_id', None))
         finally:
             with self._lock:
                 self._events.pop(request.job_id, None)
@@ -909,9 +918,18 @@ class RuntimeService:
             self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
                                     'application/json', _json_bytes(sensor))
             engine_options['sensor_advisory'] = lambda cap: format_sensor_advisory(sensor, cap)
+            if request.team_up:
+                engine_options['specialist_advisory'] = lambda cap, role: _specialist_advisory(sensor, cap, role)
         if not request.use_visual or request.cancelled.is_set():
             return sensor, engine_options, None
-        if provider_for_model(request.model) not in ('anthropic', 'openai'):
+        visual_model = request.model
+        if request.team_up:
+            from .blue_team import select_team_models
+            picks = select_team_models(self.config.models, self.config.efforts, need_visual=True,
+                                       has_cli_socket=bool(self._socket_kwargs(request)),
+                                       base_model=request.model, base_effort=request.effort)
+            visual_model = picks['visual_citation']['model']
+        if provider_for_model(visual_model) not in ('anthropic', 'openai'):
             return sensor, engine_options, {'attached': 0, 'skippedReason': 'provider_text_only'}
         images, labels = select_hosted_blue_visual_crops(
             self.evidence_store, paper_id, segments,
@@ -953,6 +971,7 @@ class RuntimeService:
             meta = None
             if request.role == 'blue':
                 meta = dict(two_pass_req=request.two_pass, use_visual_req=request.use_visual,
+                            team_up_req=request.team_up, code_verify_req=request.code_verify,
                             external_oracle_req=request.external_oracle, use_evidence=request.use_evidence,
                             max_calls=request.max_calls, prompt=request.prompt, engine_version=self.engine_version)
             ok = _retry_store_busy(lambda: self.store.complete_job(
@@ -1033,39 +1052,41 @@ class RuntimeService:
             self._finish_cancelled(request)
 
     def _select_verifier(self, request_model, request_effort, *, need_visual):
-        if self.config.cli_socket is None:
-            return None
-        models = {provider_for_model(m): m for m in reversed(self.config.models)}
-        models.pop(provider_for_model(request_model), None)
-        effort = 'high' if 'high' in self.config.efforts else request_effort
-        for family in ('anthropic', 'openai'):
-            if family in models:
-                return dict(model=models[family], effort=effort)
-        if not need_visual and 'agy-cli' in models:
-            return _agy_verifier(models['agy-cli'], self.config.efforts)
-        return None
+        from .blue_team import select_team_verifier
+        model, effort, cross = select_team_verifier(
+            self.config.models, self.config.efforts, majority_family=provider_for_model(request_model),
+            base_model=request_model, base_effort=request_effort, need_visual=need_visual,
+            has_cli_socket=self.config.cli_socket is not None)
+        return dict(model=model, effort=effort) if cross else None
 
-    def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=()):
+    def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=(),
+                    specialist_advisory=None):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
             return self.review_runner(data, progress, request.cancelled)
         module_name = 'red_service' if request.role == 'red' else 'blue_service'
         module = importlib.import_module(module_name)
-        kwargs = {}
+        kwargs = self._socket_kwargs(request)
+        if self.backend_factory is not None:
+            kwargs['backend_factory'] = self.backend_factory
         if request.role == 'blue':
+            if request.code_verify:
+                kwargs['code_verify'] = True
             if sensor_advisory is not None:
                 kwargs['sensor_advisory'] = sensor_advisory
+            if visual_images:
+                kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
+            if request.team_up:
+                from .blue_team import run_team_review
+                return run_team_review(data, progress, request.cancelled, available_models=self.config.models,
+                                       efforts=self.config.efforts, two_pass=request.two_pass,
+                                       specialist_advisory=specialist_advisory, **kwargs)
             if request.two_pass:
                 kwargs['two_pass'] = True
                 verifier = self._select_verifier(request.model, request.effort,
                                                  need_visual=bool(visual_images or data.get('images')))
                 if verifier is not None:
                     kwargs['verifier_selection'] = verifier
-            if visual_images:
-                kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
-        if self.backend_factory is not None:
-            kwargs['backend_factory'] = self.backend_factory
-        kwargs.update(self._socket_kwargs(request))
         return module.run_review(data, progress, request.cancelled, **kwargs)
 
     def _socket_kwargs(self, request):

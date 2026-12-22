@@ -6,13 +6,20 @@
   root.FalsifyW8DoeAnalytics = api;
 })(globalThis, function () {
   'use strict';
-  const axes = ['model', 'effort', 'promptSlot', 'twoPassReq', 'useVisualReq', 'externalOracleReq', 'useEvidence', 'maxCalls', 'engineVersion'];
+  const baseAxes = ['model', 'effort', 'promptSlot', 'twoPassReq', 'useVisualReq', 'externalOracleReq', 'useEvidence', 'maxCalls', 'engineVersion'];
+  const baseFields = ['promptLabel', ...baseAxes];
+  const axes = [...baseAxes, 'teamUpReq', 'codeVerifyReq'];
   const fields = ['promptLabel', ...axes];
   const metrics = ['weightedRecall', 'strictRecall', 'effectivePrecision', 'unmatched'];
   const finite = Number.isFinite;
-  const configKeyOf = r => JSON.stringify(fields.map(f => r[f]));
+  const normalizeRun = r => ({ ...r, teamUpReq: Boolean(r.teamUpReq), codeVerifyReq: Boolean(r.codeVerifyReq) });
+  function configKeyOf(r) {
+    const key = baseFields.map(f => r[f]);
+    if (r.teamUpReq || r.codeVerifyReq) key.push(Boolean(r.teamUpReq), Boolean(r.codeVerifyReq));
+    return JSON.stringify(key);
+  }
   const configLabel = c => [c.model, c.effort, c.promptLabel, c.promptSlot != null && '슬롯 ' + c.promptSlot, c.twoPassReq && '2P', c.useVisualReq && 'V',
-    c.externalOracleReq && 'O', c.useEvidence && '근거', '예산 ' + (c.maxCalls ?? '기본'), c.engineVersion].filter(Boolean).join(' · ');
+    c.externalOracleReq && 'O', c.teamUpReq && '팀업', c.codeVerifyReq && '수치검증', c.useEvidence && '근거', '예산 ' + (c.maxCalls ?? '기본'), c.engineVersion].filter(Boolean).join(' · ');
   const isCleanControl = r => r.grade?.cleanControl === true;
   const isScored = r => Boolean(r.grade && !r.grade.incomplete && !isCleanControl(r));
   function unique(runs) {
@@ -45,7 +52,7 @@
     return { n, flaggedRuns, flagRate: n ? flaggedRuns / n : null, meanFlags: mean(flags) };
   }
   function aggregateConfigs(runs) {
-    return [...group(unique(runs), configKeyOf)].map(([configKey, rows]) => {
+    return [...group(unique(runs).map(normalizeRun), configKeyOf)].map(([configKey, rows]) => {
       const cfg = Object.fromEntries(fields.map(f => [f, rows[0][f]]));
       const ok = rows.filter(isScored), normal = rows.filter(r => !isCleanControl(r));
       const times = normal.map(r => r.durationSec).filter(finite).sort((a, b) => a - b);
@@ -114,7 +121,7 @@
   }
   const comparable = r => isScored(r) && r.paperSlot != null;
   function pooledMainEffects(runs) {
-    const ok = unique(runs).filter(comparable);
+    const ok = unique(runs).map(normalizeRun).filter(comparable);
     return axes.flatMap(factor => {
       const groups = group(ok.filter(r => r[factor] != null), r => r[factor]);
       if (groups.size < 2) return [];
@@ -174,7 +181,7 @@
     const leaderboard = annotateFrontiers(configs.filter(c => c.scoredN > 0)).sort(order);
     const versionOK = r => !requireEngineVersion || r.engineVersion?.trim();
     championKey ??= leaderboard.find(versionOK)?.configKey;
-    const groups = group(unique(runs).filter(r => r.paperSlot != null && versionOK(r)), configKeyOf);
+    const groups = group(unique(runs).map(normalizeRun).filter(r => r.paperSlot != null && versionOK(r)), configKeyOf);
     const slot = r => r.paperSlot, rows = key => groups.get(key) || [];
     const papers = key => strata(rows(key).filter(isScored), slot);
     const controls = key => new Map([...group(rows(key).filter(isCleanControl), slot)].map(([id, rs]) => [id, cleanSummary(rs)]));
@@ -210,6 +217,7 @@
     return { factor, models, prompts: [{ id: c.promptLabel.toLowerCase(), label: c.promptLabel }], promptSlot: c.promptSlot,
       effortByModel: Object.fromEntries(models.map(m => [m, c.effort])), maxCalls: c.maxCalls, useEvidence: c.useEvidence,
       twoPassLevels: levels('twoPass'), useVisualLevels: levels('useVisual'), externalOracleLevels: levels('externalOracle'),
+      teamUpLevels: levels('teamUp'), codeVerifyLevels: levels('codeVerify'),
       needsManualPrompt: c.promptLabel === 'custom', consent: false };
   }
 
