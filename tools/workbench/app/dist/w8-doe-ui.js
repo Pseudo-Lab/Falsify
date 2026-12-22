@@ -195,8 +195,8 @@
       openRuns: new Set(), loadingRuns: new Set(), exportingFindings: false,
       caps: null, papers: [], localSeq: 0, attachments: [], attCursor: '', teamPrompts: [], promptCursor: '', customSeq: 0,
       prompts: [
-        { id: 'p0', label: '기본 BLUE (P0 v8.1)', text: presetText('P0'), selected: true, privatePrompt: false },
-        { id: 'p2', label: '교차 검증 BLUE (P2 v8.1)', text: presetText('P2'), selected: false, privatePrompt: false },
+        { id: 'p0', label: '기본 BLUE (P0 v8.2)', text: presetText('P0'), selected: true, privatePrompt: false },
+        { id: 'p2', label: '교차 검증 BLUE (P2 v8.2)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
       models: new Set(), effortByModel: {}, levels: { twoPass: 'off', useVisual: 'off', externalOracle: 'off' },
       consent: false, authMode: '', aiAuth: false, runner: null, clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
@@ -541,7 +541,7 @@
         caps: st.caps, apiBase: aiBase, authMode, aiAuth,
         getConnectionGen: () => team.connectionGeneration(),
         storage,
-        normalizeFinding: blue?.normalizeHostedFinding,
+        normalizeFindings: blue?.normalizeHostedFindings,
         projectGradeFindings: blue?.projectGradeFindings,
         canScore: grading?.canScore,
         nowFn: () => Date.now(),
@@ -643,7 +643,8 @@
       const regrade = allowed && run.gradeState === 'error' && run.gradeError !== 'result_expired'
         && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
       const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
-      const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m?.weightedRecall), pct(m?.effectivePrecision), num(m?.U_count), secs(run.durationSec)];
+      const scores = m?.cleanControl ? ['대조', '—', num(m.cleanFlagCount)] : [pct(m?.weightedRecall), pct(m?.effectivePrecision), num(m?.U_count)];
+      const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), ...scores, secs(run.durationSec)];
       const detail = allowed && st.runner?.getRunFindings(run.runKey);
       const row = el(doc, 'tr', {}, ...values.map(td), el(doc, 'td', {}, regrade, allowed && detailToggleButton(run, detail)));
       return detail && st.openRuns.has(run.runKey) ? [row, detailRow(doc, detail)] : [row];

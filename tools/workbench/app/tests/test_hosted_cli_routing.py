@@ -97,6 +97,42 @@ class ConfigTests(TempDirTest):
 
 
 class SocketRequiredTests(TempDirTest):
+    def test_verifier_priorities_visual_support_and_efforts(self):
+        def pick(model, models=MODELS, efforts=('high', 'max'), visual=False, socket=self.sock):
+            service = SimpleNamespace(config=SimpleNamespace(models=models, efforts=efforts, cli_socket=socket))
+            return RuntimeService._select_verifier(service, model, 'max', need_visual=visual)
+        claude, gpt, agy, haiku = MODELS
+        self.assertIsNone(pick(claude, socket=None))
+        self.assertEqual(pick(claude, (agy, gpt)), dict(model=gpt, effort='high'))
+        self.assertEqual(pick(gpt, (agy, haiku, claude)), dict(model=haiku, effort='high'))
+        self.assertEqual(pick(agy, (gpt, claude), ('max',)), dict(model=claude, effort='max'))
+        self.assertEqual(pick(claude, (agy,), ('low', 'xhigh')), dict(model=agy, effort='xhigh'))
+        self.assertIsNone(pick(gpt, (agy,), visual=True))
+        self.assertIsNone(pick(claude, (agy,), ('max',)))
+
+    @patch.dict(os.environ, HOSTED_ENV)
+    def test_two_pass_uses_distinct_cli_brokers_and_shared_billing(self):
+        service = RuntimeService(self.config(cli_socket=self.sock))
+        self.addCleanup(service.close)
+        request = SimpleNamespace(role='blue', two_pass=True, model=MODELS[0], effort='high',
+                                  cancelled=threading.Event())
+        data = review_data('blue', MODELS[0])
+        evidence = [dict(segmentId='s0', quote='12 events', relation='source')]
+        item = dict(id='f', quote='12 events', segmentId='s0', evidence=evidence, rationale='Check', uncertainty=None)
+        responses = [dict(status='ok', provider_model=m, usage=dict(tokens=3),
+                          response=dict(status='ok', findings=[dict(item)])) for m in ('first', 'resolved')]
+        with patch.object(service, '_progress_callback', return_value=MagicMock()), patch('cli_broker.CliBrokerBackend') as broker:
+            broker.return_value.infer.side_effect = responses
+            result = service._run_engine(data, request)
+        self.assertEqual([c.kwargs['provider'] for c in broker.call_args_list], ['claude-cli', 'codex-cli'])
+        self.assertEqual(broker.call_args.kwargs['cancelled'], request.cancelled.is_set)
+        self.assertEqual(result['usage'], {'tokens': 6})
+        self.assertEqual(result['provider']['models'], ['first', 'resolved'])
+        self.assertEqual(data['harness']['adapter']['model'], MODELS[0])
+        vp = result['coverage']['verifyPass']
+        self.assertTrue(vp['crossFamily'])
+        self.assertEqual((vp['verifierModelRequested'], vp['verifierModelObserved']), (MODELS[1], 'resolved'))
+
     def test_engine_kwargs_use_cli_socket(self):
         service = RuntimeService(self.config(cli_socket=self.sock))
         self.addCleanup(service.close)

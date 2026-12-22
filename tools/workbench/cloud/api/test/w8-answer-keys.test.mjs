@@ -239,8 +239,19 @@ describe('POST /v1/w8/grade', () => {
   const jobId = '11111111-1111-4111-8111-111111111111';
   const grade = (mock, body = { fileHash: HASH, findings }) => call('/v1/w8/grade', { method: 'POST', body, fetchImpl: mock.fetchImpl });
 
+  test('empty keys require explicit clean control and the runtime archive stays private', async () => {
+    const key = { ...ledger(), defects: [], cleanControl: true };
+    const mock = () => mockConfluence([keyAttachment('att1', 'sha256:' + HASH)], { att1: key });
+    const grading = { ...GRADING, items: [], cleanControl: true };
+    const calls = stubRuntime(() => jsonRes(200, { ...grading, archiveRun: { jobId } }));
+    assert.deepEqual(await (await grade(mock())).json(), { ok: true, answerKey: key, grading });
+    key.cleanControl = 'true';
+    assert.equal((await grade(mock())).status, 404);
+    assert.equal(calls.length, 1);
+  });
+
   test('grades findings against the published key through the runtime', async () => {
-    const runtime = stubRuntime(() => jsonRes(200, { ...GRADING, usage: { tokens: 9 } }));
+    const runtime = stubRuntime(() => jsonRes(200, { ...GRADING, cleanControl: 1, usage: { tokens: 9 } }));
     const mock = published();
     const res = await grade(mock);
     assert.ok(!mock.calls.some(path => path.endsWith('/user/current')));

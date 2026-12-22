@@ -11,11 +11,10 @@
   const pct = x => finite(x) ? (100 * x).toFixed(1) + '%' : '—';
   const delta = x => finite(x) ? (x > 0 ? '+' : '') + pct(x) + 'p' : '—';
   const secs = x => finite(x) ? num(x) + '초' : '—';
-  const scored = r => r.grade && !r.grade.incomplete;
   const gradingHint = '채점 완료 이력이 쌓이면 산점도와 1차 파레토 전선이 표시됩니다. 배치 DOE에서 Confluence 연결 후 자동 채점하거나 기존 완료 실행의 [재채점]을 눌러 주세요.';
 
   function mount(host, { doc, root, analytics, team, aiBase, getAvailableModels, onApplyAb, downloadJson }) {
-    let runs = [], configs, effects, weaknesses, report, champion, selected, efficiency;
+    let runs = [], normal, configs, effects, weaknesses, report, champion, selected, efficiency;
     let generation = 0, pending, destroyed = false, tokens = false;
     const id = key => 'w8-an-' + key;
     function el(tag, props, ...children) {
@@ -174,7 +173,7 @@
     const board = el('div', { id: id('leaderboard') });
     function summary() {
       const counts = new Map();
-      for (const r of runs) {
+      for (const r of normal) {
         const key = analytics.configKeyOf(r);
         counts.set(key, (counts.get(key) || 0) + r.findingCount);
       }
@@ -233,11 +232,12 @@
       plots(tokens);
     }
     function historyRow(r) {
-      const grade = scored(r) ? r.grade : null;
+      const grade = analytics.isScored(r) ? r.grade : null;
+      const recall = analytics.isCleanControl(r) ? '무결함 대조 (지적 ' + (r.grade.cleanFlagCount ?? 0) + ')' : pct(grade?.weightedRecall);
       const options = [r.twoPassReq && '2P', r.useVisualReq && 'V', r.externalOracleReq && 'O'].filter(Boolean);
       const total = r.usage ? (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0) : null;
       return [r.completedAt, r.paperSlot, r.model, r.promptLabel, options.join(' · ') || '—', r.findingCount,
-        pct(grade?.weightedRecall), pct(grade?.effectivePrecision), secs(r.durationSec), num(total)];
+        recall, pct(grade?.effectivePrecision), secs(r.durationSec), num(total)];
     }
     function history() {
       const model = el('select', { id: id('filter-model') }, el('option', { value: '' }, '전체 모델'));
@@ -246,7 +246,7 @@
       const graded = el('input', { id: id('filter-graded'), type: 'checkbox' });
       const data = el('div', { className: 'w8-doe-sub' });
       function filter() {
-        const rows = runs.filter(r => (!model.value || r.model === model.value) && (!graded.checked || scored(r)));
+        const rows = runs.filter(r => (!model.value || r.model === model.value) && (!graded.checked || analytics.isScored(r)));
         data.replaceChildren(table('누적 실행 이력 표', ['완료 시각', '논문 슬롯', '모델', '프롬프트', '옵션', '지적',
           '가중재현율', '정밀도', '소요시간', '토큰'], rows.map(historyRow)));
       }
@@ -257,12 +257,13 @@
         el('label', { className: 'w8-doe-check' }, graded, '채점 완료만 보기')), data);
     }
     function render() {
-      configs = analytics.aggregateConfigs(runs);
+      normal = runs.filter(r => !analytics.isCleanControl(r));
+      configs = analytics.aggregateConfigs(normal);
       weaknesses = analytics.analyzeWeaknesses(runs);
       effects = analytics.pooledMainEffects(runs);
       rank(champion?.configKey);
-      const kpis = [['총 누적 실행', runs.length], ['채점 완료', runs.filter(scored).length],
-        ['고유 설정', configs.length], ['고유 논문 슬롯', new Set(runs.map(r => r.paperSlot)).size]];
+      const kpis = [['총 누적 실행', normal.length], ['채점 완료', normal.filter(analytics.isScored).length],
+        ['고유 설정', configs.length], ['고유 논문 슬롯', new Set(normal.map(r => r.paperSlot)).size]];
       content.replaceChildren(el('div', { id: id('kpis') }, ...kpis.map(([name, value]) =>
         el('div', {}, name, el('strong', {}, String(value))))),
       el('div', { className: 'w8-an-plots' }, card('quality', '품질 산점도', qualityPlot),

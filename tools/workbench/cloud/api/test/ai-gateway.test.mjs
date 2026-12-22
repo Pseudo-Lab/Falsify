@@ -3449,8 +3449,9 @@ test('public archive paginates and projects only public fields at every level', 
     ownerId: 'secret', filename: 'secret', findings: [], instructions: 'secret',
   };
   const stats = { n: 2, detected: 1, partial: 1, weightedScore: 1.5 };
-  const observed = { complete: true, calls: 4, chunks: 3, verifyPassApplied: true, visualAttached: false, oracleEnabled: false, oracleMismatches: 0 };
-  const grade = { T: 2, strictRecall: 0.5, weightedRecall: 0.75, contradiction: false, incomplete: false };
+  const observed = { verifyPassCrossFamily: false, zeroDropRestored: 0, complete: true, calls: 4, chunks: 3, verifyPassApplied: true, visualAttached: false, oracleEnabled: false, oracleMismatches: 0 };
+  const grade = { cleanControl: false, cleanFlagCount: 0, judgeModel: 'claude-haiku-5-5', rubricHash: '012345abcdef',
+    T: 2, strictRecall: 0.5, weightedRecall: 0.75, contradiction: false, incomplete: false };
   const item = {
     ...fields, ...privateFields, usage: { inputTokens: 15, outputTokens: 'secret', week: 8 },
     observed: { ...observed, week: 8, verifyPassSkippedReason: 'secret' },
@@ -3458,12 +3459,16 @@ test('public archive paginates and projects only public fields at every level', 
       D1: { ...stats, ...privateFields }, 수치: { ...stats, ...privateFields }, 'bad/key': stats, ['a'.repeat(33)]: stats, '': stats,
     } },
   };
-  const archive = { items: [item], nextBefore, ownerId: 'secret' };
+  const clean = { cleanControl: true, cleanFlagCount: 2 };
+  const control = { observed: { verifyPassCrossFamily: null, zeroDropRestored: null },
+    grade: { ...clean, judgeModel: 'bad/model', rubricHash: 'a'.repeat(65) } };
+  const archive = { items: [item, control], nextBefore, ownerId: 'secret' };
   await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_ARCHIVE: JSON.stringify(archive) }, async (_mf, call) => {
     const first = await call('GET', '/v1/ai/archive');
     assert.equal(first.status, 200);
     assert.deepEqual(first.body, {
-      items: [{ ...fields, usage: { inputTokens: 15 }, observed, grade: { ...grade, byType: { D1: stats, 수치: stats } } }], nextBefore,
+      items: [{ ...fields, usage: { inputTokens: 15 }, observed, grade: { ...grade, byType: { D1: stats, 수치: stats } } },
+        { usage: {}, observed: {}, grade: clean }], nextBefore,
     });
     const second = await call('GET', '/v1/ai/archive?limit=1&before=' + encodeURIComponent(first.body.nextBefore));
     assert.deepEqual(second.body, { items: [], nextBefore: null });

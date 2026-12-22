@@ -20,7 +20,7 @@ from review_limits import hosted_profile
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
                                  run_hosted_blue_sensor, summarize_sensor)
 from .blue_visual_crops import select_hosted_blue_visual_crops
-from .config import _VERSION, EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
+from .config import _VERSION, AGY_FLEX_EFFORTS, EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
                        configure_store, handle as evidence_handle,
@@ -234,6 +234,12 @@ def _cancelled_kwargs(kwargs):
     progress = dict(kwargs.get('progress', {}), phase='cancelled')
     billing = {k: kwargs[k] for k in ('usage', 'provider_request_id') if k in kwargs}
     return dict(billing, completed=True, progress=progress)
+
+
+def _agy_verifier(model, efforts):
+    for effort in ('high', 'xhigh', 'medium', 'low'):
+        if effort in AGY_FLEX_EFFORTS and effort in efforts:
+            return dict(model=model, effort=effort)
 
 
 def _harness_identity(model):
@@ -1026,6 +1032,19 @@ class RuntimeService:
         if not ok:
             self._finish_cancelled(request)
 
+    def _select_verifier(self, request_model, request_effort, *, need_visual):
+        if self.config.cli_socket is None:
+            return None
+        models = {provider_for_model(m): m for m in reversed(self.config.models)}
+        models.pop(provider_for_model(request_model), None)
+        effort = 'high' if 'high' in self.config.efforts else request_effort
+        for family in ('anthropic', 'openai'):
+            if family in models:
+                return dict(model=models[family], effort=effort)
+        if not need_visual and 'agy-cli' in models:
+            return _agy_verifier(models['agy-cli'], self.config.efforts)
+        return None
+
     def _run_engine(self, data, request, *, sensor_advisory=None, visual_images=None, visual_labels=()):
         progress = self._progress_callback(request)
         if self.review_runner is not None:
@@ -1038,6 +1057,10 @@ class RuntimeService:
                 kwargs['sensor_advisory'] = sensor_advisory
             if request.two_pass:
                 kwargs['two_pass'] = True
+                verifier = self._select_verifier(request.model, request.effort,
+                                                 need_visual=bool(visual_images or data.get('images')))
+                if verifier is not None:
+                    kwargs['verifier_selection'] = verifier
             if visual_images:
                 kwargs.update(visual_images=visual_images, visual_labels=visual_labels)
         if self.backend_factory is not None:

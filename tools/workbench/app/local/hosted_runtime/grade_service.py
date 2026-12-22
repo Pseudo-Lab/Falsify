@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,7 @@ RULES = """당신은 논문 결함 찾기 과제의 채점자입니다. 공식 �
 
 모든 defectId를 정확히 한 번씩 items에 포함하세요.
 """
+RUBRIC_HASH = hashlib.sha256(RULES.encode('utf-8')).hexdigest()[:12]
 
 
 def _default_backend(cli_socket=None):
@@ -72,7 +74,8 @@ def _is_dict_list(items, *, allow_empty=True):
 
 def _validate_inputs(answer_key, findings):
     defects = answer_key.get('defects') if isinstance(answer_key, dict) else None
-    if not _is_dict_list(defects, allow_empty=False) or not _is_dict_list(findings):
+    clean = isinstance(answer_key, dict) and answer_key.get('cleanControl') is True
+    if not _is_dict_list(defects, allow_empty=clean) or not _is_dict_list(findings):
         raise ServiceError('invalid_request', 400)
     defect_ids = [item.get('defectId') or item.get('id') for item in defects]
     if not all(isinstance(d_id, str) and d_id for d_id in defect_ids):
@@ -112,12 +115,23 @@ def _format_output(output, defect_ids, findings, excluded):
     return {'model': GRADE_MODEL, 'items': items, 'excludedMatches': excluded_matches}
 
 
-def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=None):
+def _seeded_findings(findings, seed):
+    def order(pair):
+        idx, f = pair
+        return hashlib.sha256(f'{seed}:{idx}:{f.get("id", "")}'.encode('utf-8')).hexdigest(), idx
+    return [f for _, f in sorted(enumerate(findings), key=order)]
+
+
+def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=None, seed=None):
     defects, defect_ids, excluded = _validate_inputs(answer_key, findings)
+    if not defects:
+        return {'model': GRADE_MODEL, 'items': [], 'excludedMatches': [], 'cleanControl': True}
     if not findings:
         return {'model': GRADE_MODEL, 'excludedMatches': [], 'items': [
             {'defectId': d_id, 'verdict': 'missed', 'matchedFindingIds': [],
              'reason': 'BLUE 지적이 없습니다.'} for d_id in defect_ids]}
+    if seed is not None:
+        findings = _seeded_findings(findings, seed)
     prompt = _build_prompt(defects, defect_ids, excluded, findings)
     backend = backend_factory() if backend_factory is not None else _default_backend(cli_socket)
     result = backend.infer(prompt, _schema(defect_ids))
@@ -153,10 +167,25 @@ def clean_str(value, max_len=None):
     return '' if value is None else str(value).strip()[:max_len]
 
 
-def clean_finding_id(item, index):
+def _explicit_finding_id(item):
     raw = clean_str(item.get('id'), 80)
     internal = not raw or UUID_RE.fullmatch(raw) or raw.startswith('external-') or re.fullmatch(r'p[0-9]+', raw)
-    return clean_str(item.get('reportNumber'), 80) or (f'F-{index + 1}' if internal else raw)
+    return clean_str(item.get('reportNumber'), 80) or ('' if internal else raw)
+
+
+def _resolve_projected_ids(findings):
+    used = {f['id'] for f in findings if f['id']}
+    k = 1
+    for f in findings:
+        index = f.pop('rawIndex')
+        if f['id']:
+            continue
+        f['id'] = f'F-{index + 1}'
+        while f['id'] in used:
+            f['id'] = f'F-{k}'
+            k += 1
+        used.add(f['id'])
+    return findings
 
 
 def _page_index(src):
@@ -190,6 +219,12 @@ def _evidence(raw):
             yield dict(quote=quote, relation=relation, **({} if page is None else {'pageIndex': page}))
 
 
+def _projected_location(src):
+    label = clean_str(src.get('label'), 240)
+    location = clean_str(src.get('locationLabel') or src.get('location'), 240)
+    return location or ('' if re.fullmatch(r'구간 [0-9]+', label) else label)
+
+
 def project_hosted_findings(raw_findings):
     findings = []
     for index, item in enumerate(raw_findings):
@@ -197,14 +232,12 @@ def project_hosted_findings(raw_findings):
         verdict = clean_str(src.get('verdictLabel') or src.get('verdict'), 80)
         if verdict == '맞음' or clean_str(src.get('status') or src.get('state'), 40).lower() == 'rejected':
             continue
-        label = clean_str(src.get('label'), 240)
-        location = clean_str(src.get('locationLabel') or src.get('location'), 240)
-        findings.append(dict(id=clean_finding_id(src, index), page=src.get('page'), pageIndex=_page_index(src),
-            locationLabel=location or ('' if re.fullmatch(r'구간 [0-9]+', label) else label), verdictLabel=verdict,
+        findings.append(dict(id=_explicit_finding_id(src), rawIndex=index, page=src.get('page'), pageIndex=_page_index(src),
+            locationLabel=_projected_location(src), verdictLabel=verdict,
             findingType=clean_str(src.get('findingType') or src.get('defectFamily') or src.get('type'), 120),
             quote=clean_str(src.get('quote') or src.get('sourceQuote')), evidence=list(_evidence(src.get('evidence'))),
             rationale=clean_str(src.get('rationale') or src.get('summary') or src.get('message'))))
-    return findings
+    return _resolve_projected_ids(findings)
 
 
 def _recall(verdicts):
@@ -215,8 +248,20 @@ def _recall(verdicts):
                 weightedRecall=score / total if total else None)
 
 
+def _clean_control_metrics(findings):
+    return dict(**_recall([]), findingCount=len(findings), matchedCount=0, excludedCount=0, contradiction=False,
+                effectivePrecision=None, unmatched=len(findings), incomplete=False, cleanControl=True,
+                cleanFlagCount=len(findings), byType={})
+
+
+def _finding_ids(findings):
+    return {f['id'] for f in findings if isinstance(f.get('id'), str) and f['id']}
+
+
 def compute_run_metrics(grade_findings, answer_key, grading):
-    findings = {f['id'] for f in grade_findings if isinstance(f.get('id'), str) and f['id']}
+    findings = _finding_ids(grade_findings)
+    if answer_key.get('cleanControl') is True and not answer_key.get('defects'):
+        return _clean_control_metrics(findings)
     matched, verdicts, graded, contradiction = set(), {}, set(), False
     for item in grading.get('items') or []:
         ids = findings.intersection(item.get('matchedFindingIds') or [])
@@ -252,6 +297,8 @@ def grade_archived_job(store, answer_key, *, job_id, file_hash, caller_owner_id=
     if not can_score_result(result):
         raise ServiceError('not_scoreable', 422)
     projected = project_hosted_findings(result['findings'])
-    grading = grade_findings(answer_key, projected, backend_factory=backend_factory, cli_socket=cli_socket)
-    store.record_archive_grade(job_id, file_hash, compute_run_metrics(projected, answer_key, grading))
+    grading = grade_findings(answer_key, projected, backend_factory=backend_factory, cli_socket=cli_socket,
+                             seed=f'{file_hash}:{job_id}')
+    metrics = compute_run_metrics(projected, answer_key, grading)
+    store.record_archive_grade(job_id, file_hash, {**metrics, 'judgeModel': grading['model'], 'rubricHash': RUBRIC_HASH})
     return grading

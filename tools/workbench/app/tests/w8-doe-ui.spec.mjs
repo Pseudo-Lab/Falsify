@@ -145,7 +145,7 @@ async function mountView({ team: teamOpts, storage = makeStorage(), reconnect, s
   const view = mount(host, {
     doc, team, core, storage, reconnect, prompts: PROMPTS, crypto: globalThis.crypto, paperSync: PaperSync,
     csv: { triggerDownload: (d, text, name) => downloads.push({ text, name }) },
-    blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
+    blue: { normalizeHostedFindings: f => f, projectGradeFindings: f => f },
     grading: { canScore: () => true },
     config: { apiBase, hostedAi: { apiBase: AI }, ...(openAccess !== undefined ? { openAccess } : {}) },
   });
@@ -193,6 +193,10 @@ test('BLUE P0 and P2 keep the field order and require Korean explanations and ve
   const { PRESETS } = require('../dist/prompt-instructions.js');
   for (const tier of ['P0', 'P2']) {
     const { prompt } = PRESETS.blue.find(p => p.tier === tier);
+    assert.match(prompt, /D3 .*\nOMISSION · .*분모.*일차평가변수/);
+    assert.equal(sha(prompt.replace(/\r\n/g, '\n').trim()), tier === 'P0'
+      ? '7aa78b8c9a2722212c81a2e57306884a6a5edc04ac38b08b3f2e64cd0b55c45f'
+      : 'e85b3e3a2ce76890cf284e4fe4c675acda87c195a58e76035fc9d640639949f6');
     assert.match(prompt, /findingType.*\nverdictLabel은 원문 대조나 재계산만으로 오류가 확정되면 "아님", 추가 자료나 해석이 필요하면 "확인필요"로 쓰세요\.\nseverity.*\nrationale, evidence\.relation, uncertainty는 한국어로 작성하되, quote와 evidence\.quote는 해당 segment의 원문을 변형 없이 그대로 복사하고 evidence\.quote는 2,000자를 넘기지 마세요\./);
   }
 });
@@ -248,7 +252,7 @@ test('local PDFs run publicly with server limits, BLUE presets only and no RED t
   assert.deepEqual(runner.calls[0], ['start', { concurrency: 3, autoGrade: true }]);
   assert.deepEqual(spec.models, ['claude-fable-5-2', 'gemini-4-neon']);
   assert.deepEqual(spec.effortByModel, { 'claude-fable-5-2': 'xhigh', 'gemini-4-neon': 'low' });
-  assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.1)', text: 'BLUE P0 BODY', privatePrompt: false }]);
+  assert.deepEqual(spec.prompts, [{ id: 'p0', label: '기본 BLUE (P0 v8.2)', text: 'BLUE P0 BODY', privatePrompt: false }]);
   assert.deepEqual([spec.twoPassLevels, spec.useVisualLevels, spec.externalOracleLevels, spec.repeats], [[false], [false], [false], 2]);
   assert.doesNotMatch(JSON.stringify(t.rec.specs), /RED_SECRET_PROMPT/);
   await runner.deps.aiRequest('/v1/ai/jobs', { method: 'POST', body: JSON.stringify({ role: 'blue' }) });
@@ -358,6 +362,8 @@ test('queue shows cooldowns and regrade, dashboard renders effects, and CSV/JSON
   for (const part of ['완료 · 채점 실패', '50.0%', '25.0%', '42초', '—']) assert.ok(row.includes(part), part);
   t.button('재채점').click();
   assert.deepEqual(runner.calls.at(-1), ['retryGrade', done.runKey]);
+  runner.emit({ runs: [{ ...done, gradeState: 'graded', metrics: { cleanControl: true, cleanFlagCount: 3 } }] });
+  assert.match(t.byId('w8-doe-rows').textContent, /대조—3/);
 
   const effects = t.byId('w8-doe-effects').textContent;
   assert.match(effects, /옵션 요청 효과 · 기준 수준 OFF/);
@@ -1141,7 +1147,7 @@ test('multiple Claude models group into one dropdown box with live selection sum
   const { core, rec } = makeCore();
   const view = mount(host, {
     doc, team, core, storage: makeStorage(), prompts: PROMPTS, crypto: globalThis.crypto, paperSync: PaperSync,
-    csv: { triggerDownload() {} }, blue: { normalizeHostedFinding: f => f, projectGradeFindings: f => f },
+    csv: { triggerDownload() {} }, blue: { normalizeHostedFindings: f => f, projectGradeFindings: f => f },
     grading: { canScore: () => true }, config: { hostedAi: { apiBase: AI } },
   });
   mounted.push(view);

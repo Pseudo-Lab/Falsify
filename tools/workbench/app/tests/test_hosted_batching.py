@@ -83,6 +83,23 @@ class HostedBatchTests(unittest.TestCase):
         self.assertEqual(result['coverage']['completedBatches'], 1)
         self.assertEqual(result['coverage']['remainingBatches'][0]['index'], 2)
 
+    def test_cross_batch_dedup_keeps_distinct_claims_and_stable_ids(self):
+        accepted, keys, ids = [], {}, set()
+        def add(batch, *items):
+            blue_service._add_unique_findings(list(items), accepted, keys, ids, (0, batch))
+        def item(fid, entity, verdict='확인필요', suffix=''):
+            return dict(id=fid, segmentId='s', occurrence=0, quote='source', findingType='D1', evidence=[],
+                        rationale=f'{entity} conflicts with the reported outcome{suffix}', verdictLabel=verdict)
+        add(0, item('f1', 'Finding 1'), item('f1-b2', 'group A'), item('dup', 'group A'))
+        self.assertEqual(len(accepted), 3)
+        add(1, item('f1', 'Finding 2'), item('f2', 'group B'), item('f3', 'group A'),
+            item('f4', 'Finding 1', '아님', ' here'))
+        self.assertEqual([f['id'] for f in accepted], ['f1', 'f1-b2', 'dup', 'f1-b1', 'f2'])
+        self.assertEqual(accepted[0], item('f1', 'Finding 1', '아님', ' here'))
+        add(2, item('f5', 'Finding 1', suffix=' here'), item('f6', 'Finding 1', suffix=' here again'))
+        self.assertEqual(len(accepted), 5)
+        self.assertEqual(accepted[0]['verdictLabel'], '아님')
+
     def test_blue_accumulates_more_than_sixty_findings(self):
         result = blue_service.run_review(blue_data(2), lambda _: None, threading.Event(), hosted_factory=BlueBatchBackend)
         self.assertEqual(len(result['findings']), 70)

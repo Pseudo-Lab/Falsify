@@ -9,6 +9,7 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { createHash } from 'node:crypto';
 
 const cli = fileURLToPath(new URL('../../scripts/blue-harness-loop.mjs', import.meta.url));
 const { configKeyOf } = createRequire(import.meta.url)('../dist/w8-doe-analytics.js');
@@ -87,10 +88,46 @@ test('file input prints Markdown and returns regression gate codes including ver
   }
 });
 
+test('split filtering precedes every analysis, CI gating and A/B selection', async t => {
+  const dir = await temp(t), input = join(dir, 'runs.json'), map = join(dir, 'map.json');
+  const slots = { z: 'blind', b: 'search', c: 'search', a: 'search', d: 'val' };
+  const controls = ['baseline', 'better'].map(model => ({
+    ...row(model, 'c'), grade: { cleanControl: true, cleanFlagCount: 0 },
+  }));
+  const items = ['a', 'b'].flatMap(slot => [row('baseline', slot), row('better', slot)]).concat(controls,
+    ['z', 'd', 'unknown'].map(slot => ({ ...row('PRIVATE', slot), observed: { oracleMismatches: 2 } })));
+  await writeFile(input, JSON.stringify(items));
+  await writeFile(map, JSON.stringify(slots));
+  const args = ['--input', input, '--split-map', map, '--split', 'search', '--out', dir,
+    '--champion', key('baseline'), '--challenger', key('better'), '--require-ci', '--min-papers', '2'];
+  const result = await run(...args);
+  assert.equal(result.code, 0, result.stderr);
+  const md = await readFile(join(dir, 'blue-improvement-brief.md'), 'utf8');
+  const json = await readFile(join(dir, 'blue-improvement-brief.json'), 'utf8');
+  const report = JSON.parse(json);
+  const hash = createHash('sha256').update(JSON.stringify(Object.entries(slots).sort())).digest('hex').slice(0, 12);
+  assert.deepEqual([report.split, report.splitHash, report.recommendation.factor], ['search', hash, 'model']);
+  assert.deepEqual(report.Clean_FPR.map(x => x.flagRate), [0, 0]);
+  assert.deepEqual(report.judgments[0].dWR_ci, [.05, .05]);
+  assert.equal(report.weaknesses.signals.verifyPassOffRuns, 4);
+  assert.equal(report.effects[0].comparisons[0].validRunsCount, 4);
+  assert.match(md, new RegExp('search.*' + hash));
+  assert.match(md, /95% Bootstrap CI/);
+  assert.match(md, /Clean_FPR/);
+  assert.doesNotMatch(md + json, forbidden);
+  await writeFile(map, JSON.stringify({ ...slots, c: 'blind' }));
+  const missing = await run(...args);
+  assert.equal(missing.code, 2);
+  assert.match(missing.stdout, /무결함 대조군 표본 부족/);
+});
+
 test('invalid arguments and missing configurations return 1', async t => {
   const file = join(await temp(t), 'input.json');
   await writeFile(file, JSON.stringify([row('baseline')]));
   for (const args of [[], ['--input', file, '--url', 'unused'], ['--input', file, '--min-strata', '0'],
+    ['--input', file, '--min-papers', '1.2'], ['--input', file, '--min-papers', '0'],
+    ['--input', file, '--split-map', file], ['--input', file, '--split', 'val'],
+    ['--input', file, '--split-map', file, '--split', 'all'],
     ['--input', file, '--champion', 'missing'], ['--input', file, '--challenger', 'missing'],
     ['--input', file, '--champion', key('baseline'), '--challenger', 'missing']]) {
     const result = await run(...args);

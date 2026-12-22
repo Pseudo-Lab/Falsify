@@ -136,6 +136,10 @@
   // F: unique graded finding ids. M: matched ids in F. E: excluded ids in F that no defect matched.
   function computeRunMetrics(gradeFindings, answerKey, grading) {
     const F = idSet(gradeFindings, f => f?.id);
+    if (answerKey?.cleanControl === true && answerKey.defects.length === 0) {
+      return { ...recallOf([]), findingCount: F.size, matchedCount: 0, excludedCount: 0, contradiction: false,
+        effectivePrecision: null, U_count: F.size, byDefect: [], incomplete: false, cleanControl: true, cleanFlagCount: F.size };
+    }
     const items = Array.isArray(grading?.items) ? grading.items : [];
     const { M, contradiction } = matchedIds(items, F);
     const E = idSet(grading?.excludedMatches || [], m => m?.findingId);
@@ -160,7 +164,8 @@
     const sumSq = xs.reduce((s, x) => s + (x - mean) ** 2, 0);
     return { mean, sd: n >= 2 ? Math.sqrt(sumSq / (n - 1)) : null, n };
   }
-  const scored = run => run.state === 'completed' && run.gradeState === 'graded' && Boolean(run.metrics) && !run.metrics.incomplete;
+  const isCleanRun = run => run.metrics?.cleanControl === true;
+  const scored = run => !isCleanRun(run) && run.state === 'completed' && run.gradeState === 'graded' && Boolean(run.metrics) && !run.metrics.incomplete;
   function quality(runs) {
     const ok = runs.filter(scored);
     const out = { scoredN: ok.length };
@@ -172,7 +177,7 @@
     const done = r => r.state === 'completed';
     return {
       total: runs.length, pending: n(r => r.state === 'pending'), running: n(r => ACTIVE.includes(r.state)),
-      completed: n(done), scored: n(scored), partial: n(r => done(r) && r.gradeState === 'skipped'),
+      completed: n(done), scored: n(scored), cleanControl: n(isCleanRun), partial: n(r => done(r) && r.gradeState === 'skipped'),
       failed: n(r => r.state === 'failed'), cancelled: n(r => r.state === 'cancelled'),
       interrupted: n(r => r.state === 'interrupted'), ungraded: n(r => done(r) && r.gradeState === 'none'),
       gradeError: n(r => r.gradeState === 'error'), contradictions: n(r => r.metrics?.contradiction === true),
@@ -181,10 +186,13 @@
   function cellRows(runs) {
     return [...groupBy(runs, r => r.cellKey).values()].map(group => {
       const { cellKey, model, promptLabel, twoPass, useVisual, externalOracle } = group[0];
+      const flags = group.filter(isCleanRun).map(r => r.metrics.cleanFlagCount);
+      const n = flags.length, flaggedRuns = flags.filter(x => x > 0).length;
       const perPaper = [...groupBy(group, r => r.paperIndex)].map(([paperIndex, list]) =>
         ({ paperIndex, weightedRecall: stat(list.filter(scored).map(r => r.metrics.weightedRecall)) }));
       return { cellKey, model, promptLabel, twoPass, useVisual, externalOracle, plannedN: group.length, ...quality(group),
-        durationSec: stat(group.map(r => r.durationSec)), perPaper };
+        cleanControl: { n, flaggedRuns, flagRate: n ? flaggedRuns / n : null, meanFlags: stat(flags).mean },
+        durationSec: stat(group.filter(r => !isCleanRun(r)).map(r => r.durationSec)), perPaper };
     });
   }
   // Stratum = paper + the other four factors; repeats are averaged inside the stratum first.
@@ -635,7 +643,7 @@
     }
     // B3: the same normalisation, canScore gate and grading projection as the single-run BLUE path.
     function hydrateRunResult(run, result, updateObserved = false) {
-      const findings = Array.isArray(result?.findings) ? result.findings.map((f, i) => d.normalizeFinding(f, i)) : null;
+      const findings = Array.isArray(result?.findings) ? d.normalizeFindings(result.findings) : null;
       const observed = observe(result, findings);
       if (updateObserved) run.observed = observed;
       const view = { findings, partial: observed.partial, status: result?.status || 'ok', coverage: result?.coverage || null };

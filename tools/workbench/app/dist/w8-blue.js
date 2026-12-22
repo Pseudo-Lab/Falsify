@@ -277,8 +277,18 @@
       sub: leadParts.concat(metaParts).join(' · ')
     };
   }
+  function publishedTicketMeta(g){
+    if(g.cleanControl) return '무결함 대조 · 지적 ' + g.findingCount + '건';
+    return '적중 ' + g.detected + ' · 부분 ' + g.partial + ' · 놓침 ' + g.missed;
+  }
   function summarizePublishedTicket(g, metaParts){
-    const sub = metaParts.join(' · ');
+    const recall = g.cleanControl ? '' : ' · 회수율 ' + g.strictRecall + '% (부분 환산 ' + g.weightedRecall + '%)';
+    const sub = metaParts.join(' · ') + recall + ' · 채점 ' + g.model;
+    if(g.cleanControl){
+      const n = g.findingCount;
+      return { state: n ? 'review' : 'caught', lead: '무결함 대조 · ', strong: '지적 ' + n + '건', sub,
+        stamp: { kind: n ? 'void' : 'pass', word: n ? 'BLUE 지적 ' + n + '건' : '오탐 지적 없음', latin: 'CONTROL', wide: true } };
+    }
     if(g.detected === g.total){
       return { state: 'caught', stamp: { kind: 'pass', word: '전부 적중', latin: '100%', wide: true },
         lead: '정답 ', strong: g.total + '개를 모두 찾아냈어요', sub };
@@ -537,6 +547,7 @@
     const pageIndex = resolvePageIndex(src, segments);
     return {
       id: cleanFindingId(src, idx),
+      syntheticId: !cleanStr(src.reportNumber, 80) && isInternalFindingId(cleanStr(src.id, 80)), rawIndex: idx,
       pageIndex,
       locationLabel: resolveLocationLabel(src, segments),
       quoteStatus: cleanQuoteStatus(src.quoteStatus),
@@ -595,9 +606,25 @@
   }
   // The published-key grading input: rejected and '맞음' findings drop out, '확인필요'/unresolved stay.
   // Shared by the single-run grade button and the batch DOE runner so both grade the same projection.
+  function resolveProjectedIds(findings){
+    const kept = findings.filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected');
+    const used = new Set(kept.filter(f => !f.syntheticId).map(f => f.id));
+    let k = 1;
+    for(const f of kept){
+      if(!f.syntheticId) continue;
+      f.id = 'F-' + (f.rawIndex + 1);
+      while(used.has(f.id)) f.id = 'F-' + k++;
+      used.add(f.id);
+    }
+    return kept;
+  }
+  function normalizeHostedFindings(rawList, segments){
+    const findings = rawList.map((f, i) => normalizeHostedFinding(f, i, segments));
+    resolveProjectedIds(findings);
+    return findings;
+  }
   function projectGradeFindings(findings){
-    return findings
-      .filter(f => f && f.verdictLabel !== '맞음' && String(f.status || '').toLowerCase() !== 'rejected')
+    return resolveProjectedIds(findings.map(f => f?.syntheticId ? { ...f } : f))
       .map(({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }) =>
         ({ id, page, pageIndex, locationLabel, findingType, verdictLabel, quote, rationale, evidence }));
   }
@@ -1517,7 +1544,7 @@
         ? st.artifact
         : { file: null, sha256: fileHash, revision: meta.revision || ('rev-' + fileHash.slice(0, 12)), name: meta.fileName || 'hosted.pdf' };
       const segInfo = await ensureSegments(art);
-      const findings = job.result.findings.map((f, i) => normalizeHostedFinding(f, i, segInfo.segments));
+      const findings = normalizeHostedFindings(job.result.findings, segInfo.segments);
       const saved = upsertW8Run(buildHostedRecord(job, meta, art, findings));
       if(st.artifact?.sha256 === fileHash) notifyRunsChange(true);
       return saved;
@@ -2227,8 +2254,8 @@
       if(!nodes.promptSelect) return;
       clearNode(nodes.promptSelect);
       nodes.promptSelect.append(
-        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 v8.1)' }),
-        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 외부 오라클 v8.1)' })
+        createEl(d.doc, 'option', { value: 'preset:p0', textContent: '기본 BLUE (P0 · 맹검 v8.2)' }),
+        createEl(d.doc, 'option', { value: 'preset:p2', textContent: '교차 검증 BLUE (P2 · 외부 오라클 v8.2)' })
       );
       appendOptionGroup(nodes.promptSelect, '주차별 BLUE 하네스', st.teamPrompts, p => ({ value: 'team-prompt:' + p.attachmentId, text: p.label }));
       if(st.promptSource === 'custom') nodes.promptSelect.append(createEl(d.doc, 'option', { value: 'custom', textContent: CUSTOM_PROMPT_LABEL }));
@@ -3205,7 +3232,6 @@
       const published = publishedSummary(run);
       const grading = published || root.FalsifyW8Grading?.summary(run, d.ls);
       const view = summarizeRunTicket(run, runNumber, grading, published);
-      if(published) view.sub += ' · 회수율 ' + published.strictRecall + '% (부분 환산 ' + published.weightedRecall + '%) · 채점 ' + published.model;
       const unmatched = run.findings.filter(f => f.pageIndex === null).length;
       nodes.ticketSection.hidden = false;
       nodes.ticket.setAttribute('data-state', view.state);
@@ -3214,7 +3240,7 @@
       nodes.ticketDetector.textContent = [run.detector || 'BLUE', cleanModel(run.model)].filter(Boolean).join(' · ');
       nodes.ticketPaper.textContent = shortPaperTitle(st.artifact?.name || run.fileName || '현재 논문');
       nodes.ticketMetricLabel.textContent = published ? '공개 정답지 · ' + published.week : grading ? '심은 결함' : '지적';
-      nodes.ticketMetric.textContent = published ? '적중 ' + published.detected + ' · 부분 ' + published.partial + ' · 놓침 ' + published.missed
+      nodes.ticketMetric.textContent = published ? publishedTicketMeta(published)
         : grading ? grading.total + '곳' : run.findings.length + '건' + (unmatched ? ' (미지정 ' + unmatched + ')' : '');
       nodes.ticketDate.textContent = formatDateDot(Date.parse(run.updatedAt || run.createdAt) || d.nowFn());
       nodes.ticketWait.hidden = true;
@@ -3293,7 +3319,7 @@
       }
       const g = publishedSummary(run);
       if(g) nodes.gradeStatus.append(createEl(d.doc, 'span', { className: 'w8-grade-summary',
-        textContent: '채점 완료 · 적중 ' + g.detected + ' · 부분 ' + g.partial + ' · 놓침 ' + g.missed + ' (회수율 ' + g.strictRecall + '%)' }));
+        textContent: '채점 완료 · ' + publishedTicketMeta(g) + (g.cleanControl ? '' : ' (회수율 ' + g.strictRecall + '%)') }));
     }
     function gradeErrorMessage(err){
       if(err?.code === 'job_not_found') return '서버 보관 기간이 만료되어 채점할 수 없어요.';
@@ -3619,7 +3645,7 @@
     projectRun,
     projectRuns,
     extractArtifactInfo,
-    normalizeHostedFinding,
+    normalizeHostedFinding, normalizeHostedFindings,
     projectGradeFindings,
     supportsVisual,
     RUNS_STORE_KEY,

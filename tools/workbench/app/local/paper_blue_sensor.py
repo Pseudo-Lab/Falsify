@@ -1182,6 +1182,7 @@ def _internal_consistency_pack(page_texts, max_signals, store, paper_id):
         "enabled": True,
         "status": ic_res.get("status"),
         "sectionsDetected": ic_res.get("sectionsDetected", []),
+        "sectionLedger": ic_res.get("sectionLedger", ""),
         "signalCount": ic_res["signalCount"],
         "hintCount": ic_res["hintCount"],
         "triageHints": ic_res["triageHints"],

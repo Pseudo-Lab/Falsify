@@ -1,5 +1,6 @@
 """Offline tests for POST /internal/v1/grade (answer-key grading of BLUE findings)."""
 
+import hashlib
 import http.client
 import io
 import subprocess
@@ -19,7 +20,7 @@ if str(LOCAL) not in sys.path:
 
 from hosted_runtime import RuntimeConfig, RuntimeService, ServiceError, create_server
 from hosted_runtime import backfill_grade
-from hosted_runtime.grade_service import (GRADE_MODEL, can_score_result, compute_run_metrics,
+from hosted_runtime.grade_service import (GRADE_MODEL, RULES, can_score_result, compute_run_metrics,
                                            grade_findings, project_hosted_findings)
 
 TOKEN = 'test-service-token-0123456789'
@@ -109,6 +110,25 @@ class GradeTests(unittest.TestCase):
         self.assertEqual(result, {'model': GRADE_MODEL, 'excludedMatches': [], 'items': [
             item('D1', reason='BLUE 지적이 없습니다.'), item('D2', reason='BLUE 지적이 없습니다.')]})
 
+    def test_clean_control_skips_backend_only_for_explicit_empty_keys(self):
+        key = dict(KEY, defects=[], cleanControl=True)
+        for findings in [[], FINDINGS]:
+            self.assertEqual(grade_findings(key, findings, backend_factory=self.fail),
+                             dict(model=GRADE_MODEL, items=[], excludedMatches=[], cleanControl=True))
+        with self.assertRaises(ServiceError) as caught:
+            self.grade(FakeBackend(), dict(key, cleanControl=1))
+        self.assertEqual((caught.exception.code, caught.exception.status), ('invalid_request', 400))
+        self.assertEqual(len(self.grade(FakeBackend(), dict(KEY, cleanControl=True), [])['items']), 2)
+
+    def test_seed_permutation_only_changes_prompt_order(self):
+        backend = FakeBackend(dict(items=[item('D1'), item('D2')], excludedMatches=[]))
+        original = json.dumps(FINDINGS)
+        for seed, expected in [('abc', ['F2', 'F1', 'F3']), ('test', ['F3', 'F2', 'F1']), ('abc', ['F2', 'F1', 'F3'])]:
+            grade_findings(KEY, FINDINGS, seed=seed, backend_factory=lambda: backend)
+            prompt = backend.calls[-1][0]
+            self.assertEqual([f['id'] for f in json.loads(prompt[prompt.index('{'):])['findings']], expected)
+            self.assertEqual(json.dumps(FINDINGS), original)
+
     def test_backend_errors_map_to_429_and_503(self):
         for code, expected in (('rate_limited', ('rate_limited', 429)),
                                ('timeout', ('ai_unavailable', 503)),
@@ -182,6 +202,25 @@ class MetricParityTests(unittest.TestCase):
         self.compare_js([], key, dict(items=items[:2]))
         self.compare_js([], key, grading)
 
+    def test_synthetic_collisions_and_clean_controls(self):
+        key = dict(defects=[], cleanControl=True)
+        grading = dict(items=[], excludedMatches=[dict(findingId='F-1')])
+        for ids, expected in [([], []), (['p1', 'F-1'], ['F-2', 'F-1']), (['F-1', 'F-1'], ['F-1', 'F-1']),
+                              (['p1', 'p2', 'F-1'], ['F-2', 'F-3', 'F-1'])]:
+            raw = [dict(id=i) for i in ids]
+            findings = project_hosted_findings(raw)
+            self.assertEqual([f['id'] for f in findings], expected)
+            self.compare_js(raw, key, grading)
+            metrics = compute_run_metrics(findings, key, grading)
+            self.assertEqual(metrics['cleanFlagCount'], len(set(expected)))
+            self.assertEqual(metrics['unmatched'], len(set(expected)))
+            self.assertEqual(metrics['excludedCount'], 0)
+            self.assertFalse(metrics['incomplete'])
+            for field in ['strictRecall', 'weightedRecall', 'effectivePrecision']:
+                self.assertIsNone(metrics[field])
+        self.compare_js([dict(id='p1'), dict(id='p2', reportNumber='F-1')], KEY,
+                        dict(items=[item('D1', 'detected', ['F-2']), item('D2')]))
+
     def test_raw_ids_and_scoreability(self):
         raw = [dict(id='p1', segmentId='p3-a', evidence=[dict(text=' q ', page=5, reason=' ok ')]),
                dict(id=str(uuid.uuid4()), summary='  trimmed  '), dict(id='external-1', status='unresolved'),
@@ -234,6 +273,15 @@ class GradeHttpTests(unittest.TestCase):
                            archive_meta=dict(prompt='private'))
         return dict(answerKey=KEY, jobId=job, fileHash=upload['sha256'], callerOwnerId='atl:owner')
 
+    def test_archived_control_skips_backend_and_records_all_flags(self):
+        self.server.grade_backend_factory = self.fail
+        payload = dict(self.completed(), answerKey=dict(KEY, defects=[], cleanControl=True))
+        status, body = self.post(json.dumps(payload))
+        self.assertEqual(status, 200)
+        self.assertTrue(body['cleanControl'])
+        grade = self.server.service.store.list_archive_runs()['items'][0]['grade']
+        self.assertEqual((grade['cleanFlagCount'], grade['unmatched'], grade['excludedCount']), (3, 3, 0))
+
     def test_verified_grade_ownership_and_first_grade_wins(self):
         payload = self.completed()
         store = self.server.service.store
@@ -249,6 +297,8 @@ class GradeHttpTests(unittest.TestCase):
         self.assertEqual(self.post(json.dumps(payload))[0], 200)
         first = store.list_archive_runs()
         self.assertEqual(first['items'][0]['grade']['detected'], 1)
+        self.assertEqual(first['items'][0]['grade']['judgeModel'], GRADE_MODEL)
+        self.assertEqual(first['items'][0]['grade']['rubricHash'], hashlib.sha256(RULES.encode()).hexdigest()[:12])
         for field in ('byDefect', 'defectId', 'week', 'private', 'ownerId', 'jobId', payload['fileHash']):
             self.assertNotIn(field, json.dumps(first))
         self.server.grade_backend_factory = lambda: FakeBackend(

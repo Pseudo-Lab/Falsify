@@ -51,6 +51,24 @@ function run(i, overrides) {
 }
 const page = (items, nextBefore = null) => ({ items, nextBefore });
 
+test('clean runs appear in history and backup while normal KPIs, plots and diagnostics stay unchanged', async () => {
+  const clean = { cleanControl: true, cleanFlagCount: 3, weightedRecall: 1, effectivePrecision: 1, unmatched: 8 };
+  const items = [...sample(), run(8, { grade: clean, model: 'control', paperSlot: 'new' }),
+    run(9, { grade: clean, durationSec: 999, usage: { inputTokens: 9999 } })];
+  const t = view(() => page(items));
+  await t.load();
+  assert.deepEqual(t.get('kpis').children.map(n => n.textContent), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
+  assert.match(t.get('inspector').textContent, /채점 3\/4.*중앙 소요 10초.*평균 토큰 800/);
+  assert.equal(t.host.all('circle').length, 4);
+  assert.match(t.get('weaknesses').textContent, /미매칭 5\+ 0/);
+  assert.match(t.rows('history').at(-1).textContent, /무결함 대조 \(지적 3\)/);
+  t.get('filter-graded').checked = true;
+  t.get('filter-graded').fire('change');
+  assert.equal(t.rows('history').length, 6);
+  t.get('download-json').click();
+  assert.deepEqual(t.downloads[0][1].items, items);
+});
+
 test('full archive follows encoded cursors beyond 1,000 rows, deduplicates boundaries and caches until refresh', async () => {
   const t = view(i => page(Array.from({ length: 100 }, (_, j) => run((i - 1) * 99 + j)), i < 11 ? 'time|' + i : null));
   await t.load(false);

@@ -1777,6 +1777,8 @@ function archiveGrade(grade) {
     'T', 'detected', 'partial', 'missed', 'strictRecall', 'weightedScore', 'weightedRecall', 'findingCount',
     'matchedCount', 'excludedCount', 'effectivePrecision', 'unmatched', 'contradiction', 'incomplete',
   ], value => value === null || archiveMetric(value));
+  Object.assign(result, archiveFields(grade, ['cleanControl', 'cleanFlagCount'], archiveMetric),
+    archiveFields(grade, ['judgeModel', 'rubricHash'], v => typeof v === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(v)));
   if (isObject(grade.byType)) {
     result.byType = Object.fromEntries(Object.entries(grade.byType)
       .filter(([key, stats]) => /^[\p{L}\p{N}][\p{L}\p{N}\s_.-]{0,31}$/u.test(key) && isObject(stats))
@@ -1795,6 +1797,7 @@ function sanitizeArchiveItem(item) {
     'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
   ], Number.isFinite);
   result.observed = archiveFields(item.observed, [
+    'verifyPassCrossFamily', 'zeroDropRestored',
     'complete', 'calls', 'chunks', 'verifyPassApplied', 'visualAttached', 'oracleEnabled', 'oracleMismatches',
   ], archiveMetric);
   result.grade = archiveGrade(item.grade);

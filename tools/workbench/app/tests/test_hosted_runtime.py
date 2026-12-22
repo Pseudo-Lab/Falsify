@@ -996,7 +996,8 @@ class HttpTests(BaseRuntimeTest):
         store = Store(self.state_dir)
         upload, _ = store.put_upload(OWNER, 'private.pdf', 'application/pdf', b'pdf')
         result = dict(harness=dict(id='blue', maxCalls=7, instructions=' a\r\nb '), harnessHash='private',
-                      coverage=dict(complete=True, calls=4, chunks=['x'], textBatches=3, verifyPass=dict(applied=True),
+                      coverage=dict(complete=True, calls=4, chunks=['x'], textBatches=3,
+                                    verifyPass=dict(applied=True, crossFamily=True, zeroDropRestored=2),
                                     visual=dict(requested=True, attached=2)), findings=[{}],
                       sensorSummary=dict(oracle=dict(enabled=False, mismatches=0)), zeroDropSummary=dict(private=1))
         with store._write() as conn:
@@ -1020,6 +1021,7 @@ class HttpTests(BaseRuntimeTest):
         self.assertEqual((first['durationSec'], first['engineVersion'], first['maxCalls']), (1.25, '', 7))
         self.assertEqual((first['twoPassReq'], first['useVisualReq'], first['externalOracleReq']), (True, True, False))
         self.assertEqual(first['observed'], dict(complete=True, calls=4, chunks=3, verifyPassApplied=True,
+                                                verifyPassCrossFamily=True, zeroDropRestored=2,
                                                 visualAttached=2, oracleEnabled=False, oracleMismatches=0))
         salt = (self.state_dir / '.archive_salt').read_bytes()
         self.assertEqual(len(salt), 32)
@@ -1029,6 +1031,26 @@ class HttpTests(BaseRuntimeTest):
         self.assertEqual(migrated.prune_jobs(retention_seconds=1, now=2000000000), 49)
         self.assertEqual(Store(self.state_dir).list_archive_runs(), runs)
         self.assertEqual(migrated.list_ungraded_live_blue_jobs(), [])
+
+    def test_grade_attaches_public_run_after_persisting_metrics(self):
+        service = self.service(FakeRunner())
+        owner, job = 'atl:owner', '11111111-1111-4111-8111-111111111111'
+        upload = self.upload(service, owner=owner)
+        service.submit_job(self.body(upload, owner=owner, job_id=job, role='blue', useEvidence=False))
+        self.assertEqual(wait_state(service, owner, job)['state'], 'completed')
+        _, port = self._serve(service)
+        payload = dict(jobId=job, fileHash=upload['sha256'], callerOwnerId=owner,
+                       answerKey={'cleanControl': True, 'defects': []})
+        with patch('hosted_runtime.grade_service.grade_findings',
+                   return_value={'model': 'test-judge', 'items': [], 'excludedMatches': [], 'cleanControl': True}):
+            status, _, data = self._request(port, 'POST', '/internal/v1/grade', body=json.dumps(payload),
+                                            content_type='application/json')
+        self.assertEqual(status, 200, data)
+        run = json.loads(data)['archiveRun']
+        self.assertEqual(run, service.store.list_archive_runs()['items'][0])
+        self.assertEqual(run['grade']['findingCount'], 0)
+        self.assertIsNone(service.store.get_public_archive_run(job, '0' * 64))
+        self.assertNotIn(upload['sha256'], json.dumps(run))
 
     def test_archive_public_cursor_and_live_blue_metadata(self):
         with patch.dict(os.environ, {'HOSTED_AI_RELEASE_ID': 'release-a'}):

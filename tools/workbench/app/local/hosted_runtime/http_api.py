@@ -245,8 +245,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not (isinstance(job, str) and UUID_RE.fullmatch(job) and isinstance(digest, str)
                 and re.fullmatch('[0-9a-f]{64}', digest) and isinstance(owner, str) and re.fullmatch(r'atl:\S{1,124}', owner)):
             raise ServiceError('invalid_request', 400)
-        return grade_archived_job(self.server.service.store, payload.get('answerKey'), job_id=job,
-                                  file_hash=digest, caller_owner_id=owner, **options)
+        out = grade_archived_job(self.server.service.store, payload.get('answerKey'), job_id=job,
+                                 file_hash=digest, caller_owner_id=owner, **options)
+        archive_run = self.server.service.store.get_public_archive_run(job, digest)
+        if archive_run is not None:
+            out['archiveRun'] = archive_run
+        return out
 
     def _paper(self):
         if not self.server.service.config.paper_tools:

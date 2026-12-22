@@ -4,6 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
+import { createHash } from 'node:crypto';
 
 const analytics = createRequire(import.meta.url)('../app/dist/w8-doe-analytics.js');
 const exitCodes = { PROMOTE: 0, HOLD: 2, REJECT: 3 };
@@ -12,15 +13,22 @@ function options() {
   const string = { type: 'string' };
   const { values: args } = parseArgs({ options: {
     input: string, url: string, out: string, champion: string, challenger: string,
+    'min-papers': string, 'require-ci': { type: 'boolean' }, 'split-map': string, split: string,
     'min-strata': { type: 'string', default: '3' }, 'require-engine-version': { type: 'boolean' },
   } });
   if (Object.values(args).includes('')) throw Error('Expected a non-empty option value');
   if (Boolean(args.input) === Boolean(args.url)) throw Error('Specify either --input <file> or --url <endpoint>');
   if (args.challenger && (!args.champion || args.champion === args.challenger))
     throw Error('--challenger requires a distinct --champion');
-  const minStrata = Number(args['min-strata']);
-  if (!Number.isSafeInteger(minStrata) || minStrata < 1) throw Error('--min-strata must be a positive integer');
-  return { ...args, minStrata, requireEngineVersion: args['require-engine-version'] };
+  if (Boolean(args.split) !== Boolean(args['split-map']) || (args.split && !['search', 'val', 'blind'].includes(args.split)))
+    throw Error('Specify --split-map <file> together with --split search|val|blind');
+  function minimum(key) {
+    const n = Number(args[key]);
+    if (!Number.isSafeInteger(n) || n < 1) throw Error('--' + key + ' must be a positive integer');
+    return n;
+  }
+  return { ...args, minStrata: minimum('min-strata'), minPapers: args['min-papers'] && minimum('min-papers'),
+    requireCi: args['require-ci'], requireEngineVersion: args['require-engine-version'] };
 }
 
 function itemsOf(page) {
@@ -44,7 +52,15 @@ async function fetchArchive(endpoint) {
   }
 }
 
-function buildReport(runs, args) {
+async function buildReport(runs, args) {
+  const split = args.split ?? null;
+  let splitHash = null;
+  if (split) {
+    const map = JSON.parse(await readFile(args['split-map'], 'utf8'));
+    runs = runs.filter(r => r.paperSlot != null && map[r.paperSlot] === split);
+    const entries = Object.entries(map).sort(([a], [b]) => a.localeCompare(b));
+    splitHash = createHash('sha256').update(JSON.stringify(entries)).digest('hex').slice(0, 12);
+  }
   const configs = analytics.aggregateConfigs(runs);
   const ranked = analytics.rankAndJudge(configs, runs, args.champion, args);
   const champion = ranked.leaderboard.find(c => c.configKey === ranked.championKey);
@@ -53,15 +69,23 @@ function buildReport(runs, args) {
   const weaknesses = analytics.analyzeWeaknesses(runs);
   const models = ranked.leaderboard.map(c => c.model);
   const recommendation = analytics.recommendSingleFactorAb(champion, effects, weaknesses, models);
-  return { ...ranked, weaknesses, effects, recommendation };
+  const Clean_FPR = configs.map(({ label, cleanControl }) => ({ label, ...cleanControl }));
+  return { split, splitHash, Clean_FPR, ...ranked, weaknesses, effects, recommendation };
 }
 
 async function output(report, dir) {
-  const markdown = analytics.formatImprovementBrief(report);
+  const privateFields = /job_id|paper_hash|prompt_hash|harness_hash|defectId|answerKey|week|paperSlot|archiveId/gi;
+  const ci = xs => xs ? '[' + xs.join(', ') + ']' : '—';
+  const markdown = [analytics.formatImprovementBrief(report),
+    '## split ' + (report.split ?? 'all') + ' · splitHash ' + (report.splitHash ?? '—'),
+    '## Clean_FPR', ...report.Clean_FPR.map(c => `- ${c.label} · ${c.flaggedRuns}/${c.n} · ${c.flagRate ?? '—'}`),
+    '## 95% Bootstrap CI', ...report.judgments.flatMap((j, i) => j.verdict === 'CHAMPION' ? [] :
+      [`- ${report.leaderboard[i].label} · Δ재현율 ${ci(j.dWR_ci)} · Δ정밀도 ${ci(j.dPrec_ci)} · ΔClean_FPR ${j.dCleanFpr ?? '—'} (k=${j.cleanK})`]),
+  ].join('\n').replace(privateFields, '…');
   if (!dir) return console.log(markdown);
   await mkdir(dir, { recursive: true });
   const file = join(dir, 'blue-improvement-brief');
-  const json = JSON.stringify(report, null, 2).replace(/job_id|paper_hash|prompt_hash|harness_hash|defectId|answerKey|week/gi, '…');
+  const json = JSON.stringify(report, null, 2).replace(privateFields, '…');
   await writeFile(file + '.md', markdown + '\n');
   await writeFile(file + '.json', json + '\n');
 }
@@ -69,7 +93,7 @@ async function output(report, dir) {
 async function main() {
   const args = options();
   const runs = args.url ? await fetchArchive(args.url) : itemsOf(JSON.parse(await readFile(args.input, 'utf8')));
-  const report = buildReport(runs, args);
+  const report = await buildReport(runs, args);
   const judgment = report.judgments.find(j => j.configKey === args.challenger);
   if (args.challenger && !judgment) throw Error('Challenger configuration missing from archive');
   await output(report, args.out);

@@ -418,6 +418,11 @@ test('strict RED/BLUE separation: artifact RED metadata never enters hosted requ
   assert.doesNotMatch(copied, /SECRET_BEFORE|SECRET_AFTER|GOLD_SECRET|PLAN_SECRET|red-run-secret-123/);
 });
 
+const waitFor = async (condition, label) => {
+  for(let i = 0; i < 100 && !condition(); i++) await tick(5);
+  assert.ok(condition(), label);
+};
+
 test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), separate runs, and pending resume across reload', async () => {
   const ls = makeStorage();
   const ss = makeStorage();
@@ -504,7 +509,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
 
   // 2. Run 1: queued -> running -> completed (5 findings)
   h1.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 120));
+  await waitFor(() => h1.handle.runs().length === 1, 'first hosted run saved');
 
   let runs = h1.handle.runs();
   assert.equal(runs.length, 1);
@@ -521,7 +526,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
   budgetInput.value = '4';
   budgetInput.dispatchEvent(new Event('input'));
   h1.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 60));
+  await waitFor(() => h1.handle.runs().length === 2, 'second hosted run saved');
 
   assert.equal(uploadCount, 1); // upload reused!
   assert.equal(submittedBodies[1].budget.maxCalls, 4);
@@ -540,7 +545,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
   });
   await h1NoPoll.handle.ready;
   h1NoPoll.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => postJobs === 3 && !h1NoPoll.handle.state().busy, 'third run pending');
   assert.equal(postJobs, 3);
   assert.equal(JSON.parse(ls.getItem(W8Blue.PENDING_STORE_KEY)).jobs[0].authSource, 'password');
   h1NoPoll.handle.destroy(); // tab closed!
@@ -549,7 +554,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
   const postJobsBeforeReload = postJobs;
   const h2 = createHarness({ ls, ss, openAccess: false, routes });
   await h2.handle.ready;
-  await new Promise(r => setTimeout(r, 50));
+  await waitFor(() => h2.handle.runs().length === 3, 'pending run restored');
 
   assert.equal(postJobs, postJobsBeforeReload); // ZERO duplicate POST!
   const restored = h2.handle.runs();
@@ -840,7 +845,7 @@ test('network failure on hosted submit keeps the idempotencyKey for the next run
   await h.handle.ready;
 
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => !h.host.querySelector('#w8-blue-hosted-error').hidden, 'submit error shown');
 
   assert.equal(h.host.querySelector('#w8-blue-hosted-resume'), null);
   assert.equal(h.host.querySelector('#w8-blue-hosted-discard-pending'), null);
@@ -850,7 +855,7 @@ test('network failure on hosted submit keeps the idempotencyKey for the next run
   // The ordinary run button reuses the EXACT same idempotencyKey: no separate manual button.
   assert.equal(h.host.querySelector('#w8-blue-hosted-run').disabled, false);
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => h.handle.runs().length === 1, 'retry saved');
 
   assert.equal(keys.length, 2);
   assert.equal(keys[0], keys[1]);
@@ -858,7 +863,7 @@ test('network failure on hosted submit keeps the idempotencyKey for the next run
 
   // A finished run releases the key: the next click is a new request.
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => keys.length === 3 && !h.handle.state().busy, 'new request completed');
   assert.equal(keys.length, 3);
   assert.notEqual(keys[2], keys[0]);
 
@@ -1025,7 +1030,7 @@ test('preserves every returned finding including rejected/unresolved/partial wit
 
   // Job 1: all 3 findings (including rejected & unresolved) preserved with original status, and ZERO fabricated ledger mirror calls!
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => h.handle.runs().length === 1, 'hosted findings saved');
   assert.equal(labRecordCalls, 0);
   const runs1 = h.handle.runs();
   assert.equal(runs1.length, 1);
@@ -1038,13 +1043,13 @@ test('preserves every returned finding including rejected/unresolved/partial wit
 
   // Job 2: malformed completed result does NOT add a fabricated 0-finding run
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => !h.host.querySelector('#w8-blue-hosted-error').hidden, 'malformed result shown');
   assert.equal(h.handle.runs().length, 1);
   assert.equal(h.host.querySelector('#w8-blue-hosted-error').hidden, false);
 
   // Job 3: failed job does NOT add a fabricated 0-finding run
   h.host.querySelector('#w8-blue-hosted-run').click();
-  await new Promise(r => setTimeout(r, 40));
+  await waitFor(() => h.host.querySelector('#w8-blue-hosted-error').textContent.includes('실패'), 'job failure shown');
   assert.equal(h.handle.runs().length, 1);
   assert.match(h.host.querySelector('#w8-blue-hosted-error').textContent, /실패/);
 
@@ -1095,7 +1100,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h1.host.querySelector('#w8-blue-external-model').dispatchEvent(new Event('input'));
   h1.host.querySelector('#w8-blue-external-answer').value = payload;
   h1.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 30));
+  await waitFor(() => h1.handle.runs().length === 1, 'first external import saved');
   assert.equal(h1.handle.runs().length, 1);
   h1.handle.destroy();
 
@@ -1107,7 +1112,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h2.host.querySelector('#w8-blue-external-model').dispatchEvent(new Event('input'));
   h2.host.querySelector('#w8-blue-external-answer').value = payload;
   h2.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 30));
+  await waitFor(() => h2.handle.runs().length === 2, 'second external import saved');
 
   assert.equal(h2.host.querySelector('#w8-blue-external-force-new'), null);
   assert.equal(h2.host.querySelector('#w8-blue-external-error').hidden, true);
@@ -1136,7 +1141,7 @@ test('re-importing the same external response adds a new run at once, and a long
   h3.host.querySelector('#w8-blue-tab-external').click();
   h3.host.querySelector('#w8-blue-external-answer').value = payload;
   h3.host.querySelector('#w8-blue-external-import').click();
-  await new Promise(r => setTimeout(r, 60));
+  await waitFor(() => JSON.parse(fullLs.getItem(W8Blue.RUNS_STORE_KEY)).runs.length === 201, '201st external import saved');
 
   const storedAfter = JSON.parse(fullLs.getItem(W8Blue.RUNS_STORE_KEY)).runs;
   assert.equal(storedAfter.length, 201);
@@ -1340,9 +1345,9 @@ test('restored presets use v8 without restoring consent, while custom and saved 
     const body = await submit();
     assert.equal(body.externalOracle, false);
     if(source.startsWith('preset:')){
-      assert.match(body.prompt, /BLUE v8/);
+      assert.match(body.prompt, /BLUE v8\.2/);
       assert.equal(body.prompt.includes('[EXTERNAL_ORACLE]'), source === 'preset:p2');
-      assert.match(body.prompt, /D1.*\nD2.*\nD3.*\nD4.*\nMATH \/ ALGO.*\nTERM \/ D5 \/ D6/);
+      assert.match(body.prompt, /D1.*\nD2.*\nD3.*\nOMISSION.*\nD4.*\nMATH \/ ALGO.*\nTERM \/ D5 \/ D6/);
       assert.match(body.prompt, /Bonferroni.*q-value/);
       assert.match(body.prompt, /findingType.*\nverdictLabel.*\nseverity/);
       assert.doesNotMatch(body.prompt, /USER_OR_LEGACY_TEXT|candidateLedger|맞음/);
@@ -2654,10 +2659,6 @@ for(const stage of ['submit', 'poll', 'refresh', 'cancel']){
     });
     await h.handle.ready;
     const q = id => h.host.querySelector('#w8-blue-hosted-' + id);
-    const waitFor = async (condition, label) => {
-      for(let i = 0; i < 100 && !condition(); i++) await tick(5);
-      assert.ok(condition(), label);
-    };
     q('run').click();
     if(stage === 'submit') await waitFor(() => posts === 1, 'A submitted');
     else {

@@ -389,6 +389,7 @@ def _metric_record(unit, match):
         "text": unit["text"],
         "metric": _metric_key(metric_raw),
         "value": float(match.group("value")),
+        "display": match.group("value") + ("%" if match.group().endswith("%") else ""),
         "adjustment": _adjustment_of(metric_raw, window, match),
         "split": _split_label(unit["text"]),
         "time": _time_label(unit["text"]),
@@ -735,11 +736,79 @@ def _hint_key(hint):
     return (hint["kind"], hint.get("pageIndex"), hint.get("methodsExcerpt"), hint.get("resultsExcerpt"))
 
 
-def _collect_hints(units):
-    hints = []
-    hints.extend(_endpoint_hints(units))
-    hints.extend(_covariate_hints(units))
-    return _dedupe(hints, _hint_key)
+def _body_units(units):
+    for i, unit in enumerate(units):
+        if re.match(r"^(?:references|bibliography|참고문헌)(?:\s*:|\.?$)", _clean_heading(unit["text"])):
+            return units[:i]
+    return units
+
+
+def _build_section_ledger(units):
+    sections = {}
+    for u in units:
+        entries = sections.setdefault(u["section"].title(), [])
+        entries.extend(f"N={m['n']}" for m in _mentions_in_unit(u))
+        entries.extend(f"{m['metric'].upper()}={m['display']}" for m in _metrics_in_unit(u))
+    return " | ".join(f"{s}: {', '.join(dict.fromkeys(items))}" for s, items in sections.items() if items)
+
+
+def _general_rates(text):
+    if re.search(r"\d+\s*/\s*\d+|\bn\s*=", text, re.I):
+        return 0
+    text = re.sub(r"\d+(?:\.\d+)?\s*%\s*(?:CI\b|confidence interval)", "", text, flags=re.I)
+    exclude = r"\b(?:CI|accuracy|auc|auroc|f1|precision|recall|sensitivity|specificity)\b"
+    return sum(c.count("%") for c in re.split(r"[,;]|\b(?:and|but)\b", text, flags=re.I)
+               if not re.search(exclude, c, re.I))
+
+
+def _cohort_counts(text):
+    groups = r"\b(?:group|arm|cohort|subgroup)\s+[a-z0-9]+\b|\b(?:control|treatment|intervention|placebo)\s+(?:group|arm)\b"
+    if _split_label(text) or re.search(groups, text, re.I):
+        return
+    if any(p.search(text) for role, p in _ROLE_PATTERNS if role in {"arm", "subgroup", "validation"}):
+        return
+    roles = r"\b(enrolled|screened|randomi[sz]ed|analy[sz]ed|included|completed)\b"
+    for clause in re.split(r"[,;]|\b(?:and|but)\b", text, flags=re.I):
+        start = 0
+        for match in re.finditer(r"\b\d+\b", clause):
+            names = re.findall(roles, clause[start:match.start()], re.I)
+            start = match.end()
+            if not names and (passive := re.match(r"\s+(?:participants|subjects|patients)?\s*were\s+" + roles, clause[start:], re.I)):
+                names = [passive[1]]
+            if names and not re.match(r"\s*%|\.\d", clause[start:]):
+                yield names[-1].lower(), int(match.group())
+
+
+def _unexplained_attrition(units):
+    if re.search(r"exclud|drop|lost to follow|withdraw|missing|attrition|eligib|제외|탈락",
+                 " ".join(u["text"] for u in units), re.I):
+        return
+    initial = 0
+    for u in units:
+        if u["section"] in {"methods", "results"}:
+            for role, n in _cohort_counts(u["text"]):
+                if role in {"enrolled", "screened", "randomized", "randomised"}:
+                    initial = max(initial, n)
+                elif initial and 10 * n <= 9 * initial:
+                    return u
+
+
+def _omission_hints(units):
+    def hint(kind, unit, detail):
+        return {"family": "D3", "kind": kind, "advisoryOnly": True, "pageIndex": unit["pageIndex"],
+                "excerpt": _excerpt(unit["text"]), "detail": detail}
+
+    results = [u for u in units if u["section"] == "results"]
+    rates = [(u, n) for u in results if (n := _general_rates(u["text"]))]
+    if sum(n for _, n in rates) >= 2 and not _cohort_mentions(units, {"abstract", "methods", "results"}):
+        yield hint("omitted_denominator_n", rates[0][0], "Check the denominators for reported rates.")
+    if cohort := _unexplained_attrition(units):
+        yield hint("omitted_attrition_explanation", cohort, "Check why the analyzed cohort shrank.")
+    means = [i for i, u in enumerate(results) if re.search(r"\b(?:mean|average)\b.*\d", u["text"], re.I)]
+    spread = r"\b(?:SD|SE|SEM|CI|IQR|range|variance)\b|±|\bmin\s*[-–]\s*max\b"
+    if len(means) >= 2 and not any(re.search(spread, u["text"], re.I)
+                                   for i in means for u in results[max(0, i - 1):i + 2]):
+        yield hint("omitted_dispersion_for_mean", results[means[0]], "Check dispersion for reported means.")
 
 
 def _cap(items, limit, prefix):
@@ -749,24 +818,12 @@ def _cap(items, limit, prefix):
     return capped, len(items) > limit
 
 
-def _insufficient(found):
-    return {
-        "schema": SCHEMA,
-        "status": "insufficient_sections",
-        "sectionsDetected": list(found),
-        "signalCount": 0,
-        "signals": [],
-        "hintCount": 0,
-        "triageHints": [],
-    }
-
-
 def _report(found, signals, hints, max_signals, max_hints):
     capped_signals, truncated_signals = _cap(signals, max_signals, "ic")
     capped_hints, truncated_hints = _cap(hints, max_hints, "ih")
     return {
         "schema": SCHEMA,
-        "status": "ok",
+        "status": "ok" if len(found) >= 2 else "insufficient_sections",
         "sectionsDetected": list(found),
         "signalCount": len(capped_signals),
         "truncatedSignals": truncated_signals,
@@ -784,6 +841,9 @@ def audit_internal_consistency(page_items, *, table_items=None, max_signals=30, 
     _reject_red_keys(page_items)
     _reject_red_keys(table_items)
     found, units = _segment_pages(_normalize_pages(page_items))
-    if len(found) < 2:
-        return _insufficient(found)
-    return _report(found, _collect_signals(units), _collect_hints(units), max_signals, max_hints)
+    body = _body_units(units)
+    signals = _collect_signals(body) if len(found) >= 2 else []
+    hints = _endpoint_hints(body) + _covariate_hints(body) + list(_omission_hints(body))
+    report = _report(found, signals, _dedupe(hints, _hint_key), max_signals, max_hints)
+    report["sectionLedger"] = _build_section_ledger(body)
+    return report

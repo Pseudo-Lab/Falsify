@@ -22,6 +22,8 @@ from pathlib import Path
 
 SCHEMA_VERSION = 4
 KNOWN_PRESET_HASHES = {
+    '7aa78b8c9a2722212c81a2e57306884a6a5edc04ac38b08b3f2e64cd0b55c45f': 'P0',
+    'e85b3e3a2ce76890cf284e4fe4c675acda87c195a58e76035fc9d640639949f6': 'P2',
     '30a8e28391b21d42bfd632f3496793f5f613a7bd281de69bc9482dbb4bb535a4': 'P0',
     '6ed64c77d672caa5c075212f584dd6a35c6cb2d1adf0435e56e9b53b6bee6ba9': 'P0',
     '802e8bf5574c4776929cefe10762824411bfeda0bff733ac4c307bf363977226': 'P0',
@@ -224,8 +226,10 @@ class Store:
     @staticmethod
     def _observed(cov, visual, oracle):
         chunks = next((cov[k] for k in ('chunks', 'textBatches') if type(cov.get(k)) is int), None)
+        vp = cov.get('verifyPass') or {}
         return dict(complete=cov.get('complete'), calls=cov.get('calls'), chunks=chunks,
-                    verifyPassApplied=(cov.get('verifyPass') or {}).get('applied'), visualAttached=visual.get('attached'),
+                    verifyPassApplied=vp.get('applied'), verifyPassCrossFamily=vp.get('crossFamily'),
+                    zeroDropRestored=vp.get('zeroDropRestored'), visualAttached=visual.get('attached'),
                     oracleEnabled=oracle.get('enabled'), oracleMismatches=oracle.get('mismatches'))
 
     def _public_run(self, r):
@@ -262,6 +266,12 @@ class Store:
         items = [self._public_run(row) for row in rows[:limit]]
         cursor = items[-1]['completedAt'] + '|' + items[-1]['archiveId'] if len(rows) > limit else None
         return dict(items=items, nextBefore=cursor)
+
+    def get_public_archive_run(self, job_id, paper_hash):
+        with self._read() as conn:
+            row = conn.execute('SELECT * FROM archive_runs WHERE job_id=? AND paper_hash=?',
+                               (job_id, paper_hash)).fetchone()
+        return self._public_run(row) if row else None
 
     def get_blue_job_for_grade(self, job_id, paper_hash, allowed_owners=None):
         with self._read() as conn:

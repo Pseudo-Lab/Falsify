@@ -291,6 +291,41 @@ test('w8-blue: the answer key badge follows the open PDF and team connection, an
   assert.equal(h.badge().hidden, true);
 });
 
+test('clean control cards, ticket and status count unique projected IDs and never show recall', async t => {
+  for (const [findings, n] of [[[], 0], [[FINDINGS[0], FINDINGS[0], ...FINDINGS.slice(2)], 1]]) {
+    const h = blueHarness({ runs: [{ id: 'clean', fileHash: HASH, status: 'ok', findings }] });
+    t.after(() => h.handle.destroy());
+    h.team.connected = true;
+    h.team.meta = async () => ({ available: true, week: 'W8', defectCount: 0 });
+    h.team.grade = async () => ({ ok: true, answerKey: { week: 'W8', defects: [], cleanControl: true },
+      grading: { model: 'grader', items: [], excludedMatches: [], cleanControl: true } });
+    await h.handle.ready;
+    h.btn().click();
+    await tick();
+    const q = id => h.host.querySelector('#w8-blue-' + id);
+    assert.equal(q('edit-results').hidden, false);
+    assert.equal(q('edit-results').textContent, '공개 정답지 AI 채점 · 무결함 대조 · BLUE 지적 ' + n + '건 · 모델 grader');
+    assert.equal(q('ticket').getAttribute('data-state'), n ? 'review' : 'caught');
+    assert.equal(q('stamp-word').textContent, n ? 'BLUE 지적 1건' : '오탐 지적 없음');
+    assert.equal(q('ticket-metric').textContent, '무결함 대조 · 지적 ' + n + '건');
+    assert.equal(h.status().textContent, '채점 완료 · 무결함 대조 · 지적 ' + n + '건');
+    assert.doesNotMatch(q('ticket-section').textContent, /전부 적중|100%|회수율/);
+  }
+});
+
+test('hosted synthetic IDs leave explicit F-1 evidence attached to the right card', () => {
+  const blue = require('../dist/w8-blue.js');
+  const findings = blue.normalizeHostedFindings([{ ...FINDINGS[1], id: 'p1' }, FINDINGS[0]], []);
+  assert.deepEqual(findings.map(f => f.id), ['F-2', 'F-1']);
+  const projected = blue.projectGradeFindings(findings);
+  assert.deepEqual(projected.map(f => f.id), ['F-2', 'F-1']);
+  assert.deepEqual(blue.projectGradeFindings(projected), projected);
+  const { ls, grading } = gradingSandbox();
+  const host = new El('div');
+  grading.renderPublishedCards(host, { id: 'run', fileHash: HASH, findings }, published(), ls);
+  assert.deepEqual(byClass(host, 'booth-edit-evidence').map(e => byClass(e, 'booth-quote')[0].textContent), ['35.0%', 'q2']);
+});
+
 test('published grades stay with the requested paper and run, including late responses and failed retries', async t => {
   const runs = ['run-1', 'run-2'].map(id => ({ id, fileHash: HASH, status: 'ok', detector: '내 AI', findings: FINDINGS }));
   const h = blueHarness({ runs });

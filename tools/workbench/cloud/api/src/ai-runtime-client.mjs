@@ -214,9 +214,9 @@ export async function gradeRuntime(env, { ownerId, answerKey, findings, jobId, f
     if (response.status === 404 && code === 'job_not_found') throw new AiError(404, code);
     if (response.status === 422 && code === 'not_scoreable') throw new AiError(422, code);
   }
-  const { model, items, excludedMatches } = await readRuntimeJson(response);
+  const { model, items, excludedMatches, cleanControl } = await readRuntimeJson(response);
   if (typeof model !== 'string' || !Array.isArray(items) || !Array.isArray(excludedMatches)) aiFail(503, 'ai_unavailable');
-  return { model, items, excludedMatches };
+  return { model, items, excludedMatches, ...(typeof cleanControl === 'boolean' ? { cleanControl } : {}) };
 }
 
 const PAPER_TIMEOUT_MS = 120000;

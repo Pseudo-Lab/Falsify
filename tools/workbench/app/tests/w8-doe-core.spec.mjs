@@ -135,6 +135,24 @@ function scoredRun(fields, weightedRecall, extra = {}) {
   };
 }
 
+test('clean controls count unique flags separately from defect scores and timing', () => {
+  const control = findings => scoredRun({ durationSec: 99 }, null, Doe.computeRunMetrics(findings,
+    { cleanControl: true, defects: [] }, { excludedMatches: [{ findingId: 'F-1' }] }));
+  const flagged = control([{ id: 'F-1' }, { id: 'F-1' }, { id: 'F-2' }]);
+  assert.equal(flagged.metrics.U_count, 2);
+  assert.equal(flagged.metrics.excludedCount, 0);
+  assert.equal(flagged.metrics.incomplete, false);
+  const normal = [scoredRun({}, 1), scoredRun({ twoPass: true }, 0)];
+  const base = Doe.summarizeBatch(normal);
+  const s = Doe.summarizeBatch([...normal, control([]), flagged]);
+  assert.equal(s.counts.cleanControl, 2);
+  assert.equal(s.counts.scored, 2);
+  assert.deepEqual(s.cells[0].cleanControl, { n: 2, flaggedRuns: 1, flagRate: 0.5, meanFlags: 1 });
+  for (const k of ['weightedRecall', 'effectivePrecision', 'unmatched', 'durationSec']) assert.deepEqual(s.cells[0][k], base.cells[0][k]);
+  assert.deepEqual(s.mainEffects, base.mainEffects);
+  assert.deepEqual(s.byType, base.byType);
+});
+
 test('summarizeBatch reports sample SD, paired main effects over common strata only and empty optional breakdowns', () => {
   const B = { paperIndex: 1, paperHash: PAPER_B.hash, paperLabel: PAPER_B.label };
   const runs = [
@@ -296,7 +314,7 @@ function harness({ runs, authMode = 'atl', aiAuth, handlers = {}, grade, gen = {
     aiRequest, getPdfBytes: async () => new Uint8Array([37, 80, 68, 70]), gradeWithPublishedKey, caps: CAPS,
     apiBase: 'https://api.example.test', authMode, ...(aiAuth !== undefined ? { aiAuth } : {}), getConnectionGen: () => gen.value,
     storage: { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
-    normalizeFinding: W8Blue.normalizeHostedFinding, projectGradeFindings: W8Blue.projectGradeFindings, canScore,
+    normalizeFindings: W8Blue.normalizeHostedFindings, projectGradeFindings: W8Blue.projectGradeFindings, canScore,
     nowFn: clock.now, setTimeoutFn: clock.set, clearTimeoutFn: clock.clear, cryptoApi,
   });
   const of = name => calls.filter(c => c.route === name);

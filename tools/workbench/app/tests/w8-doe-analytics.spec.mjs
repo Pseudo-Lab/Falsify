@@ -15,6 +15,66 @@ const run = (wr, changes = {}, grade = {}) => ({
 });
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-10, String(actual));
 
+const control = (model, paperSlot, cleanFlagCount) => run(1, {
+  model, paperSlot, durationSec: 900, usage: { outputTokens: 500 }, observed: { oracleMismatches: 1 },
+}, { cleanControl: true, cleanFlagCount, byType: { leak: { n: 1 } } });
+
+test('controls have separate flag and cost accounting and cannot become automatic champion', () => {
+  const rows = [run(.4, { model: 'a', usage: { inputTokens: 10 } }), control('a', 2, 0),
+    control('a', 3, 4), control('only', 3, 1)];
+  const configs = A.aggregateConfigs(rows), [a, only] = configs;
+  assert.deepEqual(a.cleanControl, { n: 2, flaggedRuns: 1, flagRate: .5, meanFlags: 2 });
+  assert.deepEqual([a.scoredN, a.weightedRecall.mean, a.durationSec.median, a.totalTokens.mean], [1, .4, 100, 10]);
+  assert.deepEqual([only.scoredN, only.durationSec.mean, only.totalTokens.mean], [0, null, null]);
+  assert.equal(A.isCleanControl(rows[1]), true);
+  assert.equal(A.isScored(rows[1]), false);
+  assert.deepEqual(A.pooledMainEffects(rows), []);
+  assert.deepEqual(A.analyzeWeaknesses(rows), A.analyzeWeaknesses(rows.slice(0, 1)));
+  const report = A.rankAndJudge(configs, rows);
+  assert.equal(report.championKey, a.configKey);
+  assert.equal(report.leaderboard.length, 1);
+  assert.equal(A.rankAndJudge([only], rows).championKey, undefined);
+  assert.deepEqual(A.aggregateConfigs([rows[0]])[0].cleanControl, { n: 0, flaggedRuns: 0, flagRate: null, meanFlags: null });
+});
+
+test('bootstrap is reproducible and requires two paper deltas', () => {
+  assert.equal(A.pairedBootstrapCi([]), null);
+  assert.equal(A.pairedBootstrapCi([.1]), null);
+  assert.deepEqual(A.pairedBootstrapCi([-.1, .2]), [-.1, .2]);
+  const sample = seed => A.pairedBootstrapCi([1, 2, 4, 8, 16], { seed, resamples: 31 });
+  assert.deepEqual(sample(42), sample(42));
+  assert.notDeepEqual(sample(42), sample(43));
+});
+
+function strict(values, { controls = [control('a', 7, 0), control('b', 7, 0)], precision = .8,
+  durationSec = 100, minPapers = 3 } = {}) {
+  const rows = values.flatMap((wr, paperSlot) => [run(.5, { model: 'a', paperSlot }),
+    ...[wr].flat().map(x => run(x, { model: 'b', paperSlot, durationSec }, { effectivePrecision: precision }))]).concat(controls);
+  const report = A.rankAndJudge(A.aggregateConfigs(rows), rows, A.configKeyOf(rows[0]), { requireCi: true, minPapers });
+  return report.judgments.find(j => j.verdict !== 'CHAMPION');
+}
+
+test('strict decisions prioritize shared clean samples, rejection, precision and paired flag rate', () => {
+  const controls = [control('a', 7, 0), control('b', 7, 1), control('b', 7, 0),
+    control('a', 8, 0), control('b', 8, 0), control('b', 9, 3)];
+  assert.equal(strict([.1], { controls: [] }).reason, '표본 부족');
+  assert.equal(strict([.1, .1, .1], { controls: controls.slice(1, 3) }).reason, '무결함 대조군 표본 부족');
+  assert.equal(strict([.1, .1, .1], { controls }).verdict, 'REJECT');
+  assert.equal(strict([.6, .6, .6], { controls, precision: null }).reason, '정밀도 비교 불가');
+  const j = strict([.6, .6, .6], { controls });
+  assert.deepEqual([j.cleanK, j.dCleanFpr, j.reason], [2, .25, '무결함 대조군 FPR 증가']);
+});
+
+test('strict bootstrap averages repeats first and gates recall before efficiency', () => {
+  const j = strict([[.2, 1], .6], { minPapers: 2, precision: .85 });
+  assert.deepEqual([j.verdict, j.k, j.dWR_ci, j.dPrec_ci], ['PROMOTE', 2, [.1, .1], [.05, .05]]);
+  assert.equal(strict([.6], { minPapers: 1 }).reason, '95% CI 하한 미달');
+  const fast = { durationSec: 70 };
+  assert.equal(strict([.4, .6, .6], fast).reason, '95% CI 하한 미달');
+  assert.equal(strict([.4, .5, .6], fast).reason, '95% CI 비열등성 미달');
+  assert.equal(strict([.49, .5, .51], fast).verdict, 'PROMOTE');
+});
+
 test('frozen UMD API exposes the same ten configuration axes in both environments', async () => {
   const context = {};
   vm.runInNewContext(await readFile(new URL('../dist/w8-doe-analytics.js', import.meta.url), 'utf8'), context);

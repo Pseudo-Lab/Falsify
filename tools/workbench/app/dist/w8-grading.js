@@ -183,17 +183,22 @@
   }
   function summaryPublished(run, published, storage) {
     const rows = publishedRows(run, published, storage);
-    if (!rows.length) return null;
+    if (!rows.length && published?.answerKey?.cleanControl !== true) return null;
     const counts = { total: rows.length, detected: 0, partial: 0, missed: 0, pending: 0 };
     for (const row of rows) counts[row.verdict]++;
     const weightedScore = counts.detected + 0.5 * counts.partial;
     const { week, roundLabel, sourceMode } = published.answerKey;
+    const meta = { model: published.grading.model, week, roundLabel, sourceMode };
+    if (!rows.length) {
+      const findings = root.FalsifyW8Blue.projectGradeFindings(run.findings);
+      return { ...counts, ...meta, cleanControl: true, findingCount: new Set(findings.map(f => f.id).filter(Boolean)).size,
+        strictRecall: null, weightedScore, weightedRecall: null, excludedCount: 0 };
+    }
     return {
-      ...counts,
+      ...counts, ...meta,
       strictRecall: Math.round(counts.detected / counts.total * 100),
       weightedScore,
       weightedRecall: Math.round(weightedScore / counts.total * 100),
-      model: published.grading.model, week, roundLabel, sourceMode,
       excludedCount: (published.grading.excludedMatches || []).length
     };
   }
@@ -221,9 +226,11 @@
     const rows = publishedRows(run, published, storage);
     const open = new Set([...host.children].filter(card => card.querySelector?.('.w8-grading-links')?.open).map(card => card.dataset.defect));
     host.replaceChildren();
-    host.hidden = !rows.length;
-    if (!rows.length) return;
     const s = summaryPublished(run, published, storage);
+    host.hidden = !s;
+    if (!s) return;
+    if (s.cleanControl) return host.append(element('h3',
+      '공개 정답지 AI 채점 · 무결함 대조 · BLUE 지적 ' + s.findingCount + '건 · 모델 ' + s.model, 'booth-klab w8-grade-summary'));
     host.append(element('h3', '공개 정답지 AI 채점 · ' + (s.roundLabel || s.week), 'booth-klab'),
       element('p', '적중 ' + s.detected + '/' + s.total + ' (회수율 ' + s.strictRecall + '% · 부분0.5 환산 ' + s.weightedRecall + '%) · 부분 ' + s.partial + ' · 놓침 ' + s.missed + ' · 모델 ' + s.model, 'booth-small w8-grade-summary'));
     rows.forEach((row, index) => {

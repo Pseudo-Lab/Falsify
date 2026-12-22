@@ -1,5 +1,6 @@
 """Deterministic paper-wide arithmetic, statistical, and cross-modal pre-audit."""
 import re
+from fractions import Fraction
 
 from paper_evidence_blue import require_summary
 from paper_stat_math import (
@@ -814,6 +815,78 @@ def _check_table_km_at_risk(grid, max_r, max_c, header_rows, caption, page_index
     ]
 
 
+_CLASS_HEADERS = {
+    "Precision": "precision|ppv", "Recall": "recall|sensitivity", "F1": "f1(?:-?score)?",
+    "Accuracy": "accuracy", "Specificity": "specificity",
+    "TP": "tp|true positive", "FP": "fp|false positive", "FN": "fn|false negative", "TN": "tn|true negative",
+}
+
+
+def _parse_metric_cell(raw):
+    token = re.sub(r"[,\s]", "", raw)
+    if re.fullmatch(r"(?:\d+|\d*\.\d+)%?", token):
+        number = token.rstrip("%")
+        return float(number), count_decimals(number), token.endswith("%")
+
+
+def _metric_intervals(grid, rows, col, header):
+    cells = {r: cell for r in rows if (cell := _parse_metric_cell(grid.get((r, col), "")))}
+    scale = 100 if "%" in header or any(pct or 1 < v <= 100 for v, _, pct in cells.values()) else 1
+    intervals = {}
+    for r, (value, digits, _) in cells.items():
+        if value <= scale:
+            # Exact endpoints keep touching rounding intervals compatible.
+            center, half = Fraction(str(value)) / scale, Fraction(1, 2 * scale * 10**digits)
+            intervals[r] = max(0, center - half), min(1, center + half)
+    return intervals
+
+
+def _confusion_metrics(counts):
+    if not all(re.fullmatch(r"\d+(?:,\d{3})*", cell.strip()) for cell in counts):
+        return {}
+    tp, fp, fn, tn = (int(cell.replace(",", "")) for cell in counts)
+    ratios = {"Accuracy": (tp + tn, tp + fp + fn + tn), "Precision": (tp, tp + fp),
+              "Recall": (tp, tp + fn), "Specificity": (tn, tn + fp)}
+    return {name: (Fraction(a, b),) * 2 for name, (a, b) in ratios.items() if b}
+
+
+def _expected_metrics(grid, r, cols, bounds, context):
+    expected = {}
+    if {"TP", "FP", "FN", "TN"} <= cols.keys():
+        expected = _confusion_metrics([grid.get((r, cols[k]), "") for k in ("TP", "FP", "FN", "TN")])
+    if {"Precision", "Recall", "F1"} <= bounds.keys() and not re.search("macro|weighted|average|mean", context, re.I):
+        expected["F1"] = tuple(2 * p * q / (p + q) if p + q else 0 for p, q in zip(bounds["Precision"], bounds["Recall"]))
+    return expected
+
+
+def _classification_columns(grid, rows, headers):
+    columns = {c: name for c, h in enumerate(headers) for name, pattern in _CLASS_HEADERS.items()
+               if re.search(rf"\b(?:{pattern})\b", h, re.I)}
+    counts = {k: c for c, k in columns.items() if k in ("TP", "FP", "FN", "TN")}
+    metrics = {(c, k): _metric_intervals(grid, rows, c, headers[c])
+               for c, k in columns.items() if k not in counts}
+    return counts, metrics, " ".join(headers[c] for c in columns)
+
+
+def _check_table_classification_metrics(grid, max_r, max_c, header_rows, caption, page_index, item_id):
+    rows = sorted(set(range(max_r)) - header_rows)
+    headers = [_col_header(grid, header_rows, c) for c in range(max_c)]
+    counts, metrics, context = _classification_columns(grid, rows, headers)
+    for r in rows:
+        label = grid.get((r, 0), "")
+        bounds = {name: values[r] for (_, name), values in metrics.items() if r in values}
+        expected = _expected_metrics(grid, r, counts, bounds, f"{caption} {context} {label}")
+        for (c, name), values in metrics.items():
+            if r not in values or name not in expected:
+                continue
+            lo, hi = expected[name]
+            if hi < values[r][0] or lo > values[r][1]:
+                kind = "classification_f1_mismatch" if name == "F1" else "confusion_matrix_metric_mismatch"
+                raw = grid[r, c]
+                yield _signal(kind, page_index, item_id, f"{label} {name}={raw}", {name: raw},
+                              {"min": float(lo), "max": float(hi)}, f"{name} is inconsistent after rounding.")
+
+
 def _audit_table_item(item, page_index, item_id):
     grid, max_r, max_c, header_rows = _table_grid(item)
     if not grid:
@@ -825,6 +898,7 @@ def _audit_table_item(item, page_index, item_id):
     signals.extend(_check_table_col_sums(grid, max_r, max_c, header_rows, page_index, item_id))
     signals.extend(_check_table_two_by_two(grid, max_r, max_c, header_rows, col_n, caption, page_index, item_id))
     signals.extend(_check_table_km_at_risk(grid, max_r, max_c, header_rows, caption, page_index, item_id))
+    signals.extend(_check_table_classification_metrics(grid, max_r, max_c, header_rows, caption, page_index, item_id))
     for (r, c), text in grid.items():
         if r in header_rows or not text.strip():
             continue

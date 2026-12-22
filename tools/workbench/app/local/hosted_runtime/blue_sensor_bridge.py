@@ -70,6 +70,26 @@ def _advisory_line(signal):
     return "\n" + " ".join(line.split())
 
 
+def _ledger_line(ledger, budget):
+    line = ""
+    for entry in ledger.split(" | "):
+        candidate = (line + " | " if line else "\n[SECTION_LEDGER] ") + entry
+        if entry and len(candidate) <= budget:
+            line = candidate
+    return line
+
+
+def _advisory_signals(report):
+    signals, omissions = list(report["signals"]), []
+    for pack in (report, report.get("internalConsistency", {}), report.get("flowAndSpinTriage", {})):
+        for hint in pack.get("triageHints", []):
+            if hint.get("family") == "D3" and hint.get("kind", "").startswith("omitted_"):
+                omissions.append(hint)
+            elif hint.get("family") in ("D3", "D5"):
+                signals.append(hint)
+    return sorted(omissions[:2] + signals, key=_priority)
+
+
 def format_sensor_advisory(report, max_chars):
     advisory = ("UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1. "
                 "Verify each signal and manuscript conclusion against the supplied paper text before reporting it.")
@@ -78,11 +98,19 @@ def format_sensor_advisory(report, max_chars):
     note = "\nCrossref 404는 미검색으로 기록하고 PDF 서지와 대조하세요."
     if report.get("oraclePack") and len(advisory) + len(note) <= max_chars:
         advisory += note
-    signals = list(report["signals"])
-    for pack in (report, report.get("internalConsistency", {}), report.get("flowAndSpinTriage", {})):
-        signals.extend(h for h in pack.get("triageHints", []) if h.get("family") in ("D3", "D5"))
+    signals = _advisory_signals(report)
+    remaining = []
+    for signal in signals:
+        if _priority(signal) == 0 or signal.get("kind", signal.get("subtype")) == "doi_not_found":
+            line = _advisory_line(signal)
+            if len(advisory) + len(line) <= max_chars:
+                advisory += line
+        else:
+            remaining.append(signal)
+    ledger = report.get("internalConsistency", {}).get("sectionLedger", "")
+    advisory += _ledger_line(ledger, max_chars - len(advisory))
     counts = Counter()
-    for signal in sorted(signals, key=_priority):
+    for signal in remaining:
         tier = _priority(signal)
         key = tier, signal["family"]
         if tier == 4 or counts[key] >= {2: 4, 3: 2}.get(tier, len(signals)):

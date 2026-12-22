@@ -1,5 +1,6 @@
 """Hosted BLUE core contracts using synthetic papers and offline transports."""
 import copy
+import json
 import os
 import sys
 import threading
@@ -91,13 +92,19 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn('"span"', prompt)
         self.assertNotIn('"occurrence"', prompt)
 
+    def expected_pass(self, *, applied=True, restored=0, refuted=0, observed='m1'):
+        return dict(attempted=True, applied=applied, pass1Count=1, pass2Count=int(applied) - refuted,
+                    refutedCount=refuted, zeroDropRestored=restored, crossFamily=False,
+                    verifierModelRequested='claude-sonnet-5-5', verifierModelObserved=observed)
+
     def test_mixed_second_pass_repartitions_all_quotes(self):
         self.data['allowOccurrenceTargeting'] = True
         result = self.review(reply(finding()), reply(finding('body prose', occurrence=1),
                                                       {**finding('absent'), 'id': 'bad'}))
-        self.assertEqual(result['findings'][0]['occurrence'], 1)
+        self.assertEqual(result['findings'][0]['occurrence'], 0)
+        self.assertEqual(result['findings'][0]['verdictLabel'], '확인필요')
         self.assertEqual(result['coverage']['resultCoverage']['rejected'], 1)
-        self.assertTrue(result['coverage']['verifyPass']['applied'])
+        self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
         self.assertIn('"occurrence":0', self.engine.infer.call_args.args[0])
 
     def test_verifier_rejects_new_id_and_duplicate_at_original_indices(self):
@@ -106,22 +113,58 @@ class VerificationTests(unittest.TestCase):
         result = self.review(reply(finding()), second)
         self.assertEqual([(f['id'], f['findingType']) for f in result['findings']], [('f1', 'D1')])
         coverage = result['coverage']
-        self.assertEqual(coverage['verifyPass'], dict(attempted=True, applied=True, pass1Count=1, pass2Count=1))
+        self.assertEqual(coverage['verifyPass'], self.expected_pass())
         rejected = coverage['resultCoverage']['rejectedItems']
         self.assertEqual([(r['index'], r['code']) for r in rejected],
-                         [(0, 'finding_invalid'), (1, 'unknown_candidate'), (3, 'finding_invalid')])
+                         [(0, 'unknown_candidate'), (1, 'unknown_candidate'), (3, 'finding_invalid')])
 
     def test_verifier_all_new_ids_preserves_first_pass(self):
         result = self.review(reply(finding()), reply(dict(finding(), id='new')))
         self.assertEqual([f['id'] for f in result['findings']], ['f1'])
         self.assertEqual(result['coverage']['verifyPass'],
-                         dict(attempted=True, applied=False, pass1Count=1, pass2Count=0))
+                         self.expected_pass(restored=1))
+
+    def test_repeated_quote_cannot_change_occurrence(self):
+        self.data['allowOccurrenceTargeting'] = True
+        result = self.review(reply(finding('body prose', occurrence=0)), reply(finding('body prose', occurrence=1)))
+        start = self.data['segments'][0]['text'].index('body prose')
+        self.assertEqual(result['findings'][0]['span'], [start, start + len('body prose')])
+        self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
 
     def test_successful_refutation(self):
-        result = self.review(reply(finding()), reply())
-        self.assertEqual(result['findings'], [])
-        self.assertEqual(result['coverage']['verifyPass'],
-                         dict(attempted=True, applied=True, pass1Count=1, pass2Count=0))
+        for quote, reason, valid in [('1', 'x', True), ('Page 2.', 'adjacent', True),
+                                     (DISCUSSION, 'unrelated', False), (' ', 'x', False), (TABLE, ' ', False)]:
+            second = reply()
+            second['response']['refutations'] = [dict(id='f1', refuteQuote=quote, reason=reason)]
+            result = self.review(reply(finding()), second)
+            self.assertEqual(len(result['findings']), int(not valid))
+            self.assertEqual(result['coverage']['verifyPass'],
+                             self.expected_pass(restored=int(not valid), refuted=int(valid)))
+
+    def test_blind_projection_dynamic_cap_keep_beats_refutation_and_omission_restores(self):
+        items = [dict(finding(), id=str(i), verdictLabel='아님', severity='불일치', findingType='D1',
+                      uncertainty='private', confidence=1) for i in range(41)]
+        second = reply(dict(finding(), id='2'))
+        second['response']['refutations'] = [dict(id=i, refuteQuote=TABLE, reason='source') for i in ('1', '2')]
+        result = self.review(reply(*items), second)
+        self.assertEqual([f['id'] for f in result['findings']], ['0'] + [str(i) for i in range(2, 41)])
+        vp = result['coverage']['verifyPass']
+        self.assertEqual((vp['pass1Count'], vp['pass2Count'], vp['refutedCount'], vp['zeroDropRestored']),
+                         (41, 40, 1, 39))
+        prompt, schema = self.engine.infer.call_args.args
+        self.assertIn('Evaluate all 41 candidates', prompt)
+        self.assertEqual(set(json.loads(prompt.rsplit('Candidates: ', 1)[1])[0]),
+                         {'id', 'segmentId', 'quote', 'findingType', 'evidence', 'rationale'})
+        self.assertEqual(schema['properties']['findings']['maxItems'], 41)
+        self.assertEqual(schema['properties']['refutations']['maxItems'], 41)
+        self.assertEqual(schema['properties']['refutations']['items']['required'], ['id', 'refuteQuote', 'reason'])
+        self.assertNotIn('refutations', self.engine.infer.call_args_list[0].args[1]['properties'])
+        self.engine.infer_visual.return_value = reply()
+        self.engine.infer_visual.side_effect = None
+        blue._invoke_blue_call(self.engine, 'check', schema, [b'image'], [], self.cancel, blue.review_limits.HOSTED)
+        visual = self.engine.infer_visual.call_args.args[1]
+        self.assertEqual(set(visual['required']), {'status', 'visualObservations', 'findings', 'refutations'})
+        self.assertEqual(visual['properties']['findings']['maxItems'], 41)
 
     def test_ambiguous_invalid_refusal_and_provider_failure_preserve_first(self):
         for second in [reply(finding('body prose')), reply(finding('absent')), reply(status='refusal'),
@@ -131,11 +174,12 @@ class VerificationTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'ok')
                 self.assertEqual(result['findings'][0]['quote'], TABLE)
                 self.assertEqual(result['coverage']['calls'], 2)
-                self.assertEqual(result['coverage']['verifyPass'],
-                                 dict(attempted=True, applied=False, pass1Count=1, pass2Count=0))
-                self.assertEqual(result['coverage']['resultCoverage'],
-                                 dict(accepted=1, rejected=0, unresolved=0, rejectedItems=[],
-                                      unresolvedItems=[], modelStatus='ok'))
+                applied = second.get('response', {}).get('status') == 'ok'
+                self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(
+                    applied=applied, restored=int(applied), observed=second.get('provider_model')))
+                rc = result['coverage']['resultCoverage']
+                self.assertEqual((rc['accepted'], rc['modelStatus']), (1, 'ok'))
+                self.assertEqual(rc['rejected'] + rc['unresolved'], int(applied))
 
     def test_skip_reasons_and_actual_budget(self):
         for first, reason in [(reply(), 'pass1_empty'), (reply(status='abstain'), 'pass1_non_ok'),
@@ -190,7 +234,7 @@ class VerificationTests(unittest.TestCase):
         self.data = request(segments)
         result = self.review(*[reply() for _ in range(4)], **VISUAL)
         self.assertEqual(result['coverage']['calls'], 4)
-        self.assertEqual(result['coverage']['verifyPass']['skippedReason'], 'multi_chunk')
+        self.assertEqual(result['coverage']['verifyPass']['skippedReason'], 'pass1_empty')
         self.assertEqual([c.args[2] for c in self.engine.infer_visual.call_args_list], [[b'fig'], [b'eq']])
         self.engine.reset_mock()
         self.data = request(segments, evidence=True)
@@ -203,6 +247,51 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(self.engine.infer.call_count, 5)
         self.assertEqual(self.engine.infer_visual.call_args.args[2], [b'fig'])
         self.assertEqual(result['coverage']['visual']['attached'], 1)
+
+
+    @patch.dict(os.environ, {'HOSTED_AI_PROMPT_CHARS': '145000'})
+    def test_localized_verification_shrinks_neighbors_then_skips_oversize(self):
+        self.data = request(paper(filler='"quoted" claim. ', chars=360000))
+        unseen = dict(segmentId='p2-b1', quote='Page 2.', relation='source')
+        second = reply(dict(finding(), evidence=[unseen]))
+        second['response']['refutations'] = [dict(id='f1', refuteQuote='Page 2.', reason='neighbor')]
+        result = self.review(reply(finding()), reply(), reply(), reply(), second)
+        self.assertNotIn('Page 2.', self.engine.infer.call_args.args[0])
+        self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
+        self.assertEqual(result['coverage']['resultCoverage']['rejected'], 1)
+        last = dict(finding(DISCUSSION), id='last', segmentId='p4-b1',
+                    evidence=[dict(segmentId='p4-b1', quote=DISCUSSION, relation='source')])
+        result = self.review(reply(finding()), reply(), reply(), reply(last))
+        self.assertEqual(result['coverage']['verifyPass'], dict(
+            attempted=False, applied=False, pass1Count=2, pass2Count=0, skippedReason='prompt_limit'))
+        self.assertEqual((result['coverage']['calls'], result['coverage']['requiredCalls']), (4, 4))
+
+    def test_localized_verification_after_full_batches_and_legacy_reread(self):
+        segments = paper(filler='"quoted" claim. ', chars=360000)
+        scan = dict(status='ok', response=dict(status='ok', summary='check', evidence=[]))
+        select = dict(status='ok', response=dict(status='ok', targets=[
+            dict(segmentId='p1-b1', anchor=TABLE, reason='check')]))
+        for structured in (False, True):
+            for spare in (0, 1):
+                first = [scan] * 4 + [select, reply(finding())] if structured else [reply(finding())] + [reply()] * 3
+                n = len(first) + spare
+                self.data = request(segments, evidence=structured, max_calls=n)
+                self.engine.reset_mock()
+                with patch('paper_evidence_blue.context_for_review', return_value=STRUCTURED):
+                    self.assertEqual(blue.validate_request(self.data, two_pass=True)[1], n)
+                    coverage = self.review(*first, reply(), **VISUAL)['coverage']
+                self.assertEqual((coverage['calls'], coverage['requiredCalls']), (n, n))
+                if not structured:
+                    self.assertEqual(coverage['completedPairs'], 4)
+                    self.assertNotIn('reread', coverage)
+                if spare:
+                    self.assertEqual(coverage['verifyPass'], self.expected_pass(restored=1))
+                    prompt, _, images = self.engine.infer_visual.call_args.args
+                    self.assertEqual(images, [b'fig'])
+                    self.assertIn('Page 2.', prompt)
+                    self.assertNotIn(DISCUSSION, prompt)
+                else:
+                    self.assertEqual(coverage['verifyPass']['skippedReason'], 'budget_exhausted')
 
 
 def reference(i, suffix):

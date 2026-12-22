@@ -82,6 +82,30 @@ class HostedBlueSensorTests(BaseRuntimeTest):
         self.assertIn(PROMPT, provider.prompts[1])
         self.assertEqual(provider.prompts[0], advisory + '\n' + provider.prompts[1])
 
+    def test_section_ledger_reaches_prompt_and_fits_after_oracles(self):
+        provider = self.broker()
+        upload = self.upload(self.runtime, synthetic_pdf([[
+            'Abstract\nN=200.\nMethods\nN=200.', 'Results\nN=200. AUC=0.81.\nReferences\nN=32.',
+        ]]))
+        job = self.review(upload=upload)
+        self.assertEqual(job['state'], 'completed', job)
+        sensor = self.artifact(job, 'sensor.json')
+        ledger = 'Abstract: N=200 | Methods: N=200 | Results: N=200, AUC=0.81'
+        self.assertEqual(sensor['internalConsistency']['sectionLedger'], ledger)
+        self.assertIn('[SECTION_LEDGER] ' + ledger, provider.prompts[0])
+        oracles = [{'family': 'D2', 'kind': kind, 'excerpt': 'sample'}
+                   for kind in ('doi_metadata_mismatch', 'doi_not_found')]
+        sensor['signals'] = [{'family': 'D1', 'kind': 'stat'}] + oracles
+        prefix = format_sensor_advisory({**sensor, 'signals': oracles, 'internalConsistency': {}}, 2000)
+        self.assertEqual(prefix.count('[EXTERNAL_ORACLE]'), 2)
+        first = prefix + '\n[SECTION_LEDGER] Abstract: N=200'
+        self.assertEqual(format_sensor_advisory(sensor, len(first)), first)
+        shortest = prefix + '\n[SECTION_LEDGER] Methods: N=200'
+        self.assertEqual(format_sensor_advisory(sensor, len(first) - 1), shortest)
+        self.assertNotIn('[SECTION_LEDGER]', format_sensor_advisory(sensor, len(shortest) - 1))
+        full = prefix + '\n[SECTION_LEDGER] ' + ledger
+        self.assertEqual(format_sensor_advisory(sensor, len(full)), full)
+
     def test_benign_paper(self):
         provider = self.broker()
         upload = self.upload(self.runtime, synthetic_pdf([['The sample was kept in a glass jar.']]))
@@ -140,6 +164,14 @@ class HostedBlueSensorTests(BaseRuntimeTest):
 
 
 class SensorBridgeTests(unittest.TestCase):
+    def test_omission_hints_share_d3_cap(self):
+        existing = [{'family': 'D3', 'kind': f'prior_{i}'} for i in range(4)]
+        omissions = [{'family': 'D3', 'kind': f'omitted_{i}'} for i in range(3)]
+        advisory = format_sensor_advisory({'signals': [], 'triageHints': existing,
+                                           'internalConsistency': {'triageHints': omissions}}, 2000)
+        self.assertEqual(advisory.count('D3 omitted_'), 2)
+        self.assertEqual(advisory.count('D3 prior_'), 2)
+
     def test_quote_scope_and_uncheckable_findings(self):
         pdf = synthetic_pdf([['First page.'], ['Second page.']])
         findings = [{'id': str(i), 'segmentId': f'p{page}-b1', 'quote': quote}

@@ -423,7 +423,7 @@ function isValidAnswerKey(parsed, fileHash) {
     parsed.schema === 'falsify.red-gold-ledger.v1' &&
     String(parsed.paper?.fileHash || '').toLowerCase() === fileHash &&
     typeof parsed.week === 'string' &&
-    Array.isArray(parsed.defects) && parsed.defects.length > 0);
+    Array.isArray(parsed.defects) && (parsed.defects.length > 0 || parsed.cleanControl === true));
 }
 
 async function readAnswerKeyPage(ctx, session, base, parentPageId, cursor) {

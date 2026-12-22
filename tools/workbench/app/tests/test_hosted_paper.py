@@ -248,7 +248,7 @@ class PaperHttpTests(PaperCase):
         health = json.loads(_)
         self.assertEqual(status, 200)
         self.assertNotIn('paperTools', health)
-        self.assertEqual(set(health), {'ok', 'provider', 'providers', 'models', 'version', 'ready'})
+        self.assertEqual(set(health), {'ok', 'provider', 'providers', 'models', 'version', 'ready', 'queue'})
 
     def test_enabled_health_reports_capability_flags(self):
         import paper_analysis_service

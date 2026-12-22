@@ -1,6 +1,7 @@
 """Fresh bounded BLUE reads: only supplied modified text, never RED plans/gold."""
 import json
 import hashlib
+import re
 from harness_adapter import cli_failure
 from harness import resolve, guidance, backend, model_label, builtin, record, selection
 from red_service import (CodexBackend, ClaudeBackend, strict_object, STRING, EVIDENCE, SCAN,
@@ -310,21 +311,23 @@ def _plan_review(data, *, two_pass=False):
     limits = review_limits.for_data(data)
     harness, harness_hash, images, structured = _blue_envelope(data, limits)
     hosted_direct = limits['hosted'] and data.get('autoVisualReread') is not True
-    if limits['hosted']:
-        segments = _hosted_segments(data, limits)
-        if _hosted_single_call_fits(segments, limits, harness, structured):
-            required = 2 if two_pass and min(data['maxCalls'], harness['maxCalls']) >= 2 else 1
-            return 'legacy', [segments], required, structured, harness, harness_hash, images, limits
-    if hosted_direct and structured is None:
-        batches, required = _hosted_blue_plan(data, limits, images)
-        return 'hosted-batches', batches, required, structured, harness, harness_hash, images, limits
-    chunks, required = _legacy_blue_chunks(data, limits, harness)
-    if required <= min(data['maxCalls'], harness['maxCalls']):
-        return 'legacy', chunks, required, structured, harness, harness_hash, images, limits
-    if hosted_direct:
-        batches, required = _hosted_evidence_budget_plan(data, limits, harness, images, structured)
-        return 'hosted-batches', batches, required, structured, harness, harness_hash, images, limits
-    raise ValueError(f'전체 추출 텍스트 검토와 근거 재독에는 {required}회 호출이 필요합니다. 현재 예산에서는 시작하지 않습니다.')
+    budget = min(data['maxCalls'], harness['maxCalls'])
+    mode = 'legacy'
+    if limits['hosted'] and _hosted_single_call_fits(_hosted_segments(data, limits), limits, harness, structured):
+        chunks, required = [data['segments']], 1
+    elif hosted_direct and structured is None:
+        mode = 'hosted-batches'
+        chunks, required = _hosted_blue_plan(data, limits, images)
+    else:
+        chunks, required = _legacy_blue_chunks(data, limits, harness)
+        if required > budget:
+            if not hosted_direct:
+                raise ValueError(f'전체 추출 텍스트 검토와 근거 재독에는 {required}회 호출이 필요합니다. 현재 예산에서는 시작하지 않습니다.')
+            mode = 'hosted-batches'
+            chunks, required = _hosted_evidence_budget_plan(data, limits, harness, images, structured)
+    if limits['hosted'] and two_pass and required < budget:
+        required += 1
+    return mode, chunks, required, structured, harness, harness_hash, images, limits
 
 
 def validate_request(data, *, two_pass=False):
@@ -756,7 +759,10 @@ def _invoke_blue_call(engine, prompt, schema, call_images, call_refs, cancelled,
         if len(prompt) > limits['blue_max_prompt']:
             raise ValueError('BLUE visual prompt limit')
         allow_occ = 'occurrence' in findings['items']['properties']
-        result = infer_visual(engine, prompt, visual_result_schema(limits, allow_occ), call_images)
+        visual = visual_result_schema(limits, allow_occ)
+        if 'refutations' in schema['properties']:
+            visual = strict_object({**visual['properties'], **schema['properties']})
+        result = infer_visual(engine, prompt, visual, call_images)
     elif call_images and findings:
         result = infer_visual(engine, prompt, schema, call_images)
     else:
@@ -817,12 +823,8 @@ def _run_single_chunk(data, structured, images, initial_refs, first, invoke, fin
                       verify=None):
     call_images, call_refs, auto_crops = _prepare_visual_call(data, structured, images, initial_refs, None, limits)
     response = invoke(first[0], schema, 'reviewing', call_images, call_refs)
-    def partition(reply):
-        return _final_partition(reply, data['segments'], None, data.get('allowOccurrenceTargeting') is True, limits)
-    parts = partition(response)
-    if verify:
-        parts = verify(response['status'], parts, partition)
-    accepted, rejected, unresolved = parts
+    parts = _final_partition(response, data['segments'], None, data.get('allowOccurrenceTargeting') is True, limits)
+    accepted, rejected, unresolved = verify(response['status'], parts) if verify else parts
     if call_images:
         visual_observations.extend(response.get('visualObservations') or [])
     model_status = response['status']
@@ -835,7 +837,7 @@ def _run_single_chunk(data, structured, images, initial_refs, first, invoke, fin
 
 
 def _run_multi_chunk(data, structured, images, initial_refs, first, chunks, policy, final, source, invoke, finish,
-                     progress, visual_observations, calls, required, limits, schema):
+                     progress, visual_observations, calls, required, limits, schema, verify):
     allow_occ = data.get('allowOccurrenceTargeting') is True
     notes, scan_status, done_chunks = _scan_chunks(first, source, invoke, hosted=limits['hosted'])
     if notes is None:
@@ -868,7 +870,7 @@ def _run_multi_chunk(data, structured, images, initial_refs, first, chunks, poli
     response = invoke(prompt, schema, 'finalizing', call_images, call_refs, [w['segmentId'] for w in windows])
     return _multi_finish(data, response, windows, notes, targets, truncated, limits, allow_occ,
                          chunks, structured, selected_items, auto_crops, call_images, finish,
-                         visual_observations)
+                         visual_observations, verify)
 
 
 def _selection_schema(limits):
@@ -881,9 +883,10 @@ def _selection_schema(limits):
 
 
 def _multi_finish(data, response, windows, notes, targets, truncated, limits, allow_occ, chunks,
-                  structured, selected_items, auto_crops, call_images, finish, visual_observations):
+                  structured, selected_items, auto_crops, call_images, finish, visual_observations, verify):
     delivered = _final_delivered(windows, notes)
-    accepted, rejected, unresolved = _final_partition(response, data['segments'], delivered, allow_occ, limits)
+    parts = _final_partition(response, data['segments'], delivered, allow_occ, limits)
+    accepted, rejected, unresolved = verify(response['status'], parts) if verify else parts
     if call_images:
         visual_observations.extend(response.get('visualObservations') or [])
     model_status = response['status']
@@ -919,22 +922,56 @@ def _hosted_blue_pair(data, text_index, batch, image_index, group, refs, policy,
     for item in bad + ambiguous:
         item['textBatch'] = text_index + 1
         item['imageBatch'] = image_index + 1
-    _add_unique_findings(part, accepted, seen_keys, seen_ids)
+    _add_unique_findings(part, accepted, seen_keys, seen_ids, (text_index, image_index))
     rejected.extend(bad); unresolved.extend(ambiguous)
     if group:
         _add_unique_observations(response.get('visualObservations') or [], visual_observations, seen_observations)
     return response.get('status')
 
 
-def _add_unique_findings(part, accepted, seen_keys, seen_ids):
+def _norm_ws(text):
+    return ' '.join(text.split())
+
+
+def _evidence_sig(item):
+    return sorted((e['segmentId'], _norm_ws(e['quote'])) for e in item.get('evidence', []))
+
+
+_ENTITIES = re.compile(r'\b(?:group|arm|cohort|model|table|fig(?:ure)?|appendix|fold|stage|phase|class|dataset|experiment)\s+[A-Za-z0-9]+|\b[A-Z]\b', re.I)
+
+
+def _same_claim(a, b):
+    if not a.get('findingType') or a['findingType'] != b.get('findingType') or _evidence_sig(a) != _evidence_sig(b):
+        return False
+    def labels(text):
+        return set(re.findall(r'\d+(?:\.\d+)?%?', text)), set(map(str.lower, _ENTITIES.findall(text)))
+    x, y = a['rationale'], b['rationale']
+    left, right = set(x.split()), set(y.split())
+    return labels(x) == labels(y) and len(left & right) >= 0.60 * len(left | right)
+
+
+def _add_unique_findings(part, accepted, seen_keys, seen_ids, batch_id):
+    def rank(f):
+        return f.get('verdictLabel') == '아님', len(f['rationale'])
     for finding in part:
-        key = (finding['segmentId'], finding['quote'], finding['rationale'])
-        if key in seen_keys:
+        key = finding['segmentId'], finding.get('occurrence', 0), _norm_ws(finding['quote'])
+        bucket = seen_keys.setdefault(key, {})
+        earlier = [i for i, batch in bucket.items() if batch != batch_id]
+        if any((accepted[i]['quote'], accepted[i]['rationale']) == (finding['quote'], finding['rationale']) for i in earlier):
             continue
-        if finding['id'] in seen_ids:
-            suffix = '-b%d' % len(seen_ids)
-            finding['id'] = finding['id'][:80 - len(suffix)] + suffix
-        seen_keys.add(key); seen_ids.add(finding['id'])
+        idx = next((i for i in earlier if _same_claim(finding, accepted[i])), None)
+        if idx is not None:
+            if rank(finding) > rank(accepted[idx]):
+                accepted[idx] = dict(finding, id=accepted[idx]['id'])
+                bucket[idx] = batch_id
+            continue
+        base, n = finding['id'], 0
+        while finding['id'] in seen_ids:
+            n += 1
+            suffix = f'-b{n}'
+            finding['id'] = base[:80 - len(suffix)] + suffix
+        bucket[len(accepted)] = batch_id
+        seen_ids.add(finding['id'])
         accepted.append(finding)
 
 
@@ -989,14 +1026,15 @@ def _hosted_remaining_batches(text_batches, image_groups, completed):
 
 def _hosted_blue_result(data, text_batches, image_groups, completed, accepted, rejected, unresolved,
                         statuses, limits, harness, harness_hash, usage_totals, provider_state, images,
-                        visual_observations, structured=None):
+                        visual_observations, total_calls, required_calls, structured=None):
     all_pairs_attempted = completed == len(text_batches) * len(image_groups)
     status, model_status, complete = _hosted_batch_outcome(
         statuses, accepted, rejected, unresolved, all_pairs_attempted)
     remaining = _hosted_remaining_batches(text_batches, image_groups, completed)
     provider = {'id': selection(harness)['provider'], 'models': sorted(provider_state['models']),
                 'requestId': provider_state['request_id']}
-    coverage = {'complete': complete, 'calls': completed, 'textBatches': len(text_batches),
+    coverage = {'complete': complete, 'calls': total_calls, 'requiredCalls': required_calls,
+                'textBatches': len(text_batches),
                 'imageBatches': len(image_groups), 'completedPairs': completed,
                 'batchStatuses': list(statuses),
                 'remainingBatches': remaining,
@@ -1030,7 +1068,7 @@ def _validate_hosted_batch_prompts(policy, final, batches, initial_refs, limits)
 
 
 def _run_hosted_blue(data, text_batches, images, initial_refs, policy, final, invoke, cancelled, limits,
-                     harness, harness_hash, usage_totals, provider_state, visual_observations, structured=None):
+                     harness, harness_hash, usage_totals, provider_state, visual_observations, structured=None, verify=None, counts=None):
     """Full-text provider-sized batches; partial coverage is explicit."""
     allow_occ = data.get('allowOccurrenceTargeting') is True
     schema = result_schema(limits, allow_occ)
@@ -1038,24 +1076,29 @@ def _run_hosted_blue(data, text_batches, images, initial_refs, policy, final, in
     ref_groups = image_batches(initial_refs, limits['images_per_batch'])
     data['_text_batches'] = text_batches
     total_pairs = len(text_batches) * len(image_groups)
-    budget = max(1, min(int(data['maxCalls']), int(harness['maxCalls']), total_pairs))
+    budget = min(data['maxCalls'], harness['maxCalls'])
+    pass1_budget = min(budget, total_pairs)
     accepted, rejected, unresolved, statuses = [], [], [], []
-    completed, seen_keys, seen_ids, seen_observations = 0, set(), set(), set()
+    completed, seen_keys, seen_ids, seen_observations = 0, {}, set(), set()
     for text_index, batch in enumerate(text_batches):
         for image_index, (group, refs) in enumerate(zip(image_groups, ref_groups)):
-            if completed >= budget:
+            if completed >= pass1_budget:
                 break
             statuses.append(_hosted_blue_pair(
                 data, text_index, batch, image_index, group, refs, policy, final, invoke, schema, limits,
                 allow_occ, accepted, rejected, unresolved, seen_keys, seen_ids, seen_observations,
                 visual_observations))
             completed += 1
-        if completed >= budget:
+        if completed >= pass1_budget:
             break
     data.pop('_text_batches', None)
+    if verify and completed == total_pairs:
+        accepted, rejected, unresolved = verify('ok' if all(s == 'ok' for s in statuses) else 'abstain',
+                                                (accepted, rejected, unresolved))
+    total_calls, required_calls = counts() if counts else (completed, total_pairs)
     return _hosted_blue_result(data, text_batches, image_groups, completed, accepted, rejected, unresolved,
                                statuses, limits, harness, harness_hash, usage_totals, provider_state, images,
-                               visual_observations, structured=structured)
+                               visual_observations, total_calls, required_calls, structured=structured)
 
 
 def _with_sensor_advisory(prompt, advisory, max_chars, visual_refs):
@@ -1094,7 +1137,7 @@ def _blue_backend_limits(limits, harness, cancelled, cli_socket):
 
 def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_factory=ClaudeBackend,
                hosted_factory=None, cli_socket=None, *, sensor_advisory=None, two_pass=False,
-               visual_images=None, visual_labels=()):
+               visual_images=None, visual_labels=(), verifier_selection=None):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass)
     verify_pass = {}
     sent = set()
@@ -1115,6 +1158,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
             provider_state['request_id'] = result['request_id']
         if isinstance(result.get('provider_model'), str):
             provider_state['models'].add(result['provider_model'])
+            if verify_pass.get('attempted'):
+                verify_pass['verifierModelObserved'] = result['provider_model']
     policy, external = _blue_policy(harness, structured)
     final = _blue_final_instruction(limits)
     if mode == 'hosted-batches':
@@ -1131,11 +1176,17 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         if cancelled.is_set():
             raise ReviewCancelled('BLUE 취소됨. 결과 폐기', usage_totals, provider_state['request_id'], provider_state['models'])
 
-    def invoke(prompt, call_schema, phase, call_images=(), call_refs=(), segment_ids=None):
+    def _build_verifier_engine():
+        target = {**harness, 'adapter': {'type': 'hosted', **verifier_selection}}
+        return backend({**data, 'harness': target, 'harnessCanonical': None}, 'blue', 1, backend_factory,
+                       claude_factory, limits=_blue_backend_limits(limits, target, cancelled, cli_socket),
+                       hosted_factory=hosted_factory, cli_socket=cli_socket)
+
+    def invoke(prompt, call_schema, phase, call_images=(), call_refs=(), segment_ids=None, engine_override=None):
         nonlocal calls, label_chars
         check_cancelled()
         if visual_images and limits['hosted'] and 'findings' in call_schema['properties']:
-            if mode == 'hosted-batches':
+            if mode == 'hosted-batches' and phase != 'verifying' and segment_ids is None:
                 segment_ids = [s['id'] for s in chunks[calls]]
             supplemental, suffix, indices = _supplement(visual_images, visual_labels, segment_ids, max_prompt - len(prompt))
             if supplemental:
@@ -1151,8 +1202,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         check_cancelled()
         calls += 1
         try:
-            return _invoke_blue_call(engine, prompt, call_schema, call_images, call_refs, cancelled, limits,
-                                     on_result=accumulate)
+            return _invoke_blue_call(engine_override or engine, prompt, call_schema, call_images, call_refs,
+                                     cancelled, limits, on_result=accumulate)
         except ReviewCancelled as error:
             accumulate(dict(usage=error.usage, request_id=error.request_id))
             provider_state['models'].update(error.models)
@@ -1160,11 +1211,26 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         finally:
             check_cancelled()
 
-    def verify(status, parts, partition):
+    def verify(status, parts):
         nonlocal required
         from hosted_runtime.blue_verifier import verify_findings
-        result = verify_findings(status, parts, partition, first[0], schema, invoke, required,
-                                 max_prompt - label_chars, verify_pass)
+        def partition(reply, delivered):
+            return _final_partition(reply, data['segments'], delivered, allow_occ, limits)
+        def verify_call(*args, **kwargs):
+            override = _build_verifier_engine() if verifier_selection else None
+            return invoke(*args, **kwargs, engine_override=override)
+        single = mode == 'legacy' and len(chunks) == 1
+        verify_pass.update(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
+        result = parts
+        if calls >= budget:
+            verify_pass['skippedReason'] = 'budget_1' if single else 'budget_exhausted'
+        elif status != 'ok' or not parts[0]:
+            verify_pass['skippedReason'] = 'pass1_empty' if status == 'ok' else 'pass1_non_ok'
+        else:
+            result = verify_findings(parts, partition, first[0] if single else None, schema, verify_call,
+                                     max_prompt - (label_chars if single else 0), verify_pass, segments=data['segments'],
+                                     policy=policy, final=final, cross_family=bool(verifier_selection),
+                                     requested=(verifier_selection or selection(harness))['model'])
         required = calls
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': 'finalizing'})
         return result
@@ -1194,16 +1260,17 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
             'harness': harness, 'harnessHash': harness_hash, 'model': model_label(harness), **record(harness),
             'coverage': coverage, 'isolation': ISOLATION}
     requested = two_pass and limits['hosted']
+    verifier = verify if requested else None
     if mode == 'hosted-batches':
         result = _run_hosted_blue(data, chunks, images, initial_refs, policy, final, invoke, cancelled, limits,
                                   harness, harness_hash, usage_totals, provider_state, visual_observations,
-                                  structured=structured)
+                                  structured=structured, verify=verifier, counts=lambda: (calls, required))
     elif len(chunks) == 1:
         result = _run_single_chunk(data, structured, images, initial_refs, first, invoke, finish, visual_observations,
-                                   limits, schema, verify if requested else None)
+                                   limits, schema, verifier)
     else:
         result = _run_multi_chunk(data, structured, images, initial_refs, first, chunks, policy, final, source, invoke,
-                                  finish, progress, visual_observations, lambda: calls, required, limits, schema)
+                                  finish, progress, visual_observations, lambda: calls, required, limits, schema, verifier)
     return _review_coverage(result, requested, verify_pass, visual_images if limits['hosted'] else None,
                             visual_labels, sent)
 
@@ -1212,9 +1279,10 @@ def _review_coverage(result, requested, verify_pass, visual_images, visual_label
     coverage = result['coverage']
     if requested:
         coverage['verifyPass'] = verify_pass or dict(attempted=False, applied=False, pass1Count=len(result['findings']),
-                                                     pass2Count=0, skippedReason='multi_chunk')
-        if verify_pass.get('attempted'):
-            coverage['reread']['meaning'] = '원문 전체 전달 후 같은 원문으로 2차 검증을 시도했습니다.'
+                                                     pass2Count=0, skippedReason=(
+                                                         'budget_exhausted' if 'completedPairs' in coverage else 'pass1_non_ok'))
+        if verify_pass.get('attempted') and isinstance(coverage.get('reread'), dict):
+            coverage['reread']['meaning'] = '1차 후보와 해당 원문으로 2차 검증을 시도했습니다.'
     if visual_images:
         coverage['visual'] = {'attached': len(sent), 'pages': sorted({visual_labels[i]['page'] for i in sent}),
                               'kinds': sorted({visual_labels[i]['kind'] for i in sent})}
