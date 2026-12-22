@@ -4,6 +4,7 @@ import hashlib
 import json
 import socket
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ import paper_blue_sensor as sensor
 import paper_evidence as pe
 import paper_evidence_http as http
 import paper_stat_audit as audit
+from retraction_watch_index import build_retraction_watch_db
 
 sha = lambda data: hashlib.sha256(data).hexdigest()
 FORBIDDEN_RED_KEYS = {"before", "after", "patch", "gold", "why_hard", "candidateRationales"}
@@ -480,6 +482,167 @@ def _chronology_transport(provider, path):
     if provider == "datacite":
         return 404, None, hashlib.sha256(b"not found").hexdigest()
     raise AssertionError((provider, path))
+
+
+class OracleIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(socket, "create_connection", side_effect=_no_network))
+        self.store = pe.EvidenceStore()
+        self.claim = "Cardiovascular mortality decreased by 20% after treatment [1]."
+        raw = _line_pdf((self.claim, _CITATION_LINE))
+        self.paper = self.store.prepare(raw, sha(raw))["paperId"]
+
+    def run_sensor(self, transport, **options):
+        return sensor.run_blue_sensor(self.paper, store=self.store, include_external_oracle=True,
+            oracle_only=True, include_registry_identifiers=False, bib_transport=transport, **options)
+
+    def test_snapshot_only_and_notice_guards(self):
+        def unavailable(*args):
+            raise TimeoutError()
+
+        hit = dict(matched=True, recordId="42", retractionDate=None, reason="error")
+        with patch.object(sensor, "lookup_retraction_watch", return_value=hit) as lookup:
+            report = self.run_sensor(unavailable, retraction_watch_db="snapshot", manuscript_date="2021")
+            self.assertEqual(lookup.call_args.kwargs["doi"], "10.1000/time1")
+        pack = report["oraclePack"]
+        self.assertEqual(pack["oracle"], dict(enabled=True, checkedRefs=1, partialTimeout=False,
+                                              mismatches=0, retracted=1, rwSnapshotHits=1))
+        self.assertEqual(pack["bibliographySummary"]["counts"]["retractedCount"], 1)
+        self.assertEqual(pack["retractedReferences"][0]["provider"], "retraction-watch")
+        self.assertEqual(report["signals"][0]["provider"], "retraction-watch")
+        for result, raw in [(None, "citation"), (dict(isRetractionNotice=True), "notice"), (hit, "RETRACTED work")]:
+            item = dict(rawText=raw, retractionDetails=dict(sources=[dict(provider="crossref")]))
+            with patch.object(sensor, "lookup_retraction_watch", return_value=result):
+                sensor._merge_rw_and_finalize_retractions([item], "snapshot", None, [])
+            if result is None:
+                self.assertEqual(item["retractionProvider"], "crossref")
+            else:
+                self.assertTrue(item["retractionAcknowledged"])
+                self.assertFalse(item["retracted"])
+                for key in ("retractionDetails", "retractionType", "retractionProvider"):
+                    self.assertIsNone(item[key])
+
+    def test_duplicate_references_to_one_snapshot_record_count_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            csv, db = Path(directory) / "sample.csv", Path(directory) / "sample.db"
+            csv.write_text("Record ID,Title,OriginalPaperDOI,OriginalPaperPubMedID,OriginalPaperDate,"
+                           "RetractionDOI,RetractionNature,RetractionDate,Reason\n"
+                           "42,Sample,10.1000/time1,,2019,10.1000/n,Retraction,2020,Error\n", encoding="utf-8")
+            build_retraction_watch_db(csv, db)
+            refs = [dict(index=i, rawText=_CITATION_LINE, doi="10.1000/time1") for i in (1, 2)]
+            with patch.object(sensor, "list_references", return_value={"references": refs}):
+                report = self.run_sensor(_chronology_transport, retraction_watch_db=db, oracle_deadline_seconds=30)
+        pack = report["oraclePack"]
+        self.assertEqual(pack["oracle"]["checkedRefs"], 1)
+        self.assertEqual(pack["oracle"]["retracted"], 1)
+        self.assertEqual(pack["bibliographySummary"]["counts"]["retractedCount"], 2)
+        self.assertEqual(pack["retractedReferences"][0]["retractionDetails"]["sources"][0]["recordId"], "42")
+
+    def test_mixed_notices_coalesce_before_manuscript_filtering(self):
+        eoc = dict(retractionType="expression_of_concern", provider="crossref", date="2020")
+        sources = [eoc, dict(source="relation.has-retraction", ids=["10.1234/Notice"]),
+                   dict(source="isRetracted", provider="europepmc"), dict(source="title_prefix")]
+        hit = dict(matched=True, retractionType="retraction", retractionDate="2023", retractionDoi="10.1234/NOTICE")
+        for keep in (True, False):
+            item = dict(index=1, provider="europepmc", retractionType="retraction",
+                        retractionDetails=dict(sources=sources if keep else sources[1:]))
+            hints = []
+            with patch.object(sensor, "lookup_retraction_watch", return_value=hit):
+                sensor._merge_rw_and_finalize_retractions([item], "snapshot", "2021", hints)
+            self.assertEqual(item["retracted"], keep)
+            self.assertEqual(item["retractionDetails"], {"sources": [eoc]} if keep else None)
+            self.assertEqual(item["retractionProvider"], "crossref" if keep else None)
+            self.assertEqual(item["retractionType"], "expression_of_concern" if keep else None)
+            self.assertEqual(len(hints), 1)
+            self.assertEqual(hints[0]["kind"], "retracted_after_manuscript")
+            self.assertEqual(hints[0]["family"], "D2")
+            self.assertEqual(hints[0]["retractionDate"], "2023")
+            self.assertIs(hints[0]["advisoryOnly"], True)
+
+    @staticmethod
+    def transport(provider, path):
+        status, data, _ = _chronology_transport(provider, path)
+        if provider == "crossref":
+            data["message"]["updated-by"] = [{"type": "retraction", "DOI": "10.1000/notice"}]
+        if provider == "europepmc":
+            data["resultList"]["result"][0].update(pmcid="PMC12345", abstractText="Mortality decreased by 20%.")
+        return status, data, _sha_json(data)
+
+    def test_headerless_grounding_and_crossref_provider_with_epmc_abstract(self):
+        with patch.object(sensor, "fetch_epmc_xml") as fetch, \
+                patch.object(sensor, "build_claim_groundings", wraps=sensor.build_claim_groundings) as build:
+            report = self.run_sensor(self.transport, manuscript_date="2021")
+            fetch.assert_not_called()
+            pages, parsed, verified = build.call_args.args
+        self.assertEqual(pages, [(0, self.claim)])
+        self.assertEqual(verified[1]["parsed"], parsed[0])
+        self.assertEqual(verified[1]["provider"], "europepmc")
+        self.assertEqual(verified[1]["retractionProvider"], "crossref")
+        signal = report["signals"][0]
+        self.assertEqual(signal["provider"], "crossref")
+        self.assertIn("by crossref", signal["detail"])
+        pack = report["oraclePack"]
+        self.assertEqual(pack["retractedReferences"][0]["provider"], "crossref")
+        self.assertEqual(pack["claimGroundings"][0]["evidenceScope"], "abstract_only")
+        self.assertNotIn("fullTextGrounded", pack["oracle"])
+
+    def test_xml_groundings_and_timeout_with_and_without_deadline(self):
+        def xml(path):
+            self.assertTrue(path.endswith("/PMC12345/fullTextXML"))
+            return 200, b"<article><sec><p>Mortality fell by 20%.</p></sec></article>", "hash"
+
+        def timeout(path):
+            raise TimeoutError()
+
+        for seconds in (None, 30):
+            for fetch in (xml, timeout):
+                report = self.run_sensor(self.transport, oracle_deadline_seconds=seconds, fulltext_transport=fetch)
+                pack = report["oraclePack"]
+                counts = dict(enabled=True, checkedRefs=1, mismatches=0, retracted=1,
+                              partialTimeout=fetch is timeout, claimGroundings=1)
+                if fetch is xml:
+                    counts["fullTextGrounded"] = 1
+                self.assertEqual(pack["oracle"], counts)
+                self.assertEqual(pack["bibliographySummary"]["checkedCount"], 1)
+                self.assertEqual(pack["retractedReferences"][0]["provider"], "crossref")
+        expired = self.run_sensor(self.transport, oracle_deadline_seconds=0)["oraclePack"]
+        self.assertIs(expired["oracle"]["partialTimeout"], True)
+        self.assertEqual(expired["claimGroundings"], [])
+
+    def test_epmc_search_and_xml_share_throttle(self):
+        for first, second in [("europepmc", "europepmc_xml"), ("europepmc_xml", "europepmc")]:
+            calls = []
+            def limited(*args):
+                calls.append(args)
+                return 429, None, ""
+            request = sensor._oracle_transport(limited, None, limited, float("inf"), None)
+            for provider in (first, second):
+                with self.assertRaisesRegex(ValueError, "api_status_429"):
+                    request(provider, "path")
+            self.assertEqual(len(calls), 1)
+
+    def test_datacite_doi_and_pmcid_binding(self):
+        doi = "10.1000/time1"
+        parsed = sensor.parse_reference_entry(dict(index=1, rawText=_CITATION_LINE, doi=doi))
+        attrs = dict(doi="10.1000/other", titles=[dict(title="Effects of aspirin on cardiovascular mortality")])
+        def transport(*args):
+            return 200, dict(data=dict(attributes=attrs)), "sha"
+        previous = dict(doi=doi.upper(), pmcid="PMC12345")
+        item = dict(parsed=parsed, status="doi_not_found_in_crossref", retrievedRecord=previous)
+        self.assertEqual(sensor._apply_datacite_fallback([item], transport), ([item], 0))
+        attrs["doi"] = doi.upper()
+        updated, count = sensor._apply_datacite_fallback([item], transport)
+        self.assertEqual(count, 1)
+        self.assertEqual(updated[0]["retrievedRecord"]["pmcid"], "PMC12345")
+        previous["doi"] = "10.1000/different"
+        updated, _ = sensor._apply_datacite_fallback([item], transport)
+        self.assertNotIn("pmcid", updated[0]["retrievedRecord"])
+
+    def test_chart_ledger_reaches_sensor_summary(self):
+        with patch.object(sensor, "audit_figure_forensics", return_value=dict(chartLedger="p1", vectorChartCount=3)):
+            report = sensor.run_blue_sensor(self.paper, store=self.store, include_figure_forensics=True)
+        self.assertEqual(report["figureForensics"]["chartLedger"], "p1")
+        self.assertEqual(report["figureForensics"]["vectorChartCount"], 3)
 
 
 class ArgumentOutlineSensorTests(unittest.TestCase):

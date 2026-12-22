@@ -29,13 +29,16 @@ from paper_evidence_text import (
     list_references,
 )
 from paper_argument_outline import audit_argument_outline
+from paper_claim_entailment import build_claim_groundings
+from retraction_watch_index import lookup_retraction_watch
 from paper_external_grounding import (
+    _RAW_RETRACTION_ACK_RE, _certainly_after, _try_partial_date, _clean_doi, _doi_matches, _with_epmc_pmcid,
     _fetch_api_json, _collect_chronology, _summarize_bib_results, _verify_one, _remaining,
     parallel_lookups,
     _compare_record,
     _is_chimera_mismatch,
     _parse_manuscript_date,
-    fetch_json,
+    fetch_json, fetch_epmc_xml,
     parse_reference_entry,
     plain,
     verify_bibliography,
@@ -619,7 +622,16 @@ def _scan_line_out_of_range(txt, idx, max_ref, seen_oor):
     return signals, out_of_range
 
 
-def _detect_citation_numbering(doc, page_limit, entries, ref_keys):
+def _body_lines(doc, idx, ref_keys):
+    blocks, width, _ = _extract_raw_blocks(doc[idx])
+    for block in _order_blocks(blocks, width):
+        for line in block["lines"]:
+            text = line["text"].strip()
+            if (idx, tuple(line["bbox"]), text) not in ref_keys:
+                yield text
+
+
+def _detect_citation_numbering(body_page_texts, entries):
     numbered = [e["index"] for e in entries if type(e["index"]) is int and 1 <= e["index"] <= 500]
     if not numbered:
         return [], []
@@ -636,15 +648,11 @@ def _detect_citation_numbering(doc, page_limit, entries, ref_keys):
             {"missingNumbers": missing[:20]},
         ))
     out_of_range, seen_oor = [], set()
-    for idx in range(page_limit):
-        raw_blocks, width, _h = _extract_raw_blocks(doc[idx])
-        for blk in _order_blocks(raw_blocks, width):
-            for ln in blk["lines"]:
-                txt = ln["text"].strip()
-                if (idx, tuple(ln["bbox"]), txt) not in ref_keys:
-                    line_sigs, line_oor = _scan_line_out_of_range(txt, idx, max_ref, seen_oor)
-                    signals.extend(line_sigs)
-                    out_of_range.extend(line_oor)
+    for idx, text in body_page_texts:
+        for txt in text.splitlines():
+            line_sigs, line_oor = _scan_line_out_of_range(txt, idx, max_ref, seen_oor)
+            signals.extend(line_sigs)
+            out_of_range.extend(line_oor)
     return signals, sorted(set(out_of_range))
 
 
@@ -844,7 +852,10 @@ def _apply_datacite_fallback(bib_results, bib_transport):
         at = datetime.now(timezone.utc).isoformat()
         if status == 200:
             dc_rec = _normalize_datacite_record(data, sha, at)
-            if dc_rec is not None:
+            if dc_rec is not None and _doi_matches(doi, dc_rec.get("doi")):
+                previous = item.get("retrievedRecord") or {}
+                if _doi_matches(doi, previous.get("doi")):
+                    dc_rec = _with_epmc_pmcid(dc_rec, [previous])
                 comp = _compare_record(item["parsed"], dc_rec)
                 if _is_chimera_mismatch(comp):
                     updated.append({**item, "status": "metadata_mismatch", "provider": "datacite",
@@ -862,6 +873,7 @@ def _apply_datacite_fallback(bib_results, bib_transport):
 
 
 def _retraction_bib_signal(item, page_idx):
+    provider = item.get("retractionProvider") or item.get("provider")
     rtype = item.get("retractionType") or "retraction"
     kind = "expression_of_concern_citation" if rtype == "expression_of_concern" else "retracted_citation"
     doi = (item.get("parsed") or {}).get("doi")
@@ -870,7 +882,7 @@ def _retraction_bib_signal(item, page_idx):
     sig = _signal(
         "D2", kind, "retracted-reference",
         page_idx, item.get("rawText", ""),
-        f"Cited work ({label}) is flagged as {rtype} by {item.get('provider')}",
+        f"Cited work ({label}) is flagged as {rtype} by {provider}",
         {"refIndex": item.get("index"), "doi": doi},
         {
             "retractionType": rtype,
@@ -882,7 +894,7 @@ def _retraction_bib_signal(item, page_idx):
         "index": item.get("index"),
         "doi": doi,
         "status": item.get("status"),
-        "provider": item.get("provider"),
+        "provider": provider,
         "retractionType": rtype,
         "retractionDetails": item.get("retractionDetails"),
         "retrievedTitle": rec.get("title", ""),
@@ -928,8 +940,7 @@ def _oracle_bib_signals(results, entries):
         page_idx = item.get("pageIndex", by_idx.get(item.get("index"), fallback_page))
         if item.get("retracted") is True:
             ret_sig, ret_entry = _retraction_bib_signal(item, page_idx)
-            if "pageIndex" in item:
-                ret_sig["provider"] = item["provider"]
+            ret_sig["provider"] = item.get("retractionProvider") or item.get("provider")
             signals.append(ret_sig)
             retracted_refs.append(ret_entry)
         if item.get("status") in ("metadata_mismatch", "doi_not_found_in_crossref"):
@@ -984,15 +995,25 @@ def _oracle_refs(paper_id, entries, store, limit):
     return sorted(refs, key=priority)[:limit]
 
 
-def _oracle_transport(bib, trial, deadline, cancelled):
+def _oracle_transport(bib, trial, fulltext, deadline, cancelled):
     limited = set()
+
+    def xml(path):
+        if fulltext is not None:
+            return fulltext(path)
+        if bib is not None:
+            return 404, None, ""
+        return fetch_epmc_xml(path, deadline=deadline, cancelled=cancelled)
 
     def request(provider, path):
         _remaining(deadline, cancelled)
-        if provider in limited:
+        key = "europepmc" if provider == "europepmc_xml" else provider
+        if key in limited:
             raise ValueError("api_status_429")
         try:
-            if provider == "clinicaltrials":
+            if provider == "europepmc_xml":
+                reply = xml(path)
+            elif provider == "clinicaltrials":
                 reply = trial(path) if trial else fetch_study_json(path, deadline=deadline, cancelled=cancelled)
             elif bib:
                 reply = bib(provider, path)
@@ -1002,10 +1023,10 @@ def _oracle_transport(bib, trial, deadline, cancelled):
                 reply = fetch_json(provider, path, deadline=deadline, cancelled=cancelled)
         except ValueError as error:
             if str(error) == "api_status_429":
-                limited.add(provider)
+                limited.add(key)
             raise
         if isinstance(reply, tuple) and len(reply) == 3 and reply[0] == 429:
-            limited.add(provider)
+            limited.add(key)
             raise ValueError("api_status_429")
         return reply
     return request
@@ -1032,19 +1053,120 @@ def _scheduled_oracle(refs, trials, transport, deadline, cancelled, manuscript_d
     return out, hints, records, len(completed) < len(jobs) and time.monotonic() >= deadline
 
 
-def _oracle_counts(results, signals, timed_out):
-    checked = set()
+def _rw_lookup(db, item):
+    parsed, record = item.get("parsed") or {}, item.get("retrievedRecord") or {}
+    return lookup_retraction_watch(db, doi=parsed.get("doi") or record.get("doi"),
+        pmid=parsed.get("pmid") or record.get("pmid"), title=record.get("title") or parsed.get("title"),
+        year=record.get("year") or parsed.get("year")) or {}
+
+
+def _retraction_sources(item, hit):
+    groups = item.get("retractionDetails") or []
+    for group in groups if isinstance(groups, list) else [groups]:
+        yield from group.get("sources") or []
+    if hit.get("matched"):
+        yield dict(source="retraction-watch", provider="retraction-watch", recordId=hit.get("recordId"),
+                   retractionDoi=hit.get("retractionDoi"), date=hit.get("retractionDate"),
+                   retractionType=hit.get("retractionType"), reason=hit.get("reason"))
+
+
+def _notice_key(source):
+    doi = source.get("retractionDoi") or source.get("doi") or (source.get("ids") or [""])[0]
+    return (_clean_doi(doi) or plain(doi)).casefold()
+
+
+def _coalesced_events(item, hit):
+    notices, others, markers = {}, [], []
+    generic = ("title_prefix", "isRetracted", "pubTypeList")
+    for source in _retraction_sources(item, hit):
+        key = _notice_key(source)
+        fallback = "retraction" if source.get("source") == "retraction-watch" else item.get("retractionType")
+        kind = source.get("retractionType") or fallback or "retraction"
+        parts = _try_partial_date(source.get("date"))
+        event = (kind, parts, source)
+        if key:
+            rank = (bool(parts), source.get("source") not in generic)
+            if key not in notices or rank > notices[key][0]:
+                notices[key] = (rank, event)
+        elif not parts and source.get("source") in generic:
+            markers.append(event)
+        else:
+            others.append(event)
+    events = [event for _, event in notices.values()] + others
+    dated = {kind for kind, parts, _ in events if parts}
+    return events + [event for event in markers if event[0] not in dated]
+
+
+def _acknowledged(item, hit):
+    return (hit.get("isRetractionNotice") or item.get("retractionAcknowledged")
+            or _RAW_RETRACTION_ACK_RE.search(item.get("rawText") or ""))
+
+
+def _merge_rw_and_finalize_retractions(results, db, manuscript_date, hints):
+    manuscript = _parse_manuscript_date(manuscript_date) if manuscript_date else None
+    hits = 0
     for item in results:
-        if item.get("retrievedRecord") or any(r["status"] in ("ok", "not_found") for r in item["requests"]):
-            key = item["parsed"]["doi"] or re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s*", "", item["rawText"])
-            checked.add(key.casefold())
-    return {"enabled": True, "checkedRefs": len(checked), "partialTimeout": timed_out,
+        hit = _rw_lookup(db, item) if db is not None else {}
+        if hit.get("matched"):
+            hits += 1
+            item["rwChecked"] = True
+        active, providers = [], {}
+        if _acknowledged(item, hit):
+            item["retractionAcknowledged"] = True
+        else:
+            for kind, parts, source in _coalesced_events(item, hit):
+                provider = source.get("provider") or item.get("provider")
+                if manuscript and parts and _certainly_after(parts, manuscript):
+                    hints.append(dict(family="D2", kind="retracted_after_manuscript", advisoryOnly=True,
+                                      refIndex=item.get("index"), manuscriptDate=manuscript_date, provider=provider,
+                                      retractionDate=source["date"], retractionType=kind))
+                else:
+                    active.append(source)
+                    providers.setdefault(kind, provider)
+        rtype = "retraction" if "retraction" in providers else next(iter(providers), None)
+        item.update(retracted=bool(active), retractionType=rtype, retractionProvider=providers.get(rtype),
+                    retractionDetails={"sources": active} if active else None)
+    return hits
+
+
+def _oracle_counts(results, signals, timed_out, *, rw_hits=0, groundings=()):
+    checked, retracted = set(), set()
+    for item in results:
+        if (item.get("rwChecked") or item.get("retrievedRecord")
+                or any(r["status"] in ("ok", "not_found") for r in item.get("requests", []))):
+            doi = (item.get("parsed") or {}).get("doi")
+            key = (doi or re.sub(r"^\s*(?:\[\d+\]|\d+\.)\s*", "", item["rawText"])).casefold()
+            checked.add(key)
+            if item.get("retractionType") == "retraction":
+                retracted.add(key)
+    extras = dict(rwSnapshotHits=rw_hits, claimGroundings=len(groundings),
+                  fullTextGrounded=sum(g.get("evidenceScope") == "oa_fulltext" for g in groundings))
+    return {**{k: v for k, v in extras.items() if type(v) is int and v > 0},
+            "enabled": True, "checkedRefs": len(checked), "partialTimeout": timed_out,
             "mismatches": sum(s["kind"] == "doi_metadata_mismatch" for s in signals),
-            "retracted": sum(s["kind"] == "retracted_citation" for s in signals)}
+            "retracted": len(retracted)}
+
+
+def _oracle_groundings(pages, results, deadline, cancelled, transport):
+    verified = {item["index"]: item for item in results}
+    parsed = [item["parsed"] for item in results if item.get("parsed")]
+    return build_claim_groundings(pages, parsed, verified, deadline=deadline, cancelled=cancelled, xml_transport=transport)
+
+
+def _bibliography_summary(bib_out, dc_count, retracted_refs):
+    counts = dict(bib_out.get("summary") or {})
+    if dc_count:
+        counts["verifiedByDatacite"] = dc_count
+        counts["doiNotFoundInCrossref"] = max(0, counts.get("doiNotFoundInCrossref", 0) - dc_count)
+        counts.setdefault("verifiedMatch", 0)
+    if retracted_refs or "retractedCount" in counts:
+        counts["retractedCount"] = len(retracted_refs)
+    return counts
 
 
 def _run_external_oracle(
     paper_id, entries, page_texts, store, bib_transport, trial_transport,
+    *, body_page_texts, fulltext_transport, retraction_watch_db,
     extracted_identifiers=None, identifier_transport=None, manuscript_date=None,
     max_oracle_refs=MAX_ORACLE_REFS, oracle_deadline_seconds=None, include_registry_identifiers=True, cancelled=None,
 ):
@@ -1052,37 +1174,38 @@ def _run_external_oracle(
     refs = _oracle_refs(paper_id, entries, store, max_oracle_refs)
     full_text = "\n\n".join(txt for _p, txt in page_texts)
     trials = extract_trial_ids(full_text)
+    end = deadline if deadline is not None else float("inf")
+    transport = _oracle_transport(bib_transport, trial_transport, fulltext_transport, end, cancelled)
     if deadline is not None or cancelled is not None:
-        end = deadline if deadline is not None else float("inf")
-        transport = _oracle_transport(bib_transport, trial_transport, end, cancelled)
-        bib_out, citation_hints, records, timed_out = _scheduled_oracle(
+        bib_out, citation_hints, records, bib_timed_out = _scheduled_oracle(
             refs, trials, transport, end, cancelled, manuscript_date)
         updated_results, dc_count = bib_out["results"], 0
     else:
-        bib_out, citation_hints = _verified_bibliography(refs, bib_transport, manuscript_date, max_oracle_refs)
-        updated_results, dc_count = _apply_datacite_fallback(bib_out.get("results", []), bib_transport)
-        records = [_trial_record(nct, trial_transport) for nct in trials]
-    bib_summary = dict(bib_out.get("summary") or {})
-    if dc_count:
-        bib_summary["verifiedByDatacite"] = dc_count
-        bib_summary["doiNotFoundInCrossref"] = max(0, bib_summary.get("doiNotFoundInCrossref", 0) - dc_count)
-        bib_summary["verifiedMatch"] = bib_summary.get("verifiedMatch", 0)
+        bib_timed_out = False
+        bib_out, citation_hints = _verified_bibliography(refs, transport, manuscript_date, max_oracle_refs)
+        updated_results, dc_count = _apply_datacite_fallback(bib_out.get("results", []), transport)
+        records = [_trial_record(nct, lambda path: transport("clinicaltrials", path)) for nct in trials]
+    rw_hits = _merge_rw_and_finalize_retractions(updated_results, retraction_watch_db, manuscript_date, citation_hints)
     bib_signals, mismatched, retracted_refs = _oracle_bib_signals(updated_results, entries)
+    bib_summary = _bibliography_summary(bib_out, dc_count, retracted_refs)
+    groundings, xml_timed_out = _oracle_groundings(body_page_texts, updated_results, deadline, cancelled, transport)
+    counts = _oracle_counts(updated_results, bib_signals, bib_timed_out or xml_timed_out,
+                            rw_hits=rw_hits, groundings=groundings)
     trial_signals, registry_comparisons = _oracle_trial_checks(full_text, records, deadline is not None)
     id_res = (verify_identifiers_online(extracted_identifiers or {}, transport=identifier_transport)
               if include_registry_identifiers else {})
     id_signals = id_res.get("signals", [])
     oracle_pack = {
         "tier": "P2",
+        "claimGroundings": groundings, "oracle": counts,
         "bibliographySummary": {"status": bib_out.get("status"), "checkedCount": bib_out.get("checkedCount", 0), "counts": bib_summary},
         "mismatchedReferences": mismatched[:max_oracle_refs],
         "retractedReferences": retracted_refs[:max_oracle_refs],
         "registryComparisons": registry_comparisons,
         "identifierChecks": {k: v for k, v in id_res.items() if k != "signals"},
     }
-    if deadline is not None:
-        oracle_pack["oracle"] = _oracle_counts(updated_results, bib_signals, timed_out)
-        oracle_pack["bibliographySummary"]["checkedCount"] = oracle_pack["oracle"]["checkedRefs"]
+    if deadline is not None or counts["checkedRefs"] > bib_out.get("checkedCount", 0):
+        oracle_pack["bibliographySummary"]["checkedCount"] = counts["checkedRefs"]
     _assert_no_red_keys(oracle_pack)
     return bib_signals + id_signals + trial_signals, oracle_pack, citation_hints
 
@@ -1114,6 +1237,8 @@ def _figure_forensics(paper_id, actual_hash, max_signals, store):
         "enabled": True,
         "signalCount": result.get("signalCount", 0),
         "figureCount": result.get("figureCount", 0),
+        "chartLedger": result.get("chartLedger", ""),
+        "vectorChartCount": result.get("vectorChartCount", 0),
     }
     return signals, summary
 
@@ -1340,12 +1465,12 @@ def _attach_named(result, key, summary):
         result[key] = summary
 
 
-def _offline_checks(doc, page_limit, entries, ref_keys, page_texts):
+def _offline_checks(doc, page_limit, entries, body_page_texts, page_texts):
     link_sigs, entry_targets, uri_summary = _scan_page_links(doc, page_limit, entries)
     shared_sigs, shared_count = _detect_shared_targets(entries, entry_targets)
     uri_summary["sharedTargetCount"] = shared_count
     dup_sigs, dup_count = _detect_duplicate_entries(entries)
-    cite_sigs, out_of_range = _detect_citation_numbering(doc, page_limit, entries, ref_keys)
+    cite_sigs, out_of_range = _detect_citation_numbering(body_page_texts, entries)
     mal_sigs = _detect_malformed_dois(entries, uri_summary["links"])
     acro_sigs, acro_summary = _scan_acroform_widgets(doc, page_limit)
     audit = audit_identifiers_offline(page_texts)
@@ -1368,6 +1493,8 @@ def run_blue_sensor(
     store=None,
     bib_transport=None,
     trial_transport=None,
+    fulltext_transport=None,
+    retraction_watch_db=None,
     identifier_transport=None,
     manuscript_date=None,
     include_figure_forensics=False,
@@ -1399,15 +1526,18 @@ def run_blue_sensor(
         page_limit = min(doc.page_count, MAX_AUDIT_PAGES)
         page_texts = [(idx, doc[idx].get_text("text") or "") for idx in range(page_limit)]
         entries, ref_keys, bib_status = _extract_bib_entries(doc, page_limit)
+        body_page_texts = ([(idx, "\n".join(_body_lines(doc, idx, ref_keys))) for idx, _ in page_texts]
+                           if ref_keys else page_texts)
         if oracle_only:
             offline, uri_summary, acro_summary, extracted_identifiers, dup_count, out_of_range = [], {}, {}, {}, 0, 0
         else:
             offline, uri_summary, acro_summary, extracted_identifiers, dup_count, out_of_range = _offline_checks(
-                doc, page_limit, entries, ref_keys, page_texts)
+                doc, page_limit, entries, body_page_texts, page_texts)
     d1_sigs = [] if oracle_only else _collect_d1_signals(paper_id, actual_hash, max_signals, store)
     oracle_sigs, oracle_pack, citation_hints = (
         _run_external_oracle(
             paper_id, entries, page_texts, store, bib_transport, trial_transport,
+            body_page_texts=body_page_texts, fulltext_transport=fulltext_transport, retraction_watch_db=retraction_watch_db,
             extracted_identifiers=extracted_identifiers, identifier_transport=identifier_transport,
             manuscript_date=manuscript_date, max_oracle_refs=max_oracle_refs,
             oracle_deadline_seconds=oracle_deadline_seconds, include_registry_identifiers=include_registry_identifiers,

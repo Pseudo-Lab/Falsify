@@ -54,7 +54,7 @@ class HostedVisualCrops(unittest.TestCase):
                          [(i, 'equation_page') for i in (9, 8, 7)] + [(10, 'table')])
         self.assertEqual(len(set(images)), 8)
         self.assertTrue(all(p.startswith(b'\x89PNG') and len(p) <= 524288 for p in images))
-        self.assertEqual([c.kwargs['dpi'] for c in render.call_args_list], [144]*4 + [120]*3 + [144])
+        self.assertEqual([c.kwargs['dpi'] for c in render.call_args_list], [216]*4 + [120]*3 + [216])
         self.assertTrue(all(c.kwargs['cancelled'] is event for c in render.call_args_list))
         _, labels = select(store, paper, [])
         self.assertEqual([l['page'] for l in labels], [1, 2, 3, 4, 10, 5])
@@ -88,9 +88,10 @@ class HostedVisualCrops(unittest.TestCase):
     def test_region_failure_binding_and_cancellation(self):
         store, paper, segments = self.prepare(sample_pdf())
         table = store.list_items(paper, kind='table')['items'][0]
-        png = store.render_region(paper, 0, bbox=table['bbox'])
+        png = store.render_region(paper, 0, bbox=table['bbox'], dpi=216)
         with patch.object(store, 'render_region', side_effect=[RuntimeError('render'), png]):
-            self.assertEqual(select(store, paper, segments)[1], [{'page': 1, 'kind': 'table'}])
+            self.assertEqual(select(store, paper, segments)[1], [
+                {'page': 1, 'kind': 'table', 'caption': 'Table 1. Merged', 'highDpi': True}])
         with patch.object(store, 'render_region', return_value={**png, 'fileHash': 'wrong'}):
             with self.assertRaisesRegex(ValueError, 'paper_evidence_hash_mismatch'):
                 select(store, paper, segments)
@@ -150,7 +151,9 @@ class HostedVisionJobs(BaseRuntimeTest):
         kwargs = self.blue.call_args.kwargs
         self.assertEqual(set(kwargs), {'two_pass', 'visual_images', 'visual_labels'})
         self.assertIs(kwargs['two_pass'], True)
-        self.assertEqual(kwargs['visual_labels'], [{'page': 1, 'kind': k} for k in ('figure', 'table')])
+        self.assertEqual(kwargs['visual_labels'], [
+            {'page': 1, 'kind': 'figure', 'caption': 'Figure 1. Mark', 'highDpi': True},
+            {'page': 1, 'kind': 'table', 'caption': 'Table 1. Merged', 'highDpi': True}])
         self.assertEqual(len(kwargs['visual_images']), 2)
         self.assertEqual(result['coverage'], {'calls': 1, 'visual': {'requested': True, **sent}})
 

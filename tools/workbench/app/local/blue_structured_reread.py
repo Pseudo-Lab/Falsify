@@ -289,27 +289,37 @@ def _crop_ref_metadata(png, sha256, out_page, clip, width, height):
     return png, {'sha256': sha256, 'page': out_page + 1, 'bbox': box_wh}
 
 
-def _validated_crop(store, paper_id, file_hash, item):
+def _validated_crop(store, paper_id, file_hash, item, *, dpis=_CROP_DPIS):
+    crop = _validated_crop_with_dpi(store, paper_id, file_hash, item, dpis=dpis)
+    return crop[:2] if crop else None
+
+
+def _validated_crop_with_dpi(store, paper_id, file_hash, item, *, dpis=_CROP_DPIS):
+    from red_service import ReviewCancelled
+
     target = _item_render_target(item)
     if target is None:
         return None
     page_idx, raw_bbox = target
-    for dpi in _CROP_DPIS:
+    for dpi in dpis:
         try:
             rendered = store.render_region(paper_id, page_idx, bbox=raw_bbox, dpi=dpi)
+        except ReviewCancelled:
+            raise
         except ValueError as err:
             if str(err) == 'paper_evidence_hash_mismatch':
                 raise
+            if str(err) == 'pixels':
+                continue
             return None
         decoded = _decode_rendered_crop(rendered, paper_id, file_hash, page_idx, raw_bbox)
         if decoded is None:
             return None
-        png, sha256, out_page, clip, width, height = decoded
-        if len(png) > MAX_PNG_BYTES:
+        if len(decoded[0]) > MAX_PNG_BYTES:
             continue
-        built = _crop_ref_metadata(png, sha256, out_page, clip, width, height)
+        built = _crop_ref_metadata(*decoded)
         if built is not None:
-            return built
+            return (*built, dpi)
     return None
 
 

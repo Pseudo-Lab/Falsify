@@ -534,10 +534,14 @@
     const summary = { schema: cleanStr(value.schema), tier: cleanStr(value.tier), signalCount: value.signalCount,
       byFamily, truncated: value.truncated === true };
     const oracle = value.oracle;
+    const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
+    if(count(value.vectorCharts)) summary.vectorCharts = value.vectorCharts;
     if(oracle?.enabled === true){
-      const count = n => Number.isSafeInteger(n) && n > 0 ? n : 0;
       summary.oracle = { enabled: true, checkedRefs: count(oracle.checkedRefs), mismatches: count(oracle.mismatches),
         retracted: count(oracle.retracted), partialTimeout: oracle.partialTimeout === true };
+      for(const key of ['rwSnapshotHits', 'claimGroundings', 'fullTextGrounded']){
+        if(count(oracle[key])) summary.oracle[key] = oracle[key];
+      }
     }
     return summary;
   }
@@ -2858,19 +2862,26 @@
       head.append(createEl(d.doc, 'span', { className: 'w8-blue-trust-tag ' + (warn ? 'is-warn' : 'is-ok'),
         textContent: warn ? '인용 미검증' : '원문 일치' }));
     }
+    function countLabels(fields){
+      return fields.filter(([, n]) => Number.isSafeInteger(n) && n > 0)
+        .map(([label, n]) => label + ' ' + n).join(' · ');
+    }
     function buildSensorSummaryCard(runs){
       const run = runs.find(r => r.id === st.filterRunId) || runs.at(-1);
       const summary = run?.sensorSummary;
       const oracle = summary?.oracle;
-      if(!summary?.signalCount && !oracle?.enabled) return null;
+      if(!summary?.signalCount && !oracle?.enabled && !summary?.vectorCharts) return null;
+      const counts = countLabels([['벡터 차트', summary.vectorCharts], ['Retraction Watch', oracle?.rwSnapshotHits],
+        ['인용 근거', oracle?.claimGroundings], ['원문 근거', oracle?.fullTextGrounded]]);
       const breakdown = Object.entries(summary.byFamily).map(([key, n]) => key + ' ' + n + '건').join(' · ');
       const lookup = oracle?.enabled ? '외부 조회 ' + oracle.checkedRefs + '편 · 불일치 ' + oracle.mismatches
         + '건 · 철회 ' + oracle.retracted + '건 · ' + (oracle.partialTimeout ? '일부 시간 초과' : '시간 초과 없음') : '';
       const card = createEl(d.doc, 'details', { className: 'red-help w8-blue-sensor-box' },
         createEl(d.doc, 'summary', { textContent: 'Layer-0 자동 점검 (신호 ' + summary.signalCount + '건)' }),
         lookup ? createEl(d.doc, 'p', { textContent: lookup }) : null,
+        counts ? createEl(d.doc, 'p', { textContent: counts }) : null,
         breakdown ? createEl(d.doc, 'p', { textContent: breakdown }) : null);
-      card.open = Boolean(lookup);
+      card.open = Boolean(lookup || counts);
       return card;
     }
     function buildFindingCard(run, runNumber, f, findingIndex, segments, agreement){
@@ -3246,11 +3257,15 @@
       return '팀업 ' + (team.applied ? '적용' : '미적용') + (team.heterogeneous ? ' (이종 모델)' : '')
         + (failed ? ' · 역할 실패 ' + failed + '건' : '');
     }
+    function visualLabel(visual){
+      const detail = countLabels([['고해상도', visual.highDpi], ['패널', visual.panelCrops]]);
+      return '이미지 ' + visual.attached + '장 함께 검토' + (detail ? ' (' + detail + ')' : '');
+    }
     function resultMeta(run, allRuns){
       const parts = [];
       const { verifyPass, visual, teamUp, codeVerify } = run.coverage || {};
       if(verifyPass) parts.push(verifyPassLabel(verifyPass, run.findings.length));
-      if(visual?.attached > 0) parts.push('이미지 ' + visual.attached + '장 함께 검토');
+      if(visual?.attached > 0) parts.push(visualLabel(visual));
       else if(visual?.skippedReason === 'provider_text_only' || (run.sourceKind === 'hosted' && isLocalGeminiModel(run.model, st.capabilities))) parts.push('텍스트 전용 모델');
       if(teamUp) parts.push(teamLabel(teamUp));
       if(codeVerify) parts.push('수치 검증 · 확인 ' + (codeVerify.confirmed ?? 0) + ' · 일치 ' + (codeVerify.consistent ?? 0) + ' · 오류 ' + (codeVerify.errors ?? 0));

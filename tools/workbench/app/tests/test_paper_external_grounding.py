@@ -618,5 +618,100 @@ class SecurityBoundaryTests(unittest.TestCase):
             peg.fetch_json('evil.example.com', '/works')
 
 
+class ProviderEvidenceTests(unittest.TestCase):
+    title = 'Effects of aspirin on cardiovascular mortality'
+    ref = '[1] Smith J. Effects of aspirin on cardiovascular mortality. Lancet. 2021.'
+    doi = '10.1000/test'
+
+    def setUp(self):
+        self.paths = []
+        self.cr = {'DOI': self.doi, 'title': [self.title], 'author': [{'family': 'Smith'}],
+                   'published': {'date-parts': [[2021]]}}
+        self.epmc = {'doi': self.doi.upper(), 'title': self.title, 'authorString': 'Smith J',
+                     'pubYear': '2021', 'pmcid': 'pmc123456'}
+        self.rows = [self.epmc]
+
+    def transport(self, provider, path):
+        self.paths.append(path)
+        if provider == 'crossref':
+            message = {'items': [self.cr]} if path.startswith('/works?') else self.cr
+            return 200, {'message': message}, 'sha'
+        if provider == 'europepmc':
+            return 200, {'resultList': {'result': self.rows}}, 'sha'
+        return 200, {'results': []}, 'sha'
+
+    def lookup(self, with_doi=True):
+        ref = self.ref + (' doi:' + self.doi if with_doi else '')
+        return peg.verify_bibliography([ref], transport=self.transport)['results'][0]
+
+    def test_missing_record_and_existing_pmcid_are_unchanged(self):
+        self.assertIsNone(peg._with_epmc_pmcid(None, [self.epmc]))
+        record = {'pmcid': 'PMC77777'}
+        self.assertIs(peg._with_epmc_pmcid(record, [self.epmc]), record)
+
+    def test_crossref_preserves_matching_pmcid(self):
+        self.rows.insert(0, dict(self.epmc, doi='10.1000/other', pmcid='PMC99999', abstractText='Other abstract'))
+        for with_doi in (True, False):
+            if not with_doi:
+                self.rows.pop(0)
+            result = self.lookup(with_doi)
+            self.assertEqual(result['provider'], 'crossref')
+            self.assertEqual(result['retrievedRecord']['pmcid'], 'PMC123456')
+
+    def test_wrong_doi_never_supplies_record_or_pmcid(self):
+        self.epmc.update(doi='10.1000/other', abstractText='Wrong', isRetracted='Y')
+        result = self.lookup()
+        self.assertNotIn('pmcid', result['retrievedRecord'])
+        self.assertFalse(result['retracted'])
+        self.cr['DOI'] = '10.1000/wrong'
+        result = self.lookup()
+        self.assertIsNone(result['retrievedRecord'])
+        self.assertNotEqual(result['status'], 'verified_match')
+
+    def test_missing_doi_requires_metadata_and_exact_doi_wins(self):
+        self.rows.insert(0, dict(self.epmc, doi='', pmcid='PMC88888'))
+        self.assertEqual(self.lookup()['retrievedRecord']['pmcid'], 'PMC123456')
+        self.rows.pop()
+        self.assertEqual(self.lookup()['retrievedRecord']['pmcid'], 'PMC88888')
+        self.rows[0]['title'] = 'A different article'
+        self.assertNotIn('pmcid', self.lookup()['retrievedRecord'])
+
+    def test_metadata_keeps_agreeing_retractions_and_dates(self):
+        self.epmc['abstractText'] = 'Aspirin reduced mortality.'
+        self.cr['updated-by'] = [{'type': 'retraction', 'updated': {'date-parts': [parts]}}
+                                 for parts in ([2022, 3, 5], [2022, 3], [2022])]
+        result = self.lookup(False)
+        self.assertTrue(any('updated-by' in p for p in self.paths))
+        self.assertEqual(result['status'], 'verified_by_metadata')
+        self.assertEqual(result['provider'], 'europepmc')
+        self.assertTrue(result['retracted'])
+        details = result['retractionDetails'][0]['sources']
+        self.assertEqual([d['date'] for d in details], ['2022-03-05', '2022-03', '2022'])
+        self.assertTrue(all(d['retractionType'] == 'retraction' and d['provider'] == 'crossref' for d in details))
+        self.cr['DOI'] = '10.1000/unrelated'
+        self.assertFalse(self.lookup(False)['retracted'])
+
+    def test_epmc_comment_dates_and_source_tags(self):
+        self.epmc['commentCorrectionList'] = {'commentCorrection': [
+            {'type': 'Retraction in', 'note': 'Notice (2023).'},
+            {'type': 'Expression of concern', 'reference': '2024 journal'},
+            {'type': 'Retraction of', 'pubYear': 2025},
+            {'type': 'Correction', 'pubYear': 2020},
+        ]}
+        details = self.lookup()['retractionDetails'][0]['sources']
+        self.assertEqual([d['date'] for d in details], ['2023', '2024', '2025'])
+        self.assertEqual(details[1]['retractionType'], 'expression_of_concern')
+        self.assertTrue(all(d['provider'] == 'europepmc' for d in details))
+
+    def test_xml_path_and_host(self):
+        path = '/europepmc/webservices/rest/PMC12345/fullTextXML'
+        with patch.object(peg, '_fetch_api_raw', return_value=(200, b'xml', 'sha')) as fetch:
+            self.assertEqual(peg.fetch_epmc_xml(path), (200, b'xml', 'sha'))
+            for invalid in (path + '?x=1', path.replace('12345', '12'), path + '\n', '/other'):
+                with self.assertRaisesRegex(ValueError, 'invalid_api_path'):
+                    peg.fetch_epmc_xml(invalid)
+            fetch.assert_called_once_with('www.ebi.ac.uk', path, None, None, accept='application/xml', user_agent=peg.USER_AGENT)
+
+
 if __name__ == '__main__':
     unittest.main()

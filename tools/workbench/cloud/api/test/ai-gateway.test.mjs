@@ -3476,6 +3476,20 @@ test('public archive paginates and projects only public fields at every level', 
   });
 });
 
+test('archive keeps only positive safe integer visual and oracle counts', async () => {
+  const counts = { visualHighDpi: 1, visualPanels: 2, vectorCharts: 3, oracleRwHits: 4,
+    oracleClaimGroundings: 5, oracleFullText: 6 };
+  const invalid = [0, -1, 1.5, '2', true, Number.MAX_SAFE_INTEGER + 1].map(value => ({
+    observed: Object.fromEntries(Object.keys(counts).map(key => [key, value])),
+  }));
+  const archive = { items: [{ observed: counts }, ...invalid], nextBefore: null };
+  await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_ARCHIVE: JSON.stringify(archive) }, async (_mf, call) => {
+    const response = await call('GET', '/v1/ai/archive');
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.items.map(item => item.observed), [counts, ...invalid.map(() => ({}))]);
+  });
+});
+
 test('archive checks method, hosting, limit and timestamp plus v4 UUID cursor before proxying', async () => {
   const path = '/v1/ai/archive';
   await withApp({ AI_HOSTING_ENABLED: 'true' }, async (mf, call) => {

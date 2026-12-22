@@ -7,12 +7,14 @@ from .evidence import EvidenceError, _extraction_code
 
 
 def run_hosted_blue_sensor(store, paper_id, file_hash, *, include_external_oracle=False, oracle_only=False,
-                           cancelled=None):
+                           cancelled=None, retraction_watch_db=None):
     try:
         import paper_blue_sensor
         offline = not oracle_only
         options = dict(max_oracle_refs=50, oracle_deadline_seconds=35.0, include_registry_identifiers=False,
                        cancelled=cancelled) if include_external_oracle else {}
+        if retraction_watch_db is not None:
+            options["retraction_watch_db"] = retraction_watch_db
         return paper_blue_sensor.run_blue_sensor(
             paper_id, file_hash=file_hash, store=store, include_external_oracle=include_external_oracle,
             oracle_only=oracle_only, signal_priority=_priority, **options,
@@ -33,6 +35,9 @@ def summarize_sensor(report):
     oracle = (report.get("oraclePack") or {}).get("oracle")
     if oracle:
         summary["oracle"] = oracle
+    charts = int((report.get("figureForensics") or {}).get("vectorChartCount") or 0)
+    if charts > 0:
+        summary["vectorCharts"] = charts
     return summary
 
 
@@ -72,7 +77,7 @@ def _advisory_line(signal):
 
 def _ledger_line(ledger, budget, label="SECTION_LEDGER"):
     line = ""
-    for entry in ledger.split(" | "):
+    for entry in (ledger or "").split(" | "):
         candidate = (line + " | " if line else f"\n[{label}] ") + entry
         if entry and len(candidate) <= budget:
             line = candidate
@@ -155,8 +160,10 @@ def _format_advisory(report, max_chars, role):
     if len(advisory) > max_chars:
         return ""
     oracles, remaining = _scoped_signals(report, role)
+    oracle_pack = report.get("oraclePack") or {}
+    fig_pack = report.get("figureForensics") or {}
     if role in (None, "visual_citation"):
-        advisory += _oracle_lines(oracles, report.get("oraclePack"), max_chars - len(advisory))
+        advisory += _oracle_lines(oracles, oracle_pack, max_chars - len(advisory))
     ledger = report.get("internalConsistency", {}).get("sectionLedger", "")
     advisory += _ledger_line(ledger, max_chars - len(advisory))
     if role != "visual_citation":
@@ -167,6 +174,13 @@ def _format_advisory(report, max_chars, role):
     if role in (None, "method_logic"):
         claims = report.get("argumentOutline", {}).get("claimLedger", "")
         advisory += _ledger_line(claims, max_chars - len(advisory), "CLAIM_LEDGER")
+    if role in (None, "numeric_math", "visual_citation"):
+        advisory += _ledger_line(fig_pack.get("chartLedger", ""), max_chars - len(advisory), "CHART_LEDGER")
+    if role in (None, "visual_citation") and oracle_pack.get("claimGroundings"):
+        from paper_claim_entailment import format_claim_grounding_advisory
+        grounding = format_claim_grounding_advisory(oracle_pack["claimGroundings"], max_chars - len(advisory) - 1)
+        if grounding:
+            advisory += "\n" + grounding
     return advisory
 
 

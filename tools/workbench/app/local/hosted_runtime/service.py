@@ -914,6 +914,8 @@ class RuntimeService:
             if request.external_oracle:
                 options.update(include_external_oracle=True, oracle_only=not request.use_evidence,
                                cancelled=request.cancelled)
+                if self.config.retraction_watch_db is not None:
+                    options['retraction_watch_db'] = self.config.retraction_watch_db
             sensor = run_hosted_blue_sensor(self.evidence_store, paper_id, evidence['fileHash'], **options)
             self.store.add_artifact(request.owner_id, request.job_id, 'sensor.json',
                                     'application/json', _json_bytes(sensor))

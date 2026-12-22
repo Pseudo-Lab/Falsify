@@ -151,6 +151,17 @@ def fetch_json(provider, path, *, deadline=None, cancelled=None):
 
 
 def _fetch_api_json(host, path, deadline, cancelled, user_agent=USER_AGENT, require_json=True):
+    status, raw, sha = _fetch_api_raw(host, path, deadline, cancelled, accept='application/json' if require_json else None, user_agent=user_agent)
+    return status, json.loads(raw) if status == 200 else None, sha
+
+
+def fetch_epmc_xml(path, *, deadline=None, cancelled=None):
+    if not isinstance(path, str) or not re.fullmatch(r'/europepmc/webservices/rest/PMC[0-9]{5,10}/fullTextXML', path):
+        raise ValueError('invalid_api_path')
+    return _fetch_api_raw(HOSTS['europepmc'], path, deadline, cancelled, accept='application/xml', user_agent=USER_AGENT)
+
+
+def _fetch_api_raw(host, path, deadline, cancelled, *, accept, user_agent):
     deadline = min(time.monotonic() + TIMEOUT_SECONDS, deadline if deadline is not None else float('inf'))
     _remaining(deadline, cancelled)
     ip = _resolve_global_ip(host)
@@ -163,7 +174,7 @@ def _fetch_api_json(host, path, deadline, cancelled, user_agent=USER_AGENT, requ
         tls = context.wrap_socket(sock, server_hostname=host)
         connection.sock = tls
         tls.settimeout(_remaining(deadline, cancelled))
-        connection.request('GET', path, headers={'User-Agent': user_agent, 'Accept': 'application/json'})
+        connection.request('GET', path, headers={'User-Agent': user_agent, 'Accept': accept or 'application/json'})
         tls.settimeout(_remaining(deadline, cancelled))
         response = connection.getresponse()
         if response.status == 404:
@@ -171,10 +182,10 @@ def _fetch_api_json(host, path, deadline, cancelled, user_agent=USER_AGENT, requ
             return 404, None, hashlib.sha256(raw).hexdigest()
         if response.status != 200:
             raise ValueError(f'api_status_{response.status}')
-        if require_json and 'json' not in response.getheader('Content-Type', '').lower():
+        if accept == 'application/json' and 'json' not in response.getheader('Content-Type', '').lower():
             raise ValueError('api_content_type')
         raw = _read_bounded_body(response, tls, deadline, cancelled)
-        return 200, json.loads(raw), hashlib.sha256(raw).hexdigest()
+        return 200, raw, hashlib.sha256(raw).hexdigest()
     finally:
         connection.close()
 
@@ -412,73 +423,65 @@ def _title_retraction_kind(title):
 
 
 def _collect_crossref_updates(row):
-    kinds, details = [], []
     for field in ('update-to', 'updated-by'):
-        items = row.get(field)
-        if not isinstance(items, list):
-            continue
-        for item in items[:10]:
-            if not isinstance(item, dict):
-                continue
-            utype = str(item.get('type') or '').strip().lower()
+        for item in _dict_items(row.get(field))[:10]:
+            utype = plain(item.get('type')).lower()
             if utype in _RETRACTION_UPDATE_TYPES:
-                kinds.append('expression_of_concern' if utype in _EOC_UPDATE_TYPES else 'retraction')
-                details.append({'source': field, 'type': utype, 'doi': plain(item.get('DOI', ''))})
-    return kinds, details
+                kind = 'expression_of_concern' if utype in _EOC_UPDATE_TYPES else 'retraction'
+                yield dict(source=field, type=utype, doi=plain(item.get('DOI')), retractionType=kind,
+                           date=_crossref_publication_date({'published': item.get('updated')}))
+
+
+def _dict_items(items):
+    return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
 
 def _collect_crossref_relations(row):
     rel = row.get('relation')
-    if not isinstance(rel, dict):
-        return [], []
-    kinds, details = [], []
     for key in ('is-retracted-by', 'has-retraction'):
-        items = rel.get(key)
-        if isinstance(items, list) and items:
-            ids = [plain(x.get('id', '')) for x in items[:5] if isinstance(x, dict) and x.get('id')]
-            kinds.append('retraction')
-            details.append({'source': f'relation.{key}', 'ids': ids})
-    return kinds, details
+        items = _dict_items(rel.get(key)) if isinstance(rel, dict) else []
+        if items:
+            yield dict(source=f'relation.{key}', ids=[plain(x['id']) for x in items[:5] if x.get('id')], retractionType='retraction')
+
+
+def _retraction_info(provider, title, details):
+    if kind := _title_retraction_kind(title):
+        details.append(dict(source='title_prefix', type=kind, retractionType=kind))
+    if not details:
+        return False, None, None
+    for detail in details:
+        detail['provider'] = provider
+    kind = 'retraction' if any(d['retractionType'] == 'retraction' for d in details) else 'expression_of_concern'
+    return True, kind, {'sources': details}
 
 
 def _crossref_retraction_info(row, title):
-    u_kinds, u_details = _collect_crossref_updates(row)
-    r_kinds, r_details = _collect_crossref_relations(row)
-    kinds = u_kinds + r_kinds
-    details = u_details + r_details
-    title_kind = _title_retraction_kind(title)
-    if title_kind:
-        kinds.append(title_kind)
-        details.append({'source': 'title_prefix', 'type': title_kind})
-    if not kinds:
-        return False, None, None
-    rtype = 'retraction' if 'retraction' in kinds else 'expression_of_concern'
-    return True, rtype, {'sources': details}
+    return _retraction_info('crossref', title, [*_collect_crossref_updates(row), *_collect_crossref_relations(row)])
+
+
+def _epmc_corrections(block):
+    for item in _dict_items(block.get('commentCorrection') if isinstance(block, dict) else None):
+        label = plain(item.get('type')).lower()
+        if 'retract' in label or 'expression of concern' in label:
+            kind = 'retraction' if 'retract' in label else 'expression_of_concern'
+            year = _YEAR_RE.search(' '.join(plain(item.get(k)) for k in ('pubYear', 'note', 'reference')))
+            yield dict(source='commentCorrectionList', type=label, retractionType=kind, date=year and year[1])
 
 
 def _epmc_retraction_info(row, title):
-    kinds, details = [], []
-    pub_list = (row.get('pubTypeList') or {}).get('pubType') if isinstance(row.get('pubTypeList'), dict) else None
-    pub_types = [pub_list] if isinstance(pub_list, str) else (pub_list if isinstance(pub_list, list) else [])
-    for pt in pub_types[:20]:
+    details = []
+    block = row.get('pubTypeList')
+    types = block.get('pubType') if isinstance(block, dict) else None
+    for pt in (types[:20] if isinstance(types, list) else [types]):
         low = plain(pt).lower()
         if 'retracted publication' in low or 'retraction of' in low:
-            kinds.append('retraction')
-            details.append({'source': 'pubTypeList', 'type': plain(pt)})
+            details.append(dict(source='pubTypeList', type=plain(pt), retractionType='retraction'))
         elif 'expression of concern' in low:
-            kinds.append('expression_of_concern')
-            details.append({'source': 'pubTypeList', 'type': plain(pt)})
-    if str(row.get('isRetracted') or '').strip().upper() == 'Y':
-        kinds.append('retraction')
-        details.append({'source': 'isRetracted', 'value': 'Y'})
-    title_kind = _title_retraction_kind(title)
-    if title_kind:
-        kinds.append(title_kind)
-        details.append({'source': 'title_prefix', 'type': title_kind})
-    if not kinds:
-        return False, None, None
-    rtype = 'retraction' if 'retraction' in kinds else 'expression_of_concern'
-    return True, rtype, {'sources': details}
+            details.append(dict(source='pubTypeList', type=plain(pt), retractionType='expression_of_concern'))
+    if plain(row.get('isRetracted')).upper() == 'Y':
+        details.append(dict(source='isRetracted', value='Y', retractionType='retraction'))
+    details.extend(_epmc_corrections(row.get('commentCorrectionList')))
+    return _retraction_info('europepmc', title, details)
 
 
 def _normalize_crossref_work(row, response_hash, retrieved_at):
@@ -488,27 +491,26 @@ def _normalize_crossref_work(row, response_hash, retrieved_at):
     titles = row.get('title', [])
     title = plain(titles[0]) if isinstance(titles, list) and titles else ''
     authors, surnames = _crossref_authors(row)
-    year = _crossref_year(row)
-    abstract_full = plain(row.get('abstract', ''))
-    truncated = len(abstract_full) > MAX_ABSTRACT_CHARS
-    abstract = abstract_full[:MAX_ABSTRACT_CHARS]
-    url = 'https://doi.org/' + quote(doi, safe='/') if doi else ''
+    return _work_record(doi, title, authors, _crossref_year(row), plain(row.get('abstract')), _crossref_retraction_info(row, title),
+                        provider='crossref', authorSurnames=surnames, url='https://doi.org/' + quote(doi, safe='/') if doi else '',
+                        publicationDate=_crossref_publication_date(row), responseSha256=response_hash, retrievedAt=retrieved_at)
+
+
+def _work_record(doi, title, authors, year, abstract_full, retraction, **metadata):
     if not title and not doi:
         return None
-    retracted, rtype, rdetails = _crossref_retraction_info(row, title)
-    publication_date = _crossref_publication_date(row)
+    retracted, rtype, rdetails = retraction
+    truncated = len(abstract_full) > MAX_ABSTRACT_CHARS
+    abstract = abstract_full[:MAX_ABSTRACT_CHARS]
     text = f"Title: {title}\nAuthors: {authors}\nYear: {year or ''}\nDOI: {doi}"
     if abstract:
         text += f"\nAbstract{' (TRUNCATED PREFIX)' if truncated else ''}: {abstract}"
     return {
-        'provider': 'crossref', 'doi': doi, 'title': title,
-        'authors': authors, 'authorSurnames': surnames,
-        'year': year, 'abstract': abstract, 'abstractTruncated': truncated, 'url': url,
-        'publicationDate': publication_date,
+        **metadata, 'doi': doi, 'title': title, 'authors': authors, 'year': year,
+        'abstract': abstract, 'abstractTruncated': truncated,
         'retracted': retracted, 'retractionType': rtype, 'retractionDetails': rdetails,
         'kind': 'metadata-and-abstract' if abstract else 'metadata-only',
         'text': text, 'textSha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
-        'responseSha256': response_hash, 'retrievedAt': retrieved_at,
     }
 
 
@@ -521,30 +523,13 @@ def _normalize_epmc_work(row, response_hash, retrieved_at):
     surnames = _epmc_surnames(row, authors)
     year_raw = plain(row.get('pubYear', ''))
     year = int(year_raw) if year_raw.isdigit() else None
-    abstract_full = plain(row.get('abstractText', ''))
-    truncated = len(abstract_full) > MAX_ABSTRACT_CHARS
-    abstract = abstract_full[:MAX_ABSTRACT_CHARS]
     source, ident = plain(row.get('source', '')), plain(row.get('id', ''))
     url = ('https://doi.org/' + quote(doi, safe='/')) if doi else (
         f"https://europepmc.org/article/{quote(source, safe='')}/{quote(ident, safe='')}" if source and ident else ''
     )
-    if not title and not doi:
-        return None
-    retracted, rtype, rdetails = _epmc_retraction_info(row, title)
-    publication_date = _epmc_publication_date(row)
-    text = f"Title: {title}\nAuthors: {authors[:1000]}\nYear: {year or ''}\nDOI: {doi}"
-    if abstract:
-        text += f"\nAbstract{' (TRUNCATED PREFIX)' if truncated else ''}: {abstract}"
-    return {
-        'provider': 'europepmc', 'doi': doi, 'title': title,
-        'authors': authors[:1000], 'authorSurnames': surnames,
-        'year': year, 'abstract': abstract, 'abstractTruncated': truncated, 'url': url,
-        'publicationDate': publication_date,
-        'retracted': retracted, 'retractionType': rtype, 'retractionDetails': rdetails,
-        'kind': 'metadata-and-abstract' if abstract else 'metadata-only',
-        'text': text, 'textSha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
-        'responseSha256': response_hash, 'retrievedAt': retrieved_at,
-    }
+    return _work_record(doi, title, authors[:1000], year, plain(row.get('abstractText')), _epmc_retraction_info(row, title),
+                        provider='europepmc', authorSurnames=surnames, url=url, pmcid=plain(row.get('pmcid') or '').upper(),
+                        publicationDate=_epmc_publication_date(row), responseSha256=response_hash, retrievedAt=retrieved_at)
 
 
 def _epmc_surnames(row, author_string):
@@ -615,59 +600,49 @@ def _is_chimera_mismatch(comparison):
     return first_absent or year_far
 
 
-def _query_crossref_doi(doi, transport):
+def _query_provider(transport, provider, query_type, path):
     at = datetime.now(timezone.utc).isoformat()
-    path = '/works/' + quote(doi, safe='')
-    status, data, sha, err = _call_transport(transport, 'crossref', path)
-    receipt = {'provider': 'crossref', 'queryType': 'doi', 'status': 'ok' if status == 200 else 'not_found' if status == 404 else 'failed',
-               'httpStatus': status, 'responseSha256': sha, 'retrievedAt': at}
+    status, data, sha, err = _call_transport(transport, provider, path)
+    state = 'not_found' if status == 404 and (provider, query_type) == ('crossref', 'doi') else 'failed'
+    receipt = dict(provider=provider, queryType=query_type, status='ok' if status == 200 else state,
+                   httpStatus=status, responseSha256=sha, retrievedAt=at)
     if err:
         receipt['errorCode'] = err
         return None, receipt
-    if status == 404:
-        return None, receipt
-    msg = (data or {}).get('message') if isinstance(data, dict) else None
-    rec = _normalize_crossref_work(msg, sha, at) if isinstance(msg, dict) else None
-    return rec, receipt
+    return data if isinstance(data, dict) else {}, receipt
+
+
+def _query_crossref_doi(doi, transport):
+    data, receipt = _query_provider(transport, 'crossref', 'doi', '/works/' + quote(doi, safe=''))
+    msg = data.get('message') if data and receipt['httpStatus'] != 404 else None
+    return _normalize_crossref_work(msg, receipt['responseSha256'], receipt['retrievedAt']), receipt
+
+
+def _query_rows(transport, provider, query_type, path, container, key, normalize):
+    data, receipt = _query_provider(transport, provider, query_type, path)
+    block = data and data.get(container)
+    items = block.get(key) if isinstance(block, dict) else None
+    if not isinstance(items, list):
+        receipt.setdefault('errorCode', 'api_records_shape')
+        receipt['status'] = 'failed'
+        return [], receipt
+    rows = (normalize(item, receipt['responseSha256'], receipt['retrievedAt']) for item in items[:3])
+    return [r for r in rows if r], receipt
 
 
 def _query_epmc(query_str, transport, query_type='query'):
-    at = datetime.now(timezone.utc).isoformat()
     path = '/europepmc/webservices/rest/search?' + urlencode({
         'query': query_str, 'format': 'json', 'resultType': 'core', 'pageSize': 3,
     })
-    status, data, sha, err = _call_transport(transport, 'europepmc', path)
-    receipt = {'provider': 'europepmc', 'queryType': query_type, 'status': 'ok' if status == 200 else 'failed',
-               'httpStatus': status, 'responseSha256': sha, 'retrievedAt': at}
-    if err:
-        receipt['errorCode'] = err
-        return [], receipt
-    results = ((data or {}).get('resultList') or {}).get('result') if isinstance(data, dict) else None
-    if not isinstance(results, list):
-        receipt.update(status='failed', errorCode='api_records_shape')
-        return [], receipt
-    rows = [r for item in results[:3] if (r := _normalize_epmc_work(item, sha, at)) is not None]
-    return rows, receipt
+    return _query_rows(transport, 'europepmc', query_type, path, 'resultList', 'result', _normalize_epmc_work)
 
 
 def _query_crossref_bib(query_str, transport):
-    at = datetime.now(timezone.utc).isoformat()
     path = '/works?' + urlencode({
         'query.bibliographic': query_str[:220], 'rows': 3,
-        'select': 'DOI,title,author,published,abstract,type,update-to,relation',
+        'select': 'DOI,title,author,published,abstract,type,update-to,updated-by,relation',
     })
-    status, data, sha, err = _call_transport(transport, 'crossref', path)
-    receipt = {'provider': 'crossref', 'queryType': 'bibliographic', 'status': 'ok' if status == 200 else 'failed',
-               'httpStatus': status, 'responseSha256': sha, 'retrievedAt': at}
-    if err:
-        receipt['errorCode'] = err
-        return [], receipt
-    items = ((data or {}).get('message') or {}).get('items') if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        receipt.update(status='failed', errorCode='api_records_shape')
-        return [], receipt
-    rows = [r for item in items[:3] if (r := _normalize_crossref_work(item, sha, at)) is not None]
-    return rows, receipt
+    return _query_rows(transport, 'crossref', 'bibliographic', path, 'message', 'items', _normalize_crossref_work)
 
 
 def _pick_primary_receipt(receipts, preferred_provider=None):
@@ -797,22 +772,16 @@ def _provider_fact(parsed, receipt, records, doi_lookup):
 
 def _years_compatible(left, right):
     left_year, right_year = left.get('year'), right.get('year')
-    if left_year and right_year and abs(int(left_year) - int(right_year)) > 1:
-        return False
-    return True
+    return not left_year or not right_year or abs(int(left_year) - int(right_year)) <= 1
 
 
 def _records_agree(left, right):
     if not isinstance(left, dict) or not isinstance(right, dict):
         return False
-    left_doi = (left.get('doi') or '').lower()
-    right_doi = (right.get('doi') or '').lower()
-    if left_doi and right_doi:
-        return left_doi == right_doi and _years_compatible(left, right)
+    if left.get('doi') and right.get('doi'):
+        return _doi_matches(left['doi'], right['doi']) and _years_compatible(left, right)
     matched, _ratio = _titles_match(left.get('title') or '', right.get('title') or '')
-    if not matched:
-        return False
-    return _years_compatible(left, right)
+    return matched and _years_compatible(left, right)
 
 
 def _needs_openalex(crossref, europepmc):
@@ -1036,18 +1005,36 @@ def _annotate_bibliography_entry(parsed, result, transport, crossref_fact, europ
 
 
 def _doi_status_result(parsed, base, cr_receipt, record, cr_rec, epmc_rec):
+    ret_meta = _resolve_entry_retraction(parsed['rawText'], [cr_rec, epmc_rec])
     if cr_receipt['httpStatus'] == 404:
-        ret_meta = _resolve_entry_retraction(parsed['rawText'], [epmc_rec] if epmc_rec else [])
         return {**base, 'status': 'doi_not_found_in_crossref', 'retrievedRecord': record, 'scope': CROSSREF_404_NOTE, **ret_meta}
     if record is None:
         return {**base, 'status': 'lookup_failed', 'retrievedRecord': None, 'scope': SCOPE_NOTE, 'retracted': False, 'retractionType': None}
     comp = _compare_record(parsed, record)
     if _is_chimera_mismatch(comp):
-        ret_meta = _resolve_entry_retraction(parsed['rawText'], [cr_rec, epmc_rec])
         return {**base, 'status': 'metadata_mismatch', 'retrievedRecord': record, 'mismatchDetails': comp, **ret_meta,
                 'scope': SCOPE_NOTE + ' Retrieved DOI metadata strongly diverges from reference text (D2/chimera candidate).'}
-    ret_meta = _resolve_entry_retraction(parsed['rawText'], [cr_rec, epmc_rec])
     return {**base, 'status': 'verified_match', 'retrievedRecord': record, 'matchDetails': comp, 'scope': SCOPE_NOTE, **ret_meta}
+
+
+def _doi_matches(expected, found):
+    return not expected or not found or expected.lower() == found.lower()
+
+
+def _matching_epmc_doi(parsed, rows):
+    exact = next((r for r in rows if r['doi'].lower() == parsed['doi'].lower()), None)
+    if exact:
+        return exact
+    return next((r for r in rows if not r['doi'] and _is_high_metadata_match(parsed, _compare_record(parsed, r))), None)
+
+
+def _with_epmc_pmcid(record, candidates):
+    if not record or record.get('pmcid'):
+        return record
+    for row in filter(None, candidates):
+        if row.get('pmcid'):
+            return {**record, 'pmcid': row['pmcid']}
+    return record
 
 
 def _verify_doi_entry(parsed, transport):
@@ -1055,14 +1042,23 @@ def _verify_doi_entry(parsed, transport):
     cr_rec, cr_receipt = _query_crossref_doi(doi, transport)
     epmc_rows, epmc_receipt = _query_epmc(f'DOI:"{doi}"', transport, query_type='doi')
     receipts = [cr_receipt, epmc_receipt]
-    epmc_rec = next((r for r in epmc_rows if r['doi'].lower() == doi.lower()), epmc_rows[0] if epmc_rows else None)
-    record = epmc_rec if (epmc_rec and epmc_rec['abstract'] and (not cr_rec or not cr_rec['abstract'])) else (cr_rec or epmc_rec)
+    if cr_rec and not _doi_matches(doi, cr_rec.get('doi')):
+        cr_rec = None
+    epmc_rec = _matching_epmc_doi(parsed, epmc_rows)
+    record = cr_rec or epmc_rec
+    if epmc_rec and epmc_rec['abstract'] and not record['abstract']:
+        record = epmc_rec
+    record = _with_epmc_pmcid(record, [epmc_rec])
     primary = _pick_primary_receipt(receipts, record['provider'] if record else 'crossref')
     base = {'index': parsed['index'], 'rawText': parsed['rawText'], 'parsed': parsed, 'requests': receipts,
             'provider': primary['provider'], 'responseSha256': primary['responseSha256'], 'retrievedAt': primary['retrievedAt']}
     result = _doi_status_result(parsed, base, cr_receipt, record, cr_rec, epmc_rec)
     crossref_fact = _provider_fact(parsed, cr_receipt, [cr_rec] if cr_rec else [], True)
-    europepmc_fact = _provider_fact(parsed, epmc_receipt, [epmc_rec] if epmc_rec else [], True)
+    # A conflicting DOI can corroborate a title for the OpenAlex cross-check only.
+    fact_rows = [epmc_rec] if epmc_rec else (epmc_rows if cr_rec else [])
+    europepmc_fact = _provider_fact(parsed, epmc_receipt, fact_rows, bool(epmc_rec))
+    if not epmc_rec:
+        europepmc_fact['date'] = None
     return _annotate_bibliography_entry(parsed, result, transport, crossref_fact, europepmc_fact)
 
 
@@ -1073,14 +1069,9 @@ def _metadata_query_string(parsed):
 
 
 def _is_high_metadata_match(parsed, comparison):
-    overlap = comparison['titleOverlap']
-    if overlap is None or overlap < 0.55:
-        return False
-    if parsed.get('firstAuthorSurname') and not comparison['anyAuthorMatch']:
-        return False
-    if comparison['yearDiff'] is not None and comparison['yearDiff'] > 2:
-        return False
-    return True
+    return ((comparison['titleOverlap'] or 0) >= 0.55
+            and (not parsed.get('firstAuthorSurname') or comparison['anyAuthorMatch'])
+            and (comparison['yearDiff'] or 0) <= 2)
 
 
 def _rank_best_candidate(parsed, candidates):
@@ -1093,12 +1084,15 @@ def _rank_best_candidate(parsed, candidates):
     return best, best_comp
 
 
-def _metadata_status_result(parsed, base, receipts, best, comp):
+def _metadata_status_result(parsed, base, receipts, best, comp, candidates):
     if not any(r['status'] == 'ok' for r in receipts):
         return {**base, 'status': 'lookup_failed', 'retrievedRecord': None, 'scope': SCOPE_NOTE,
                 'retracted': False, 'retractionType': None}
     if best and comp and _is_high_metadata_match(parsed, comp):
-        ret_meta = _resolve_entry_retraction(parsed['rawText'], [best])
+        agreeing = [best] + [c for c in candidates if c is not best and _records_agree(best, c)
+                             and _doi_matches(best.get('doi'), c.get('doi'))]
+        best = _with_epmc_pmcid(best, agreeing)
+        ret_meta = _resolve_entry_retraction(parsed['rawText'], agreeing)
         return {**base, 'status': 'verified_by_metadata', 'retrievedRecord': best, 'matchDetails': comp,
                 'scope': SCOPE_NOTE, **ret_meta}
     return {**base, 'status': 'unverified_no_match', 'retrievedRecord': best,
@@ -1117,7 +1111,7 @@ def _verify_metadata_entry(parsed, transport):
     primary = _pick_primary_receipt(receipts, best['provider'] if best else None)
     base = {'index': parsed['index'], 'rawText': parsed['rawText'], 'parsed': parsed, 'requests': receipts,
             'provider': primary['provider'], 'responseSha256': primary['responseSha256'], 'retrievedAt': primary['retrievedAt']}
-    result = _metadata_status_result(parsed, base, receipts, best, comp)
+    result = _metadata_status_result(parsed, base, receipts, best, comp, candidates)
     crossref_fact = _provider_fact(parsed, cr_receipt, cr_rows, False)
     europepmc_fact = _provider_fact(parsed, epmc_receipt, epmc_rows, False)
     return _annotate_bibliography_entry(parsed, result, transport, crossref_fact, europepmc_fact)

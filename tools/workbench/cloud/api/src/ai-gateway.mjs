@@ -1770,6 +1770,7 @@ function archiveFields(source, keys, accept) {
 }
 
 const archiveMetric = value => Number.isFinite(value) || typeof value === 'boolean';
+const archiveCount = v => Number.isSafeInteger(v) && v > 0;
 
 function archiveGrade(grade) {
   if (!isObject(grade)) return null;
@@ -1801,6 +1802,9 @@ function sanitizeArchiveItem(item) {
     'codeVerifyApplied', 'codeVerifyConfirmed', 'codeVerifyConsistent',
     'complete', 'calls', 'chunks', 'verifyPassApplied', 'visualAttached', 'oracleEnabled', 'oracleMismatches',
   ], archiveMetric);
+  Object.assign(result.observed, archiveFields(item.observed, [
+    'visualHighDpi', 'visualPanels', 'vectorCharts', 'oracleRwHits', 'oracleClaimGroundings', 'oracleFullText',
+  ], archiveCount));
   result.grade = archiveGrade(item.grade);
   return result;
 }

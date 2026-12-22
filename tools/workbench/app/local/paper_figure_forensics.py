@@ -16,6 +16,10 @@ import pymupdf
 from paper_evidence_blue import require_summary
 from paper_evidence_text import _open_pdf, _require_bound_pdf
 from paper_stat_math import count_decimals
+from paper_vector_chart_audit import (
+    _clusters, _figure_label, _FIG_REF_RE, discover_vector_chart_candidates,
+    extract_percent_claims, extract_vector_charts, format_chart_ledger,
+)
 
 SCHEMA = "falsify.figure-forensics.v1"
 
@@ -39,9 +43,7 @@ _FORBIDDEN_RED_KEYS = frozenset({
     "before", "after", "patch", "gold", "why_hard", "candidateRationales", "plan",
 })
 _CAPTION_RE = re.compile(r"^\s*(?:Figure|Fig\.?)\s*(\d{1,3}[A-Za-z]?)\s*[:.\-]", re.IGNORECASE)
-_FIG_REF_RE = re.compile(r"\b(?:Figure|Fig\.?)\s*(\d{1,3}[A-Za-z]?)\b", re.IGNORECASE)
-_PCT_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)\s*%")
-_ROW_SPLIT_RE = re.compile(r"[.!?]\s+|\r?\n{2,}")
+_ROW_SPLIT_RE = re.compile(r"(?<!\bFig)(?<!\bTab)(?<!\bEq)(?<!\bet al)[.!?]\s+|\r?\n{2,}", re.I)
 
 _PAIR_SUBTYPES = {
     "duplicate_figure_panel": "image-reuse",
@@ -424,14 +426,6 @@ def _pair_checks(doc, panels, dpi):
     return signals, pairs
 
 
-def _figure_label(item):
-    caption = item.get("caption")
-    if not isinstance(caption, str):
-        return None
-    match = _CAPTION_RE.match(caption) or _FIG_REF_RE.search(caption)
-    return match.group(1) if match else None
-
-
 def _item_bbox(item):
     raw = item.get("bbox")
     if isinstance(raw, (list, tuple)) and len(raw) == 4:
@@ -442,27 +436,25 @@ def _item_bbox(item):
     return []
 
 
+def _percentages(entry):
+    value, unit, tol = entry.get("value"), entry.get("unit"), float(entry.get("tol") or 0.0)
+    if unit == "%" and isinstance(value, (int, float)):
+        yield float(value), int(entry.get("decimals", count_decimals(value))), tol
+    elif unit is None:
+        for val, dec, err, _ in extract_percent_claims(entry.get("rawText") or ""):
+            yield val, dec, max(tol, err)
+
+
 def _printed_percentages(item):
-    """Percentages already extracted on the item (printed, then vector/reconciled values)."""
-    found = []
-    for source in (item, item.get("chart")):
-        if not isinstance(source, dict):
-            continue
-        for key in ("printedValues", "vectorValues", "reconciledValues"):
-            for entry in source.get(key) or []:
-                if not isinstance(entry, dict):
-                    continue
-                for match in _PCT_RE.finditer(str(entry.get("rawText") or "")):
-                    found.append((float(match.group(1)), count_decimals(match.group(1))))
-                unit = str(entry.get("unit") or "").strip()
-                if not entry.get("rawText") and unit == "%" and isinstance(entry.get("value"), (int, float)):
-                    found.append((float(entry["value"]), count_decimals(entry["value"])))
-    return sorted(set(found))
+    return sorted({claim for source in (item, item.get("chart")) if isinstance(source, dict)
+                   for key in ("printedValues", "vectorValues", "reconciledValues")
+                   for entry in source.get(key) or [] if isinstance(entry, dict)
+                   for claim in _percentages(entry)})
 
 
-def _pct_matches(target, decimals, pool):
-    tolerance = max(0.15, 0.5 * (10.0 ** (-decimals)))
-    return any(abs(target - cand) <= max(tolerance, 0.5 * (10.0 ** (-cand_dec))) for cand, cand_dec in pool)
+def _pct_matches(target, decimals, pool, target_tol=0.0):
+    tolerance = max(0.15, 0.5 * 10**-decimals, target_tol)
+    return any(abs(target - val) <= max(tolerance, 0.5 * 10**-dec, tol) for val, dec, tol in pool)
 
 
 def _prose_sentences(text):
@@ -470,22 +462,10 @@ def _prose_sentences(text):
 
 
 def _prose_bbox(blocks, needle):
-    for block in blocks or []:
-        if not isinstance(block, dict) or needle not in str(block.get("text") or ""):
-            continue
-        bbox = block.get("bbox")
-        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
-            try:
-                return [round(float(value), 3) for value in bbox]
-            except (TypeError, ValueError):
-                return []
-    return []
+    return next((_item_bbox(b) for b in blocks if isinstance(b, dict) and needle in str(b.get("text"))), [])
 
 
-def _chart_claim_signals(item, page_index, page_text, blocks):
-    label, printed = _figure_label(item), _printed_percentages(item)
-    if not label or not printed:
-        return []
+def _chart_claim_signals(item, label, printed, page_index, page_text, blocks):
     figure_bbox = _item_bbox(item)
     signals = []
     for sentence in _prose_sentences(page_text):
@@ -493,16 +473,15 @@ def _chart_claim_signals(item, page_index, page_text, blocks):
             continue
         if not any(match.group(1).lower() == label.lower() for match in _FIG_REF_RE.finditer(sentence)):
             continue
-        for match in _PCT_RE.finditer(sentence):
-            value = float(match.group(1))
-            if _pct_matches(value, count_decimals(match.group(1)), printed):
+        for value, decimals, tol, raw in extract_percent_claims(sentence):
+            if _pct_matches(value, decimals, printed, tol):
                 continue
             nearest = min(printed, key=lambda cand: abs(cand[0] - value))
             signals.append(_signal(
                 "chart_printed_value_mismatch", page_index, sentence,
-                f"Prose citing Figure {label} states {value}% while the figure prints {nearest[0]}%.",
-                {"printed": nearest[0], "bbox": figure_bbox, "figure": f"Figure {label}"},
-                {"proseValue": value, "proseBbox": _prose_bbox(blocks, match.group(0)), "pageIndex": page_index},
+                f"Prose citing Figure {label} states {value}% while the figure shows {nearest[0]}%.",
+                {"printed": nearest[0], "pageIndex": item.get("pageIndex", 0), "bbox": figure_bbox, "figure": f"Figure {label}"},
+                {"proseValue": value, "proseBbox": _prose_bbox(blocks, raw), "pageIndex": page_index},
                 "chart-claim", item.get("id"),
             ))
     return signals
@@ -530,34 +509,37 @@ def _collect_items(store, paper_id, file_hash):
 
 
 def _page_context(store, paper_id, page_index, cache):
-    if page_index in cache:
-        return cache[page_index]
-    context = {"text": "", "blocks": []}
-    try:
-        from paper_evidence_text import read_page_text
-        page = read_page_text(paper_id, page_index, store=store)
-        context = {"text": page.get("text") or "", "blocks": page.get("blocks") or []}
-    except Exception:
-        context = {"text": "", "blocks": []}
-    cache[page_index] = context
-    return context
+    if page_index not in cache:
+        try:
+            from paper_evidence_text import read_page_text
+            page = read_page_text(paper_id, page_index, store=store)
+            cache[page_index] = page.get("text") or "", page.get("blocks") or []
+        except Exception:
+            cache[page_index] = "", []
+    return cache[page_index]
 
 
-def _chart_claim_signals_all(store, paper_id, file_hash, max_figures):
-    if not hasattr(store, "list_items") or not hasattr(store, "read_item"):
-        return []
-    try:
-        items = _collect_items(store, paper_id, file_hash)
-    except Exception:
-        return []
-    figures = [item for item in items if isinstance(item, dict) and item.get("type") == "figure"]
+def _with_chart(item, chart):
+    if not chart:
+        return item
+    result = dict(item, printedValues=(item.get("printedValues") or []) + chart["printedValues"])
+    bounds = chart["yRange"]
+    percent = "%" in f'{item.get("caption")} {item.get("text")}'
+    if chart["yUnit"] == "%" or (percent and bounds and 0 <= bounds[0] <= bounds[1] <= 100):
+        result["vectorValues"] = (item.get("vectorValues") or []) + [dict(b, unit="%") for b in chart["bars"]]
+    return result
+
+
+def _chart_claim_signals_all(store, paper_id, figures, charts, page_count):
     cache, signals = {}, []
-    for item in figures[:max_figures]:
-        page_index = item.get("pageIndex")
-        if type(page_index) is not int or page_index < 0:
-            page_index = 0
-        context = _page_context(store, paper_id, page_index, cache)
-        signals.extend(_chart_claim_signals(item, page_index, context["text"], context["blocks"]))
+    by_id = {chart["itemId"]: chart for chart in charts}
+    for item in figures:
+        label = _figure_label(item)
+        printed = _printed_percentages(_with_chart(item, by_id.get(item.get("id"))))
+        if label and printed:
+            for index in range(min(page_count, MAX_FORENSIC_PAGES)):
+                context = _page_context(store, paper_id, index, cache)
+                signals.extend(_chart_claim_signals(item, label, printed, index, *context))
     return signals
 
 
@@ -859,21 +841,6 @@ def _word_ticks(page):
     return ticks
 
 
-def _clusters(ticks, key, tol):
-    groups, current, anchor = [], [], None
-    for tick in sorted(ticks, key=lambda item: item[key]):
-        if anchor is None or abs(tick[key] - anchor) <= tol:
-            current.append(tick)
-            if anchor is None:
-                anchor = tick[key]
-            continue
-        groups.append(current)
-        current, anchor = [tick], tick[key]
-    if current:
-        groups.append(current)
-    return groups
-
-
 def _ordered_sequence(ticks, axis):
     key = "cx" if axis == "h" else "cy"
     ordered, seq = sorted(ticks, key=lambda item: item[key]), []
@@ -1129,13 +1096,25 @@ def audit_figure_forensics(paper_id, file_hash=None, *, max_signals=30, dpi=96, 
         panels, skipped, panels_truncated = _enumerate_panels(doc, dpi, max_figures)
         pair_signals, pairs = _pair_checks(doc, panels, dpi)
         layout_signals = _layout_signals(doc, panels, dpi)
-    chart_signals = _chart_claim_signals_all(store, paper_id, actual_hash, max_figures)
+        page_count = doc.page_count
+    try:
+        items = _collect_items(store, paper_id, actual_hash)
+    except Exception:
+        items = []
+    figures = [item for item in items if item.get("type") == "figure"]
+    tables = [item for item in items if item.get("type") == "table"]
+    limit = min(max_figures, 12)
+    figures += discover_vector_chart_candidates(raw, figures, existing_tables=tables, max_figures=limit)
+    charts = extract_vector_charts(raw, figures, max_figures=limit)
+    chart_signals = _chart_claim_signals_all(store, paper_id, figures[:max_figures], charts, page_count)
     numbered, signals_truncated = _dedupe_and_cap(pair_signals + layout_signals + chart_signals, max_signals)
     result = {
         "schema": SCHEMA,
         "paperId": paper_id,
         "fileHash": actual_hash,
         "figureCount": len(panels),
+        "chartLedger": format_chart_ledger(charts),
+        "vectorChartCount": len(charts),
         "signalCount": len(numbered),
         "truncated": bool(panels_truncated or signals_truncated),
         "signals": numbered,

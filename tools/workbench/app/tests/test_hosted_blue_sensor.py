@@ -16,6 +16,7 @@ from test_hosted_evidence_flow import FakeProvider, broker_reply
 import blue_report_validate
 import blue_service
 from hosted_runtime.blue_sensor_bridge import annotate_quote_status, format_sensor_advisory, format_specialist_advisory
+from hosted_runtime.blue_sensor_bridge import run_hosted_blue_sensor, summarize_sensor
 
 MARKER = 'UNVERIFIED_LAYER0_FORENSIC_SIGNALS_V1'
 QUOTE = 't(38) = 1.10, p = 0.004'
@@ -164,6 +165,38 @@ class HostedBlueSensorTests(BaseRuntimeTest):
 
 
 class SensorBridgeTests(unittest.TestCase):
+    def test_chart_summary_and_offline_advisory(self):
+        report = dict(schema='v1', tier='P1', signalCount=0, signals=[], oraclePack=None, figureForensics=None)
+        self.assertNotIn('[CITED_CLAIM_GROUNDING]', format_sensor_advisory(report, 2000))
+        report['figureForensics'] = dict(vectorChartCount=0)
+        self.assertEqual(set(summarize_sensor(report)), {'schema', 'tier', 'signalCount', 'byFamily', 'truncated'})
+        report['figureForensics'].update(vectorChartCount=2, chartLedger='p2 chart')
+        self.assertEqual(summarize_sensor(report)['vectorCharts'], 2)
+        self.assertIn('[CHART_LEDGER] p2 chart', format_sensor_advisory(report, 2000))
+
+    def test_chart_and_citation_advisories_use_remaining_budget_by_role(self):
+        report = self.paper_report()
+        prefix = format_sensor_advisory(report, 4000)
+        report['figureForensics'] = dict(chartLedger='p1 bars')
+        report['oraclePack']['claimGroundings'] = [dict(refIndex=1, evidenceExcerpt='trial')]
+        full = format_sensor_advisory(report, 4000)
+        self.assertTrue(full.startswith(prefix + '\n[CHART_LEDGER] p1 bars\n[CITED_CLAIM_GROUNDING]'))
+        self.assertEqual(format_sensor_advisory(report, len(full)), full)
+        self.assertEqual(format_sensor_advisory(report, len(full) - 1), prefix + '\n[CHART_LEDGER] p1 bars')
+        for role, chart, grounding in [('numeric_math', True, False), ('visual_citation', True, True),
+                                        ('method_logic', False, False)]:
+            text = format_specialist_advisory(report, 4000, role)
+            self.assertEqual('[CHART_LEDGER]' in text, chart)
+            self.assertEqual('[CITED_CLAIM_GROUNDING]' in text, grounding)
+
+    def test_optional_snapshot_forwarding(self):
+        with patch('paper_blue_sensor.run_blue_sensor') as run:
+            run_hosted_blue_sensor(None, 'paper', 'hash', include_external_oracle=True)
+            self.assertNotIn('retraction_watch_db', run.call_args.kwargs)
+            run_hosted_blue_sensor(None, 'paper', 'hash', include_external_oracle=True,
+                                   retraction_watch_db=Path('snapshot.db'))
+            self.assertEqual(run.call_args.kwargs['retraction_watch_db'], Path('snapshot.db'))
+
     def paper_report(self):
         signals = [('D4-2', 'axis'), ('D4-1', 'drift'), ('D7', 'prompt_injection_directive'),
                    ('D2', 'malformed_doi'), ('D1', 'stat'), ('D2', 'doi_not_found'), ('D2', 'doi_metadata_mismatch')]

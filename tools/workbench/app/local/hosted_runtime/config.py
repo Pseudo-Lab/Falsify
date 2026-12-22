@@ -201,6 +201,7 @@ class RuntimeConfig:
     paper_max_analysis: int = 1
     cli_socket: str | None = None
     blue_default_model: str | None = None
+    retraction_watch_db: Path | None = field(default=None, repr=False)
 
     def __post_init__(self):
         state_dir = Path(self.state_dir).expanduser()
@@ -244,7 +245,9 @@ class RuntimeConfig:
             raise ConfigError('HOSTED_AI_SERVICE_TOKEN is required')
         models = _env_list(values, 'HOSTED_AI_MODELS', DEFAULT_MODELS)
         default_model = values.get('HOSTED_AI_DEFAULT_MODEL') or models[0]
+        watch_db = values.get('HOSTED_AI_RETRACTION_WATCH_DB', '').strip()
         return cls(
+            retraction_watch_db=Path(watch_db) if watch_db else None,
             state_dir=Path(state),
             service_token=token,
             models=models,

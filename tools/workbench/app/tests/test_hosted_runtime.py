@@ -111,6 +111,15 @@ class FakeRunner:
 
 
 class RuntimeConfigTests(unittest.TestCase):
+    def test_snapshot_path_is_optional_and_private(self):
+        env = dict(HOSTED_AI_STATE_DIR=str(ROOT), HOSTED_AI_SERVICE_TOKEN=TOKEN)
+        for value in ('', '   '):
+            self.assertIsNone(RuntimeConfig.from_env(dict(env, HOSTED_AI_RETRACTION_WATCH_DB=value)).retraction_watch_db)
+        config = RuntimeConfig.from_env(dict(env, HOSTED_AI_RETRACTION_WATCH_DB='  private_snapshot.db  '))
+        self.assertEqual(config.retraction_watch_db, Path('private_snapshot.db'))
+        self.assertNotIn('private_snapshot', repr(config))
+        self.assertNotIn('private_snapshot', json.dumps(config.public_health(True)))
+
     def test_prompt_cap_default_and_env(self):
         with tempfile.TemporaryDirectory() as directory:
             config = RuntimeConfig(state_dir=Path(directory), service_token=TOKEN)
@@ -542,6 +551,19 @@ class TerminalWriteTests(BaseRuntimeTest):
 
 
 class DurableJobTests(BaseRuntimeTest):
+    def test_snapshot_is_only_forwarded_for_external_blue_requests(self):
+        path = self.state_dir / 'snapshot.db'
+        service = self.service(FakeRunner(), retraction_watch_db=path)
+        request = Mock(use_evidence=True, use_visual=False, team_up=False, external_oracle=False)
+        evidence = dict(paperId='paper', fileHash='hash')
+        with patch('hosted_runtime.service.run_hosted_blue_sensor', return_value={}) as run, \
+                patch.object(service.store, 'add_artifact'):
+            service._blue_inputs(request, evidence, [])
+            self.assertNotIn('retraction_watch_db', run.call_args.kwargs)
+            request.external_oracle = True
+            service._blue_inputs(request, evidence, [])
+            self.assertEqual(run.call_args.kwargs['retraction_watch_db'], path)
+
     def test_completed_job_snapshot_and_artifacts(self):
         runner = FakeRunner()
         service = self.service(runner)
@@ -992,6 +1014,24 @@ class EditTests(BaseRuntimeTest):
 
 
 class HttpTests(BaseRuntimeTest):
+    def test_v5_archive_optional_sensor_and_visual_counts(self):
+        base = Store._observed({}, {}, {})
+        self.assertEqual(len(base), 14)
+        for v in (0, -1, 1.5, '1', True):
+            self.assertEqual(Store._observed({}, dict(highDpi=v, panelCrops=v),
+                dict(rwSnapshotHits=v, claimGroundings=v, fullTextGrounded=v), dict(vectorCharts=v)), base)
+        store = Store(self.state_dir)
+        result = dict(coverage=dict(visual=dict(highDpi=1, panelCrops=2)), sensorSummary=dict(
+            vectorCharts=3, oracle=dict(rwSnapshotHits=4, claimGroundings=5, fullTextGrounded=6)))
+        job = dict(id='metrics', created_at='2026-01-01', completed_at='2026-01-02', upload_sha256='hash',
+                   model='model', effort='high', use_evidence=1, usage=None, result=json.dumps(result))
+        with store._write() as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+            Store._archive(conn, job, {})
+        observed = store.get_public_archive_run('metrics', 'hash')['observed']
+        self.assertEqual(observed, dict(base, visualHighDpi=1, visualPanels=2, vectorCharts=3,
+                                        oracleRwHits=4, oracleClaimGroundings=5, oracleFullText=6))
+
     def test_archive_migrates_v3_and_survives_retention(self):
         store = Store(self.state_dir)
         upload, _ = store.put_upload(OWNER, 'private.pdf', 'application/pdf', b'pdf')

@@ -226,10 +226,13 @@ class Store:
              meta.get('team_up_req', 'teamUp' in cov), meta.get('code_verify_req', 'codeVerify' in cov),
              meta.get('use_evidence', job['use_evidence']), meta.get('max_calls', harness.get('maxCalls')),
              harness.get('id', ''), result.get('harnessHash', ''), meta.get('engine_version', ''),
-             len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle))))
+             len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle, sensor))))
 
     @staticmethod
-    def _observed(cov, visual, oracle):
+    def _observed(cov, visual, oracle, sensor=None):
+        counts = dict(visualHighDpi=visual.get('highDpi'), visualPanels=visual.get('panelCrops'),
+                      vectorCharts=(sensor or {}).get('vectorCharts'), oracleRwHits=oracle.get('rwSnapshotHits'),
+                      oracleClaimGroundings=oracle.get('claimGroundings'), oracleFullText=oracle.get('fullTextGrounded'))
         chunks = next((cov[k] for k in ('chunks', 'textBatches') if type(cov.get(k)) is int), None)
         vp = cov.get('verifyPass') or {}
         tu, cv = cov.get('teamUp') or {}, cov.get('codeVerify') or {}
@@ -239,7 +242,8 @@ class Store:
                     complete=cov.get('complete'), calls=cov.get('calls'), chunks=chunks,
                     verifyPassApplied=vp.get('applied'), verifyPassCrossFamily=vp.get('crossFamily'),
                     zeroDropRestored=vp.get('zeroDropRestored'), visualAttached=visual.get('attached'),
-                    oracleEnabled=oracle.get('enabled'), oracleMismatches=oracle.get('mismatches'))
+                    oracleEnabled=oracle.get('enabled'), oracleMismatches=oracle.get('mismatches'),
+                    **{k: v for k, v in counts.items() if type(v) is int and v > 0})
 
     def _public_run(self, r):
         def slot(key, size):

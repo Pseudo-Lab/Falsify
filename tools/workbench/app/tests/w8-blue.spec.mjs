@@ -2382,6 +2382,37 @@ test('oracle summary keeps only five fields and displays zero signals, timeout a
   assert.match(meta.textContent, /1차 결과 1건 · 텍스트 전용 모델/);
 });
 
+test('vector charts alone open the sensor card and hosted counts survive only as positive integers', async () => {
+  const { doc, host, ls, handle } = createHarness({ config: { hostedAi: { enabled: false } } });
+  await handle.ready;
+  const card = () => host.find(n => hasClass(n, 'w8-blue-sensor-box'));
+  const meta = host.querySelector('#w8-blue-verdict-meta');
+  async function record(id, summary, visual){
+    const saved = new Promise(resolve => doc.addEventListener('falsify:w8-runs-change', resolve, { once: true }));
+    doc.dispatchEvent(new CustomEvent('falsify:hosted-blue-result', { detail: { fileHash: PDF_V1_SHA,
+      job: { id, role: 'blue', state: 'completed', createdAt: '2026-01-0' + id,
+        result: { findings: [], sensorSummary: { signalCount: 0, ...summary }, coverage: { visual } } }
+    } }));
+    await saved;
+    return JSON.parse(ls.getItem(W8Blue.RUNS_STORE_KEY)).runs.at(-1).sensorSummary;
+  }
+  const charts = await record('1', { vectorCharts: 4 }, { attached: 3, highDpi: 2, panelCrops: 1 });
+  assert.equal(charts.vectorCharts, 4);
+  assert.equal(card().open, true);
+  assert.match(card().textContent, /신호 0건.*벡터 차트 4/);
+  assert.match(meta.textContent, /이미지 3장 함께 검토 \(고해상도 2 · 패널 1\)/);
+  const oracle = { enabled: true, rwSnapshotHits: 2, claimGroundings: 5, fullTextGrounded: 3 };
+  const summary = await record('2', { oracle }, { attached: 1, highDpi: 0, panelCrops: 0 });
+  assert.deepEqual(summary.oracle, { ...oracle, checkedRefs: 0, mismatches: 0, retracted: 0, partialTimeout: false });
+  assert.match(card().textContent, /Retraction Watch 2.*인용 근거 5.*원문 근거 3/);
+  assert.doesNotMatch(meta.textContent, /고해상도|패널/);
+  const bad = await record('3', { vectorCharts: '2', oracle: {
+    enabled: true, rwSnapshotHits: true, claimGroundings: -1, fullTextGrounded: 1.5 } }, {});
+  assert.equal('vectorCharts' in bad, false);
+  assert.equal(Object.keys(bad.oracle).length, 5);
+  handle.destroy();
+});
+
 test('verification totals show changes including zero and fall back to the finding count', async () => {
   const schema = W8Blue.RUNS_STORE_KEY;
   const runs = [[0, 0], [0, 1], [2, undefined], [undefined, 1]].map(([pass1Count, pass2Count], i) => ({

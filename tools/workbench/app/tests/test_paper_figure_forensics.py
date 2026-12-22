@@ -293,6 +293,36 @@ class ChartClaimTests(FigureForensicsTestCase):
         result = self._run_with_item(item, "Figure 1 shows a 12.5% increase in the treatment arm.")
         self.assertEqual([signal for signal in result["signals"] if signal["kind"] == "chart_printed_value_mismatch"], [])
 
+    def test_uncertainty_on_either_side_and_confidence_prefix(self):
+        for raw, prose in (("62%", "62%"), ("62.4% ± 0.8", "62.4% ± 0.8"),
+                           ("62.4 ± 0.8%", "62.0%"), ("62.4 ± 0.8%", "62.4 ± 0.8%"),
+                           ("62.0%", "62.7 ± 0.8%"), ("62.4%", "95% CI")):
+            with self.subTest(raw=raw, prose=prose):
+                item = self._figure_item([{"rawText": raw}])
+                result = self._run_with_item(item, f"As Fig. 1 shows, the response was {prose}.")
+                self.assertEqual(result["signals"], [])
+
+    def test_structured_units_and_legacy_tolerance(self):
+        item = self._figure_item([{"value": 62.4, "unit": "%", "tol": .8, "rawText": "0.8%"},
+                                  {"value": 19, "unit": "mg", "rawText": "19%"},
+                                  {"rawText": "50.00% +/- 0.3", "tol": .7}])
+        self.assertEqual(fig._printed_percentages(item), [(50., 2, .7), (62.4, 1, .8)])
+        sentence = "Lee et al. compare Tab. 1 and Eq. 2 with Fig. 1 at 61.5 ± 0.3%"
+        self.assertEqual(fig._prose_sentences(sentence + ". More."), [sentence, "More."])
+        result = self._run_with_item(item, sentence + ".")
+        self.assertEqual(result["signals"][0]["computed"]["proseValue"], 61.5)
+
+    def test_vector_values_are_attached_only_to_copy_and_percentage_scale(self):
+        item = self._figure_item(None)
+        chart = dict(yRange=[0, 100], yUnit=None, printedValues=[], bars=[{"value": 60, "tol": .5}])
+        self.assertEqual(fig._printed_percentages(fig._with_chart(item, chart)), [])
+        item["text"] = "Response (%)"
+        self.assertEqual(fig._printed_percentages(fig._with_chart(item, chart)), [(60., 0, .5)])
+        self.assertNotIn("vectorValues", item)
+        self.assertNotIn("printedValues", item)
+        chart["yRange"] = [0, 150]
+        self.assertEqual(fig._printed_percentages(fig._with_chart(item, chart)), [])
+
     def test_reconciled_values_on_the_item_are_used_when_printed_values_are_absent(self):
         item = self._figure_item(None, chart={"reconciledValues": [{"value": 30.0, "rawText": "30.0%"}]})
         result = self._run_with_item(item, self.PROSE)
