@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .config import RuntimeConfig
-from .grade_service import grade_findings
+from .grade_service import UUID_RE, grade_archived_job, grade_findings
 from .service import OWNER_RE, RuntimeService, ServiceError
 from .store import StoreBusy
 
@@ -163,6 +163,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             owner = self._owner()
             path = self._path()
+            if path == '/internal/v1/archive':
+                return self._reply(200, self._archive())
             if path == HEALTH_PATH:
                 self._reply(200, self.server.service.health())
                 return
@@ -204,12 +206,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._submit(owner)
                 return
             if path == GRADE_PATH:
-                payload = _json_body(self._read_body(JSON_LIMIT))
-                self._reply(200, grade_findings(
-                    payload.get('answerKey'), payload.get('findings'),
-                    backend_factory=getattr(self.server, 'grade_backend_factory', None),
-                    cli_socket=self.server.service.config.cli_socket))
-                return
+                return self._reply(200, self._grade(_json_body(self._read_body(JSON_LIMIT))))
             match = CANCEL_PATH.fullmatch(path)
             if match:
                 raw = self._read_body(65536, allow_missing=True)
@@ -224,6 +221,32 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(ServiceError('ai_unavailable', 503, retryable=True))
         except Exception:
             self._error(ServiceError('internal_error', 500))
+
+    def _archive(self):
+        params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        try:
+            limit, = params.pop('limit', ['100'])
+            before, = params.pop('before', [None])
+            if params or not re.fullmatch('[0-9]+', limit):
+                raise ValueError
+            return self.server.service.store.list_archive_runs(int(limit), before)
+        except ValueError:
+            raise ServiceError('invalid_request', 400) from None
+
+    def _grade(self, payload):
+        findings, job = payload.get('findings'), payload.get('jobId')
+        if (findings is None) == (job is None):
+            raise ServiceError('invalid_request', 400)
+        options = dict(backend_factory=getattr(self.server, 'grade_backend_factory', None),
+                       cli_socket=self.server.service.config.cli_socket)
+        if findings is not None:
+            return grade_findings(payload.get('answerKey'), findings, **options)
+        digest, owner = payload.get('fileHash'), payload.get('callerOwnerId')
+        if not (isinstance(job, str) and UUID_RE.fullmatch(job) and isinstance(digest, str)
+                and re.fullmatch('[0-9a-f]{64}', digest) and isinstance(owner, str) and re.fullmatch(r'atl:\S{1,124}', owner)):
+            raise ServiceError('invalid_request', 400)
+        return grade_archived_job(self.server.service.store, payload.get('answerKey'), job_id=job,
+                                  file_hash=digest, caller_owner_id=owner, **options)
 
     def _paper(self):
         if not self.server.service.config.paper_tools:

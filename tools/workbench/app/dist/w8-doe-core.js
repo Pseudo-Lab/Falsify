@@ -664,14 +664,15 @@
       run.gradeError = '';
       const findings = st.gradeInputs.get(run.runKey);
       try {
-        const data = await d.gradeWithPublishedKey(run.paperHash, findings);
+        const data = await d.gradeWithPublishedKey(run.paperHash, findings, run.jobId ? { jobId: run.jobId } : undefined);
         if (st.destroyed) return;
         run.metrics = computeRunMetrics(findings, data.answerKey, data.grading);
         run.gradeResult = { model: data.grading?.model || '' };
         run.gradeState = 'graded';
       } catch (error) {
         if (st.destroyed) return;
-        if (error?.status === 404 || error?.code === 'not_found') { run.gradeState = 'skipped'; }
+        if (error?.code === 'job_not_found') { run.gradeState = 'error'; run.gradeError = 'result_expired'; }
+        else if (error?.status === 404 || ['not_found', 'not_scoreable'].includes(error?.code)) { run.gradeState = 'skipped'; }
         else { run.gradeState = 'error'; run.gradeError = error?.code || 'grade_failed'; }
       }
       st.grading.delete(run.runKey);

@@ -732,7 +732,7 @@ function aiSetup(handler, config = { apiBase: BASE, provider: 'confluence', host
   });
 }
 
-test('aiRequest reaches only the configured AI origin and the five DOE routes', async () => {
+test('aiRequest reaches only the configured AI origin and allowed DOE and archive routes', async () => {
   const t = aiSetup(() => ({ status: 200, body: { enabled: true } }));
   const refused = [
     ['https://evil.test', '/v1/ai/capabilities', {}],
@@ -742,6 +742,11 @@ test('aiRequest reaches only the configured AI origin and the five DOE routes', 
     [AI_BASE, '/v1/ai/uploads', {}],
     [AI_BASE, '/v1/ai/capabilities', { method: 'POST' }],
     [AI_BASE, '/v1/ai/queue', { method: 'POST' }],
+    [AI_BASE, '/v1/ai/archive', { method: 'POST' }],
+    [AI_BASE, '/v1/ai/archive?limit=0', {}],
+    [AI_BASE, '/v1/ai/archive?limit=1000', {}],
+    [AI_BASE, '/v1/ai/archive?before=x&before=y', {}],
+    [AI_BASE, '/v1/ai/archive?before=' + 'x'.repeat(129), {}],
     [AI_BASE, '/v1/ai/jobs/' + JOB_ID, { method: 'DELETE' }],
   ];
   for (const [aiBase, path, opts] of refused) {
@@ -753,10 +758,31 @@ test('aiRequest reaches only the configured AI origin and the five DOE routes', 
   assert.equal((await t.api.aiRequest(AI_BASE, '/v1/ai/queue', { auth: false })).enabled, true);
   assert.equal(new URL(t.calls.at(-1).url).origin, AI_BASE);
   assert.equal(t.calls.at(-1).headers.authorization, undefined, 'public reads carry no bearer');
+  for (const query of ['', '?limit=1', '?before=cursor', '?limit=999&before=abc%3D', '?before=abc&limit=10']) {
+    const path = '/v1/ai/archive' + query;
+    await t.api.aiRequest(AI_BASE, path, { auth: false });
+    assert.equal(t.calls.at(-1).url, AI_BASE + path);
+  }
   await assert.rejects(t.api.aiRequest(AI_BASE, '/v1/ai/capabilities'), e => e.code === 'auth_required');
 
   const unconfigured = aiSetup(() => ({ status: 200, body: {} }), { apiBase: BASE, provider: 'confluence' });
   await assert.rejects(unconfigured.api.aiRequest(AI_BASE, '/v1/ai/capabilities', { auth: false }), e => e.code === 'invalid_ai_route');
+});
+
+test('published grading sends only a valid job ID or findings and honors the requested base', async () => {
+  const { api, calls } = setup({ routes: (method, path, init, defaults) =>
+    path === '/v1/w8/grade' ? { status: 200, body: {} } : defaults(method, path, init) });
+  await api.connect();
+  const fileHash = 'a'.repeat(64), findings = [{ id: 'private' }], jobId = JOB_ID.toUpperCase();
+  await api.gradeWithPublishedKey(fileHash, findings, { base: BASE, jobId });
+  assert.equal(calls.at(-1).url, BASE + '/v1/w8/grade');
+  assert.equal(calls.at(-1).method, 'POST');
+  assert.deepEqual(calls.at(-1).body, { fileHash, jobId });
+  await assert.rejects(api.gradeWithPublishedKey(fileHash, findings, { base: AI_BASE, jobId }), { code: 'auth_required' });
+  for (const opts of [undefined, { jobId: 'invalid' }]) {
+    await api.gradeWithPublishedKey(fileHash, findings, opts);
+    assert.deepEqual(calls.at(-1).body, { fileHash, findings });
+  }
 });
 
 test('aiRequest sends raw PDF bytes and JSON job bodies with the current bearer', async () => {

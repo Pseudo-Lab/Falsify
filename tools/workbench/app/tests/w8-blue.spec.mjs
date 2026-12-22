@@ -542,6 +542,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
   h1NoPoll.host.querySelector('#w8-blue-hosted-run').click();
   await new Promise(r => setTimeout(r, 40));
   assert.equal(postJobs, 3);
+  assert.equal(JSON.parse(ls.getItem(W8Blue.PENDING_STORE_KEY)).jobs[0].authSource, 'password');
   h1NoPoll.handle.destroy(); // tab closed!
 
   // Reopen in fresh instance: must GET job-pending-3 WITHOUT posting a 4th job, and persist all 14 findings!
@@ -553,6 +554,7 @@ test('hosted BLUE login, upload, poll, auto-record (5+ findings & 0 findings), s
   assert.equal(postJobs, postJobsBeforeReload); // ZERO duplicate POST!
   const restored = h2.handle.runs();
   assert.equal(restored.length, 3);
+  assert.equal(JSON.parse(ls.getItem(W8Blue.RUNS_STORE_KEY)).runs[2].authSource, 'password');
   assert.equal(restored[2].id, 'hosted-job-pending-3');
   assert.equal(restored[2].runNumber, 3);
   assert.equal(restored[2].findings.length, 14); // >12 findings preserved losslessly!
@@ -866,9 +868,9 @@ test('network failure on hosted submit keeps the idempotencyKey for the next run
 });
 
 const expiredUpload = { status: 404, body: { error: { code: 'upload_expired', retryable: false } } };
-async function hostedAttempts(responses, recoveryUpload){
+async function hostedAttempts(responses, recoveryUpload, opts = {}){
   const uploads = [], posts = [];
-  const h = createHarness({ routes: rec => {
+  const h = createHarness({ ...opts, routes: rec => {
     if(rec.path === '/v1/ai/capabilities') return { status: 200, body: CAPS };
     if(rec.path === '/v1/ai/uploads'){
       uploads.push(Buffer.from(rec.body));
@@ -2682,6 +2684,59 @@ for(const stage of ['submit', 'poll', 'refresh', 'cancel']){
     b.resolve(complete('job-B'));
     await waitFor(() => h.handle.state().runCount === 1, 'B completed');
     assert.equal(h.handle.state().activeJobId, 'job-B');
+    h.handle.destroy();
+  });
+}
+
+for(const source of ['open', 'hook', 'password', 'legacy', 'external']){
+  test(`BLUE grades ${source} runs by execution auth source and preserves the sync base`, async () => {
+    const base = 'https://sync.test', apiBase = 'https://api.falsify.test', jobId = '0123abcd-4567-89ab-cdef-0123456789ab';
+    const calls = [], server = source === 'open' || source === 'hook';
+    const team = {
+      getAnswerKeyMeta: async () => ({ available: true }),
+      gradeWithPublishedKey: async (...args) => {
+        calls.push(args);
+        throw server ? { status: 404, code: 'job_not_found' } : { status: 422, code: 'not_scoreable' };
+      }
+    };
+    const opts = { team, paperSync: { state: () => ({ syncBase: base }) } };
+    let h;
+    if(source === 'legacy' || source === 'external'){
+      const schema = W8Blue.RUNS_STORE_KEY;
+      const run = { id: 'prior', fileHash: PDF_V1_SHA, findings: FIVE_FINDINGS };
+      if(source === 'legacy') run.jobId = jobId;
+      h = createHarness({ ...opts, ls: makeStorage({ [schema]: JSON.stringify({ schema, runs: [run] }) }) });
+      await h.handle.ready;
+    }else{
+      if(source === 'hook') opts.config = { apiBase, hostedAi: { enabled: true, apiBase }, openAccess: { enabled: false } };
+      if(source === 'password'){
+        opts.openAccess = false;
+        opts.ss = makeStorage({ 'falsify.hosted-ai.session.v1': JSON.stringify({ apiBase, token: TOKEN }) });
+      }
+      const job = { id: jobId, role: 'blue', state: 'completed', result: { status: 'ok', findings: FIVE_FINDINGS } };
+      const attempt = await hostedAttempts([{ status: 200, body: { job } }], undefined, opts);
+      h = attempt.h;
+      await attempt.click();
+      assert.equal(JSON.parse(h.ls.getItem(W8Blue.RUNS_STORE_KEY)).runs[0].authSource, source);
+      if(source === 'password'){
+        h.host.querySelector('#w8-blue-logout-btn').click();
+        await tick(0);
+        assert.equal(h.ss.getItem('falsify.hosted-ai.session.v1'), null);
+      }
+    }
+    h.sandbox.FalsifyW8Grading = { canScore: () => true, summary: () => null };
+    await h.handle.refresh();
+    const grade = h.host.querySelector('#w8-blue-grade-btn');
+    assert.equal(grade.hidden, false, source);
+    grade.click();
+    await tick(0);
+    const [[hash, findings, options]] = structuredClone(calls);
+    assert.equal(hash, PDF_V1_SHA);
+    assert.deepEqual(options, server ? { base, jobId } : { base });
+    const [saved] = JSON.parse(h.ls.getItem(W8Blue.RUNS_STORE_KEY)).runs;
+    assert.deepEqual(findings, server ? undefined : W8Blue.projectGradeFindings(saved.findings));
+    assert.equal(h.host.querySelector('#w8-blue-grade-status').textContent, server
+      ? '서버 보관 기간이 만료되어 채점할 수 없어요.' : '불완전하거나 유보된 실행은 자동 채점할 수 없어요.');
     h.handle.destroy();
   });
 }

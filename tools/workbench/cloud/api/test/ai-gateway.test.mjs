@@ -95,6 +95,14 @@ async function stubFetch(url, init, env) {
   }
   if (requestUrl.hostname !== 'runtime.test') return new Response('not found', { status: 404 });
   if (mode === 'runtime-down') return new Response('down', { status: 503 });
+  if (requestUrl.pathname === '/internal/v1/archive' && method === 'GET') {
+    if (headers.get('X-Falsify-Owner-Id') !== 'system:archive-read') return reply(403, {});
+    const archive = JSON.parse(env.AI_STUB_ARCHIVE);
+    if (requestUrl.search === '?limit=100') return reply(200, archive);
+    const next = new URLSearchParams({ limit: '1', before: archive.nextBefore });
+    if (requestUrl.search === '?' + next) return reply(200, { items: [], nextBefore: 'secret' });
+    return reply(400, {});
+  }
   if (requestUrl.pathname === '/internal/v1/health' && method === 'GET') {
     const queue = env.AI_STUB_QUEUE ? JSON.parse(env.AI_STUB_QUEUE)
       : { running: 2, queued: 1, capacity: 15, byModel: { 'claude-opus-5': 2, 'unknown-secret': 9 }, ownerId: 'secret' };
@@ -3423,6 +3431,63 @@ test('an unsigned caller is still 401 when open access is off', async () => {
     const job = await publicJob(call, jobBody(UUID_A), IP_A);
     assert.equal(job.status, 401);
     assert.equal(await stubCalls(mf, '/internal/v1/uploads', 'POST'), 0);
+  });
+});
+
+test('public archive paginates and projects only public fields at every level', async () => {
+  const createdAt = '2026-12-22T00:00:00.123Z';
+  const nextBefore = createdAt + '|' + UUID_A;
+  const fields = {
+    archiveId: UUID_A, createdAt, completedAt: createdAt, durationSec: 10, paperSlot: 1, model: 'claude-opus-5',
+    effort: 'high', promptLabel: 'standard', promptSlot: 2, twoPassReq: true, useVisualReq: false,
+    externalOracleReq: true, useEvidence: true, maxCalls: 12, harnessId: 'base', engineVersion: '1', findingCount: 2,
+    gradedAt: createdAt,
+  };
+  const privateFields = {
+    job_id: 'secret', jobId: 'secret', paper_hash: 'secret', paperHash: 'secret', prompt_hash: 'secret',
+    promptHash: 'secret', harness_hash: 'secret', harnessHash: 'secret', byDefect: [1], week: 8,
+    ownerId: 'secret', filename: 'secret', findings: [], instructions: 'secret',
+  };
+  const stats = { n: 2, detected: 1, partial: 1, weightedScore: 1.5 };
+  const observed = { complete: true, calls: 4, chunks: 3, verifyPassApplied: true, visualAttached: false, oracleEnabled: false, oracleMismatches: 0 };
+  const grade = { T: 2, strictRecall: 0.5, weightedRecall: 0.75, contradiction: false, incomplete: false };
+  const item = {
+    ...fields, ...privateFields, usage: { inputTokens: 15, outputTokens: 'secret', week: 8 },
+    observed: { ...observed, week: 8, verifyPassSkippedReason: 'secret' },
+    grade: { ...grade, ...privateFields, matchedCount: privateFields, byType: {
+      D1: { ...stats, ...privateFields }, 수치: { ...stats, ...privateFields }, 'bad/key': stats, ['a'.repeat(33)]: stats, '': stats,
+    } },
+  };
+  const archive = { items: [item], nextBefore, ownerId: 'secret' };
+  await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_ARCHIVE: JSON.stringify(archive) }, async (_mf, call) => {
+    const first = await call('GET', '/v1/ai/archive');
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body, {
+      items: [{ ...fields, usage: { inputTokens: 15 }, observed, grade: { ...grade, byType: { D1: stats, 수치: stats } } }], nextBefore,
+    });
+    const second = await call('GET', '/v1/ai/archive?limit=1&before=' + encodeURIComponent(first.body.nextBefore));
+    assert.deepEqual(second.body, { items: [], nextBefore: null });
+  });
+});
+
+test('archive checks method, hosting, limit and timestamp plus v4 UUID cursor before proxying', async () => {
+  const path = '/v1/ai/archive';
+  await withApp({ AI_HOSTING_ENABLED: 'true' }, async (mf, call) => {
+    const options = await call('OPTIONS', path);
+    assert.equal(options.headers.get('Access-Control-Allow-Methods'), 'GET, OPTIONS');
+    const post = await call('POST', path);
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('Allow'), 'GET');
+    for (const query of ['limit=', 'limit=0', 'limit=101', 'limit=1.5', 'limit=x', 'before=', 'before=' + UUID_A,
+      'before=2026-12-22T00:00:00Z|' + UUID_A, 'before=2026-12-22T00:00:00.123Z|' + UUID_A.replace('-4', '-3')]) {
+      const res = await call('GET', path + '?' + query);
+      assert.equal(res.status, 400, query);
+      assert.equal(res.body.error.code, 'invalid_request');
+    }
+    assert.equal(await stubCalls(mf, '/internal/v1/archive', 'GET'), 0);
+  });
+  await withApp({ AI_HOSTING_ENABLED: 'false' }, async (_mf, call) => {
+    assert.equal((await call('GET', path)).status, 404);
   });
 });
 

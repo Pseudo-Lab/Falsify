@@ -9,16 +9,28 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+KNOWN_PRESET_HASHES = {
+    '30a8e28391b21d42bfd632f3496793f5f613a7bd281de69bc9482dbb4bb535a4': 'P0',
+    '6ed64c77d672caa5c075212f584dd6a35c6cb2d1adf0435e56e9b53b6bee6ba9': 'P0',
+    '802e8bf5574c4776929cefe10762824411bfeda0bff733ac4c307bf363977226': 'P0',
+    '82d8c444b16ad9bd964248aeeeedff0f38f6897abe1c5683426ef21324c2e5a5': 'P2',
+    'c6ae1a02de342363613b0763372e10e9ddab7fc7d00e8f6998dbe5dfd00d79a7': 'P2',
+    '8a80bea02987d5949ed2973180bd434bb07fdc3df43c5e474ad334a8305cef7e': 'P2',
+}
+_BLUE_JOBS = """ FROM jobs j INNER JOIN uploads u ON j.upload_id=u.id AND j.owner_id=u.owner_id
+                 WHERE j.state='completed' AND j.role='blue'"""
 TERMINAL_STATES = frozenset({'cancelled', 'completed', 'failed', 'interrupted'})
 ACTIVE_STATES = ('queued', 'running', 'cancelling')
 _UNSET = object()
@@ -129,91 +141,145 @@ class Store:
                 yield conn
 
     def _initialise(self):
-        conn = self._raw_connection(init=True)
-        try:
+        with contextlib.closing(self._raw_connection(init=True)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
+            version = conn.execute('PRAGMA user_version').fetchone()[0]
+            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+                raise StoreError('state_schema_unsupported')
+            conn.execute("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            meta = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
+            if meta and meta['value'] not in (str(version), str(SCHEMA_VERSION)):
+                raise StoreError('state_schema_unsupported')
+            self._migrate_schema(conn, version)
+            conn.execute('PRAGMA user_version=%d' % SCHEMA_VERSION)
+            conn.execute("INSERT INTO schema_meta(key, value) VALUES('version', ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(SCHEMA_VERSION),))
+            salt = self.state_dir / '.archive_salt'
+            if not salt.exists():
+                with tempfile.NamedTemporaryFile(dir=self.state_dir, delete=False) as tmp:
+                    tmp.write(os.urandom(32))
+                os.replace(tmp.name, salt)
+            self._salt = salt.read_bytes()
+
+    def _migrate_schema(self, conn, version):
+        conn.execute("""CREATE TABLE IF NOT EXISTS uploads (
+            id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, sha256 TEXT NOT NULL, name TEXT NOT NULL,
+            mime TEXT NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(owner_id, sha256))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+            role TEXT NOT NULL, state TEXT NOT NULL, progress TEXT NOT NULL, model TEXT NOT NULL,
+            effort TEXT NOT NULL, provider TEXT NOT NULL, usage TEXT, result TEXT, failure TEXT, provider_request_id TEXT,
+            apply_only INTEGER NOT NULL DEFAULT 0, use_evidence INTEGER NOT NULL DEFAULT 1, upload_id TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT, UNIQUE(owner_id, idempotency_key))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS artifacts (
+            id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+            owner_id TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL,
+            sha256 TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(job_id, name))""")
+        conn.execute('CREATE INDEX IF NOT EXISTS jobs_owner_state ON jobs(owner_id, state)')
+        conn.execute('CREATE INDEX IF NOT EXISTS artifacts_job ON artifacts(job_id)')
+        if version in (1, 2):
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(jobs)')}
+            for name, kind in [('apply_only', 'INTEGER NOT NULL DEFAULT 0'),
+                               ('use_evidence', 'INTEGER NOT NULL DEFAULT 1'), ('upload_id', 'TEXT')]:
+                if name not in columns:
+                    conn.execute(f'ALTER TABLE jobs ADD COLUMN {name} {kind}')
+        conn.execute("""CREATE TABLE IF NOT EXISTS archive_runs (
+            archive_id TEXT PRIMARY KEY, job_id TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL, duration_sec REAL, paper_hash TEXT NOT NULL, model TEXT NOT NULL,
+            effort TEXT NOT NULL, prompt_hash TEXT NOT NULL DEFAULT '', prompt_label TEXT NOT NULL DEFAULT 'custom',
+            two_pass_req INTEGER, use_visual_req INTEGER, external_oracle_req INTEGER,
+            use_evidence INTEGER NOT NULL DEFAULT 1, max_calls INTEGER, harness_id TEXT NOT NULL DEFAULT '',
+            harness_hash TEXT NOT NULL DEFAULT '', engine_version TEXT NOT NULL DEFAULT '',
+            finding_count INTEGER NOT NULL DEFAULT 0, usage_json TEXT, observed_json TEXT, grade_json TEXT, graded_at TEXT)""")
+        conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_cursor ON archive_runs(completed_at DESC, archive_id DESC)')
+        conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_paper ON archive_runs(paper_hash)')
+        if version < SCHEMA_VERSION:
+            self._backfill_archive_runs(conn)
+
+    def _backfill_archive_runs(self, conn):
+        for job in conn.execute('SELECT j.*, u.sha256 AS upload_sha256' + _BLUE_JOBS):
+            self._archive(conn, job, {})
+
+    @staticmethod
+    def _archive(conn, job, meta):
+        result = _load(job['result']) or {}
+        harness, cov, sensor = (result.get(k) or {} for k in ('harness', 'coverage', 'sensorSummary'))
+        visual, oracle = cov.get('visual') or {}, sensor.get('oracle') or {}
+        prompt = meta.get('prompt', harness.get('instructions', '')).replace('\r\n', '\n').replace('\r', '\n').strip()
+        digest = hashlib.sha256(prompt.encode()).hexdigest() if prompt else ''
+        duration = datetime.fromisoformat(job['completed_at']) - datetime.fromisoformat(job['created_at'])
+        conn.execute("""INSERT INTO archive_runs (archive_id, job_id, created_at, completed_at, duration_sec,
+            paper_hash, model, effort, prompt_hash, prompt_label, two_pass_req, use_visual_req, external_oracle_req,
+            use_evidence, max_calls, harness_id, harness_hash, engine_version, finding_count, usage_json, observed_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
+            (str(uuid.uuid4()), job['id'], job['created_at'], job['completed_at'], duration.total_seconds(),
+             job['upload_sha256'], job['model'], job['effort'], digest, KNOWN_PRESET_HASHES.get(digest, 'custom'),
+             meta.get('two_pass_req', 'verifyPass' in cov),
+             meta.get('use_visual_req', visual.get('requested') is True if 'visual' in cov else None),
+             meta.get('external_oracle_req', oracle.get('enabled') is True if 'oracle' in sensor else None),
+             meta.get('use_evidence', job['use_evidence']), meta.get('max_calls', harness.get('maxCalls')),
+             harness.get('id', ''), result.get('harnessHash', ''), meta.get('engine_version', ''),
+             len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle))))
+
+    @staticmethod
+    def _observed(cov, visual, oracle):
+        chunks = next((cov[k] for k in ('chunks', 'textBatches') if type(cov.get(k)) is int), None)
+        return dict(complete=cov.get('complete'), calls=cov.get('calls'), chunks=chunks,
+                    verifyPassApplied=(cov.get('verifyPass') or {}).get('applied'), visualAttached=visual.get('attached'),
+                    oracleEnabled=oracle.get('enabled'), oracleMismatches=oracle.get('mismatches'))
+
+    def _public_run(self, r):
+        def slot(key, size):
+            return hmac.new(self._salt, r[key].encode(), 'sha256').hexdigest()[:size]
+
+        def flag(key):
+            return None if r[key] is None else bool(r[key])
+
+        return dict(archiveId=r['archive_id'], createdAt=r['created_at'], completedAt=r['completed_at'],
+                    durationSec=r['duration_sec'], paperSlot='p_' + slot('paper_hash', 16), model=r['model'],
+                    effort=r['effort'], promptLabel=r['prompt_label'], promptSlot='pr_' + slot('prompt_hash', 12),
+                    twoPassReq=flag('two_pass_req'), useVisualReq=flag('use_visual_req'),
+                    externalOracleReq=flag('external_oracle_req'), useEvidence=flag('use_evidence'),
+                    maxCalls=r['max_calls'], harnessId=r['harness_id'], engineVersion=r['engine_version'],
+                    findingCount=r['finding_count'], usage=_load(r['usage_json']), observed=_load(r['observed_json']),
+                    grade=_load(r['grade_json']), gradedAt=r['graded_at'])
+
+    def list_archive_runs(self, limit=100, before=None):
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError('invalid_request')
+        query, args = 'SELECT * FROM archive_runs', ()
+        if before is not None:
             try:
-                version = conn.execute('PRAGMA user_version').fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise StoreError('state_schema_unsupported')
-                if version not in (0, 1, 2, SCHEMA_VERSION):
-                    raise StoreError('state_schema_unsupported')
-                conn.execute("""CREATE TABLE IF NOT EXISTS schema_meta (
-                    key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
-                meta_row = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
-                if meta_row is not None:
-                    try:
-                        recorded = int(meta_row['value'])
-                    except (TypeError, ValueError):
-                        raise StoreError('state_schema_unsupported') from None
-                    if recorded not in (version, SCHEMA_VERSION):
-                        raise StoreError('state_schema_unsupported')
-                conn.execute("""CREATE TABLE IF NOT EXISTS uploads (
-                    id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    mime TEXT NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(owner_id, sha256))""")
-                conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    request_hash TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    progress TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    effort TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    usage TEXT,
-                    result TEXT,
-                    failure TEXT,
-                    provider_request_id TEXT,
-                    apply_only INTEGER NOT NULL DEFAULT 0,
-                    use_evidence INTEGER NOT NULL DEFAULT 1,
-                    upload_id TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    completed_at TEXT,
-                    UNIQUE(owner_id, idempotency_key))""")
-                conn.execute("""CREATE TABLE IF NOT EXISTS artifacts (
-                    id TEXT PRIMARY KEY,
-                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
-                    owner_id TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    mime TEXT NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(job_id, name))""")
-                conn.execute('CREATE INDEX IF NOT EXISTS jobs_owner_state ON jobs(owner_id, state)')
-                conn.execute('CREATE INDEX IF NOT EXISTS artifacts_job ON artifacts(job_id)')
-                if version == 1:
-                    columns = {row['name'] for row in
-                               conn.execute('PRAGMA table_info(jobs)').fetchall()}
-                    if 'apply_only' not in columns:
-                        conn.execute('ALTER TABLE jobs ADD COLUMN apply_only INTEGER NOT NULL DEFAULT 0')
-                    if 'use_evidence' not in columns:
-                        conn.execute('ALTER TABLE jobs ADD COLUMN use_evidence INTEGER NOT NULL DEFAULT 1')
-                if version in (1, 2):
-                    columns = {row['name'] for row in
-                               conn.execute('PRAGMA table_info(jobs)').fetchall()}
-                    if 'upload_id' not in columns:
-                        conn.execute('ALTER TABLE jobs ADD COLUMN upload_id TEXT')
-                if version in (0, 1, 2):
-                    conn.execute('PRAGMA user_version=%d' % SCHEMA_VERSION)
-                conn.execute("INSERT INTO schema_meta(key, value) VALUES('version', ?) "
-                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (str(SCHEMA_VERSION),))
-                conn.execute('COMMIT')
-            except BaseException:
-                conn.execute('ROLLBACK')
-                raise
-        finally:
-            conn.close()
+                stamp, aid = before.split('|')
+                dt = datetime.fromisoformat(stamp)
+                if dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z' != stamp or str(uuid.UUID(aid, version=4)) != aid:
+                    raise ValueError
+            except (AttributeError, ValueError):
+                raise ValueError('invalid_request') from None
+            query, args = query + ' WHERE (completed_at, archive_id) < (?, ?)', (stamp, aid)
+        with self._read() as conn:
+            rows = conn.execute(query + ' ORDER BY completed_at DESC, archive_id DESC LIMIT ?', (*args, limit + 1)).fetchall()
+        items = [self._public_run(row) for row in rows[:limit]]
+        cursor = items[-1]['completedAt'] + '|' + items[-1]['archiveId'] if len(rows) > limit else None
+        return dict(items=items, nextBefore=cursor)
+
+    def get_blue_job_for_grade(self, job_id, paper_hash, allowed_owners=None):
+        with self._read() as conn:
+            row = conn.execute('SELECT j.id, j.owner_id, j.result, u.sha256' + _BLUE_JOBS +
+                               ' AND j.id=? AND u.sha256=?', (job_id, paper_hash)).fetchone()
+        if row and (allowed_owners is None or row['owner_id'] in allowed_owners):
+            return _load(row['result'])
+
+    def record_archive_grade(self, job_id, paper_hash, grade_metrics):
+        with self._write() as conn:
+            return conn.execute("""UPDATE archive_runs SET grade_json=?, graded_at=?
+                WHERE job_id=? AND paper_hash=? AND grade_json IS NULL""",
+                (_dump(grade_metrics), utc_now(), job_id, paper_hash)).rowcount == 1
+
+    def list_ungraded_live_blue_jobs(self):
+        with self._read() as conn:
+            return [tuple(row) for row in conn.execute("""SELECT a.job_id, a.paper_hash FROM archive_runs a
+                INNER JOIN jobs j ON a.job_id=j.id WHERE a.grade_json IS NULL AND j.state='completed' AND j.role='blue'""")]
 
     # ---------------------------------------------------------------------- blobs
     def _blob_path(self, sha):
@@ -510,7 +576,7 @@ class Store:
 
     def complete_job(self, owner_id, job_id, *, result, result_bytes, usage,
                      provider_request_id=None, artifact_name='review.json',
-                     artifact_mime='application/json', progress=None):
+                     artifact_mime='application/json', progress=None, archive_meta=None):
         """Atomically persist the final progress, result and review artifact, then mark completed."""
         raw = bytes(result_bytes)
         now = utc_now()
@@ -522,17 +588,13 @@ class Store:
             if row['state'] != 'running':
                 return False
             sha = self._write_blob(raw)
-            fields = ["state='completed'", 'result=?', 'usage=?', 'provider_request_id=?',
-                      'completed_at=?', 'updated_at=?']
-            params = [_dump(result), _dump(usage) if usage is not None else None,
-                      provider_request_id, now, now]
-            if progress is not None:
-                fields.insert(1, 'progress=?')
-                params.insert(0, _dump(progress))
-            params.extend([job_id, owner_id])
-            conn.execute(
-                'UPDATE jobs SET ' + ', '.join(fields) +
-                " WHERE id=? AND owner_id=? AND state='running'", params)
+            conn.execute("""UPDATE jobs SET state='completed', progress=COALESCE(?, progress), result=?, usage=?,
+                         provider_request_id=?, completed_at=?, updated_at=? WHERE id=? AND owner_id=? AND state='running'""",
+                         (_dump(progress) if progress is not None else None, _dump(result),
+                          _dump(usage) if usage is not None else None, provider_request_id, now, now, job_id, owner_id))
+            if archive_meta is not None:
+                for job in conn.execute('SELECT j.*, u.sha256 AS upload_sha256' + _BLUE_JOBS + ' AND j.id=?', (job_id,)):
+                    self._archive(conn, job, archive_meta)
             self._insert_artifact(conn, owner_id, job_id, artifact_name, artifact_mime,
                                   sha, len(raw), now)
             return True

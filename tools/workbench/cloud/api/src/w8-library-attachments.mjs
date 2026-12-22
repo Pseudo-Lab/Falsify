@@ -10,7 +10,7 @@ import {
   confluenceInternal,
 } from './confluence.mjs';
 import { paperSyncConfig } from './w8-paper-sync.mjs';
-import { AiError } from './ai-identity.mjs';
+import { AiError, atlassianOwner } from './ai-identity.mjs';
 import { gradeRuntime } from './ai-runtime-client.mjs';
 
 const CURSOR_PURPOSE = 'falsify.w8-library-attachments.cursor.v1';
@@ -28,6 +28,7 @@ const PAGE_LIMIT = 25;
 export const MAX_BLUE_PROMPT_BYTES = 64 * 1024;
 const ANSWER_KEY_TITLE = /^answer-key-[A-Za-z0-9_-]+\.json$/i;
 const FILE_HASH_RE = /^[0-9a-f]{64}$/i;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_ANSWER_KEY_BYTES = 512 * 1024;
 const MAX_ANSWER_KEY_PAGES = 4;
 const ANSWER_KEY_CONCURRENCY = 5;
@@ -529,24 +530,38 @@ export async function handleW8AnswerKeys(ctx, session) {
   return json(200, { ok: true, available: true, week: key.week, defectCount: key.defects.length });
 }
 
+async function gradeInput(ctx, session, body) {
+  const hasFindings = Array.isArray(body.findings);
+  const hasJobId = typeof body.jobId === 'string' && UUID_RE.test(body.jobId);
+  if (body.findings !== undefined && !hasFindings) fail(400, 'invalid_request');
+  if (body.jobId !== undefined && !hasJobId) fail(400, 'invalid_request');
+  if (hasFindings === hasJobId) fail(400, 'invalid_request');
+  if (hasFindings) return { findings: body.findings };
+  const user = await confluenceInternal.currentUserOf(ctx, session);
+  if (!user?.accountId) fail(401, 'unauthorized');
+  const callerOwnerId = await atlassianOwner(session.cloudId, user.accountId);
+  return { jobId: body.jobId, fileHash: body.fileHash.toLowerCase(), callerOwnerId };
+}
+
 export async function handleW8Grade(ctx, session) {
   const body = await confluenceInternal.readRequestJson(ctx.request, MAX_GRADE_BODY_BYTES, ctx.budget?.signal);
-  if (typeof body.fileHash !== 'string' || !FILE_HASH_RE.test(body.fileHash) || !Array.isArray(body.findings)) {
-    fail(400, 'invalid_request');
-  }
+  if (typeof body.fileHash !== 'string' || !FILE_HASH_RE.test(body.fileHash)) fail(400, 'invalid_request');
+  const input = await gradeInput(ctx, session, body);
   const { cfg } = await requireAttachmentsContext(ctx, session, false);
   const answerKey = await findPublishedAnswerKey(ctx, session, cfg, body.fileHash.toLowerCase());
   if (!answerKey) fail(404, 'not_found');
   let grading;
   try {
-    grading = await gradeRuntime(ctx.env, { ownerId: GRADE_OWNER_ID, answerKey, findings: body.findings, timeoutMs: 45000 });
+    grading = await gradeRuntime(ctx.env, { ownerId: GRADE_OWNER_ID, answerKey, ...input, timeoutMs: 45000 });
   } catch (err) {
     if (!(err instanceof AiError)) throw err;
+    if (err.code === 'job_not_found') fail(404, 'job_not_found');
+    if (err.code === 'not_scoreable') fail(422, 'not_scoreable');
     if (err.code === 'grade_auth_unavailable') fail(503, 'grade_auth_unavailable');
     if (err.status === 400) fail(400, 'invalid_request');
     if (err.status === 413) fail(413, 'payload_too_large');
     if (err.status === 429) fail(429, 'rate_limited', err.headers || {});
-    // A runtime 404 is our outage, never "no answer key": that 404 is decided above.
+    // A generic runtime 404 still means our upstream is unavailable.
     fail(503, 'upstream_unavailable');
   }
   return json(200, { ok: true, answerKey, grading });

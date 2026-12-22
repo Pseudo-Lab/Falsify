@@ -52,7 +52,7 @@
 .w8-doe-customs { display: grid; gap: 10px; }
 .w8-doe-customs:empty { display: none; }
 .w8-doe-custom { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 10px; align-items: start; }
-.w8-doe-custom > .booth-klab { grid-column: 1 / -1; }
+.w8-doe-custom > .w8-doe-check { grid-column: 1 / -1; }
 .w8-doe-custom textarea { width: 100%; min-height: 96px; padding: 8px 10px; border: 1px solid var(--ev-line); border-radius: 8px; background: var(--ev-card); font: inherit; font-size: 13px; line-height: 1.5; color: var(--ev-ink); resize: vertical; }
 #w8-doe-add-prompt { justify-self: start; }
 
@@ -110,7 +110,51 @@
 /* Entry points on the landing page and desk bar. */
 .booth button.booth-desk-rec { border: 0; border-left: 1px solid var(--ev-hair); background: transparent; font: inherit; font-size: 13px; cursor: pointer; }
 
+/* Cumulative BLUE archive */
+.w8-doe-tabs, .w8-an-toggle { display: flex; gap: 4px; }
+.w8-an-toggle .booth-btn.slim { padding: 0 8px; font-size: 12px; }
+.w8-doe-tabs { padding-bottom: 8px; border-bottom: 1px solid var(--ev-hair); }
+.w8-doe-tabs .booth-btn[aria-selected="true"], .w8-an-toggle .booth-btn[aria-pressed="true"] {
+  color: var(--ev-card); background: var(--ev-ink); border-color: var(--ev-ink); }
+.w8-doe-panel:not([hidden]), .w8-an-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.w8-an-content:empty { display: none; }
+#w8-an-kpis { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--ev-hair);
+  background: var(--ev-card); border-radius: 10px; color: var(--ev-muted); font-size: 12px; }
+#w8-an-kpis > div { padding: 12px 16px; }
+#w8-an-kpis strong { display: block; margin-top: 4px; font: 600 22px var(--ev-mono); color: var(--ev-ink); }
+.w8-an-plots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.w8-an-plots .w8-doe-card { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: minmax(44px, auto) 1fr; align-items: center; }
+.w8-an-plots .w8-doe-card > :last-child { grid-column: 1 / -1; }
+.w8-an-empty { display: grid; align-items: center; min-height: 180px; padding: 20px; line-height: 1.75; word-break: keep-all; }
+.w8-an-plots svg { display: block; width: 100%; height: auto; stroke: none; stroke-linecap: butt; }
+.w8-an-plots text { fill: var(--ev-ink-2); font-size: 14px; }
+.w8-an-plots line { stroke: var(--ev-hair); stroke-width: 1; }
+.w8-an-frontier { fill: none; stroke: var(--ev-pass); stroke-width: 2; }
+.w8-an-point { fill: var(--ev-line); stroke: var(--ev-card); stroke-width: 1.5; cursor: pointer; }
+.w8-an-point.is-frontier { fill: var(--ev-pass); }
+.w8-an-point.is-champion { stroke: var(--ev-ink); stroke-width: 3; stroke-dasharray: 4 2; }
+.w8-an-point.is-selected, .w8-an-point:hover { fill: var(--ev-mark); stroke: var(--ev-ink); stroke-width: 3; }
+.w8-an-point:focus-visible { outline: 2px solid var(--ev-ink); outline-offset: 3px; }
+#w8-an-inspector { overflow-wrap: anywhere; line-height: 1.7; border-left: 3px solid var(--ev-pass); }
+.w8-an-content .w8-doe-scroll { max-height: 460px; }
+.w8-an-content .w8-doe-table { font-variant-numeric: tabular-nums; }
+.w8-an-content .w8-doe-table td, .w8-an-content .w8-doe-table th { padding: 6px 8px; }
+.w8-an-content .w8-doe-table tbody tr:hover { background: var(--ev-soft); }
+#w8-an-leaderboard { min-width: 0; }
+#w8-an-leaderboard td:first-child { min-width: 180px; max-width: 250px; white-space: normal; overflow-wrap: anywhere; }
+.w8-an-badge-champion { background: var(--ev-ink); color: var(--ev-card); }
+.w8-an-badge-promote { color: var(--ev-pass); font-weight: 700; }
+.w8-an-badge-hold { color: var(--ev-ink-2); }
+.w8-an-badge-reject { color: var(--ev-fail); }
+#w8-an-filter-model { max-width: 100%; min-height: 32px; border: 1px solid var(--ev-line); border-radius: 6px;
+  padding: 4px 8px; background: var(--ev-card); color: var(--ev-ink); }
+
+@media (max-width: 760px) {
+  .w8-an-plots { grid-template-columns: minmax(0, 1fr); }
+}
 @media (max-width: 640px) {
+  #w8-an-kpis { grid-template-columns: repeat(2, 1fr); }
+  .w8-an-plots text { font-size: 15px; }
   .w8-doe-card { padding: 14px 12px; }
   .w8-doe-fieldset > .w8-doe-field { grid-template-columns: minmax(0, 1fr); }
   .w8-doe-effects { grid-template-columns: minmax(0, 1fr); }

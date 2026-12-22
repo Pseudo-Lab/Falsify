@@ -79,6 +79,8 @@ const MESSAGES = {
   upstream_unavailable: 'Atlassian could not be reached.',
   upstream_invalid: 'Atlassian returned a response this gateway will not follow.',
   not_found: 'Not found.',
+  job_not_found: 'The grading job was not found.',
+  not_scoreable: 'This job cannot be scored.',
   method_not_allowed: 'Method not allowed.',
   internal_error: 'Internal error.',
 };

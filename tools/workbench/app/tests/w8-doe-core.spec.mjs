@@ -287,8 +287,8 @@ function harness({ runs, authMode = 'atl', aiAuth, handlers = {}, grade, gen = {
     return (handlers[call.route] || defaults[call.route])(call, calls, defaults);
   };
   const grades = [];
-  const gradeWithPublishedKey = grade === null ? null : async (fileHash, findings) => {
-    grades.push({ fileHash, findings });
+  const gradeWithPublishedKey = grade === null ? null : async (fileHash, findings, opts) => {
+    grades.push({ fileHash, findings, opts });
     return (grade || (() => GRADED))(grades.length);
   };
   const store = storage || new Map();
@@ -514,6 +514,22 @@ test('unsigned AI batches (open-access or public) never pause on Confluence conn
   assert.equal(rejected.runner.getState().authPaused, false, 'unsigned AI 401 fails plainly instead of blaming Confluence');
   assert.equal(rejected.runner.getRuns()[0].state, 'failed');
   assert.equal(rejected.runner.getRuns()[0].error, 'unauthorized');
+});
+
+test('hosted grading forwards the job and distinguishes expired results from skipped grades', async () => {
+  for (const [status, code, state, error] of [
+    [404, 'job_not_found', 'error', 'result_expired'],
+    [404, 'not_found', 'skipped', ''],
+    [422, 'not_scoreable', 'skipped', ''],
+  ]) {
+    const runs = plan(), h = harness({ runs, grade: () => { throw { status, code }; } });
+    await h.start();
+    await h.clock.advance(2000);
+    const [run] = runs;
+    assert.ok(run.jobId);
+    assert.deepEqual(h.grades[0].opts, { jobId: run.jobId });
+    assert.deepEqual([run.state, run.gradeState, run.gradeError], ['completed', state, error]);
+  }
 });
 
 test('grading runs two at a time, a grading failure keeps the BLUE result and retryGrade only regrades', async () => {

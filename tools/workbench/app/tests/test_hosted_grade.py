@@ -1,6 +1,10 @@
 """Offline tests for POST /internal/v1/grade (answer-key grading of BLUE findings)."""
 
 import http.client
+import io
+import subprocess
+import uuid
+from unittest.mock import patch
 import json
 import sys
 import tempfile
@@ -14,7 +18,9 @@ if str(LOCAL) not in sys.path:
     sys.path.insert(0, str(LOCAL))
 
 from hosted_runtime import RuntimeConfig, RuntimeService, ServiceError, create_server
-from hosted_runtime.grade_service import GRADE_MODEL, grade_findings
+from hosted_runtime import backfill_grade
+from hosted_runtime.grade_service import (GRADE_MODEL, can_score_result, compute_run_metrics,
+                                           grade_findings, project_hosted_findings)
 
 TOKEN = 'test-service-token-0123456789'
 KEY = {
@@ -139,6 +145,56 @@ class GradeTests(unittest.TestCase):
                              ('invalid_request', 400))
 
 
+class MetricParityTests(unittest.TestCase):
+    def compare_js(self, raw, key, grading):
+        script = """
+        const blue = require('./app/dist/w8-blue.js'), doe = require('./app/dist/w8-doe-core.js');
+        const [raw,key,grading] = JSON.parse(require('fs').readFileSync(0,'utf8'));
+        const projected = blue.projectGradeFindings(raw.map((r,i)=>blue.normalizeHostedFinding(r,i,[])));
+        const {byDefect,U_count,...metrics} = doe.computeRunMetrics(projected,key,grading);
+        const byType = {};
+        for (const kind of new Set(byDefect.map(d => d.findingType).filter(Boolean))) {
+          const defects = key.defects.filter(d=>d.findingType===kind);
+          const {T,detected,partial,weightedScore} =
+            doe.computeRunMetrics(projected,{defects},grading);
+          byType[kind] = {n:T,detected,partial,weightedScore};
+        }
+        console.log(JSON.stringify([projected,{...metrics,unmatched:U_count,byType}]));
+        """
+        out = subprocess.check_output(['node', '-e', script], cwd=ROOT, input=json.dumps([raw, key, grading]).encode())
+        js_findings, js_metrics = json.loads(out)
+        findings = project_hosted_findings(raw)
+        self.assertEqual([{k: v for k, v in f.items() if k != 'page'} for f in findings], js_findings)
+        self.assertEqual(compute_run_metrics(findings, key, grading), js_metrics)
+
+    def test_doe_unique_matches_exclusions_contradiction_and_incomplete(self):
+        key = {'defects': [
+            dict(defectId='D1', findingType='수치', difficulty='easy', externalLookupRequired=False),
+            dict(defectId='D2', findingType='수치', difficulty='hard', externalLookupRequired=True),
+            dict(id='D3', findingType='인용'), dict(defectId='D4', findingType='인용')]}
+        raw = [dict(id=f) for f in ['F1', 'F1', 'F2', 'F3', 'F4', 'F5']]
+        items = [dict(defectId='D1', verdict='detected', matchedFindingIds=['F1', 'GHOST']),
+                 dict(defectId='D2', verdict='partial', matchedFindingIds=['F2']),
+                 dict(defectId='D3', verdict='missed', matchedFindingIds=[]), dict(defectId='D4', verdict='missed')]
+        grading = dict(items=items, excludedMatches=[dict(findingId=f) for f in ['F2', 'F3', 'NOT_GRADED']])
+        self.compare_js(raw, key, grading)
+        self.compare_js(raw, key, dict(grading, items=items[:3] + [dict(items[3], matchedFindingIds=['F4'])]))
+        self.compare_js([], key, dict(items=items[:2]))
+        self.compare_js([], key, grading)
+
+    def test_raw_ids_and_scoreability(self):
+        raw = [dict(id='p1', segmentId='p3-a', evidence=[dict(text=' q ', page=5, reason=' ok ')]),
+               dict(id=str(uuid.uuid4()), summary='  trimmed  '), dict(id='external-1', status='unresolved'),
+               dict(id='p4', reportNumber=' R4 '), dict(verdictLabel='맞음'), dict(status='REJECTED'), {}]
+        self.assertEqual([f['id'] for f in project_hosted_findings(raw)], ['F-1', 'F-2', 'F-3', 'R4', 'F-7'])
+        self.compare_js(raw, KEY, dict(items=[item('D1', 'partial', ['F-1']), item('D2', 'detected', ['R4'])]))
+        self.assertTrue(can_score_result(dict(findings=raw, status='ok')))
+        self.assertFalse(can_score_result(dict(findings=raw, status='abstain', coverage=dict(complete=True))))
+        for cov in [dict(complete=False), dict(batchStatuses=['ok', 'abstain']),
+                    dict(resultCoverage=dict(rejectedItems=[dict(code='model_refusal')]))]:
+            self.assertFalse(can_score_result(dict(findings=raw, coverage=cov)))
+
+
 class GradeHttpTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -165,6 +221,66 @@ class GradeHttpTests(unittest.TestCase):
             return response.status, json.loads(response.read())
         finally:
             connection.close()
+
+    def completed(self, owner='atl:owner', status='ok', paper=b'paper'):
+        store = self.server.service.store
+        upload, _ = store.put_upload(owner, 'private.pdf', 'application/pdf', paper)
+        job = str(uuid.uuid4())
+        store.create_job(owner_id=owner, job_id=job, idempotency_key=job, request_hash=job,
+                         role='blue', model='m', effort='high', provider='cli', progress={}, upload_id=upload['id'])
+        store.transition(owner, job, ['queued'], 'running')
+        result = dict(findings=FINDINGS, status=status, coverage=dict(complete=True))
+        store.complete_job(owner, job, result=result, result_bytes=json.dumps(result).encode(), usage=None,
+                           archive_meta=dict(prompt='private'))
+        return dict(answerKey=KEY, jobId=job, fileHash=upload['sha256'], callerOwnerId='atl:owner')
+
+    def test_verified_grade_ownership_and_first_grade_wins(self):
+        payload = self.completed()
+        store = self.server.service.store
+        for bad in [dict(payload, findings=[]), dict(answerKey=KEY), dict(payload, jobId='invalid'),
+                    dict(payload, fileHash='A' * 64), dict(payload, callerOwnerId='atl:'),
+                    dict(payload, callerOwnerId='atl:a b'), dict(payload, callerOwnerId='pub:open')]:
+            self.assertEqual(self.post(json.dumps(bad))[0], 400)
+        for bad in [dict(payload, callerOwnerId='atl:other'), dict(payload, fileHash='0' * 64)]:
+            status, body = self.post(json.dumps(bad))
+            self.assertEqual((status, body['error']['code']), (404, 'job_not_found'))
+        self.assertEqual(self.post(json.dumps(dict(answerKey=KEY, findings=FINDINGS)))[0], 200)
+        self.assertIsNone(store.list_archive_runs()['items'][0]['grade'])
+        self.assertEqual(self.post(json.dumps(payload))[0], 200)
+        first = store.list_archive_runs()
+        self.assertEqual(first['items'][0]['grade']['detected'], 1)
+        for field in ('byDefect', 'defectId', 'week', 'private', 'ownerId', 'jobId', payload['fileHash']):
+            self.assertNotIn(field, json.dumps(first))
+        self.server.grade_backend_factory = lambda: FakeBackend(
+            dict(items=[item('D1'), item('D2')], excludedMatches=[]))
+        status, body = self.post(json.dumps(payload))
+        self.assertEqual((status, body['items'][0]['verdict']), (200, 'missed'))
+        self.assertEqual(store.list_archive_runs(), first)
+        self.assertEqual(self.post(json.dumps(self.completed('pub:open')))[0], 200)
+        status, body = self.post(json.dumps(self.completed(status='abstain')))
+        self.assertEqual((status, body['error']['code']), (422, 'not_scoreable'))
+
+    def test_backfill_cli_map_directory_and_dry_run(self):
+        payload = self.completed()
+        self.completed(status='abstain')
+        self.completed(paper=b'unmatched')
+        store = self.server.service.store
+        keys = store.state_dir / 'keys'
+        keys.mkdir()
+        (keys / 'paper.json').write_text(json.dumps(dict(KEY, paper=dict(fileHash=payload['fileHash']))))
+        mapping = store.state_dir / 'map.json'
+        mapping.write_text(json.dumps({payload['fileHash']: KEY}))
+        backend = self.server.grade_backend_factory()
+        counts = dict(total_ungraded=3, matched=2, graded=0, skipped_not_scoreable=0, errors=0)
+        with patch('hosted_runtime.grade_service._default_backend', return_value=backend) as factory:
+            for path, flags, expected in [(mapping, ['--dry-run'], counts),
+                                          (keys, [], dict(counts, graded=1, skipped_not_scoreable=1))]:
+                with patch('sys.stdout', new_callable=io.StringIO) as output:
+                    backfill_grade.main(['--state-dir', str(store.state_dir), '--answer-keys', str(path),
+                                         '--cli-socket', 'stub', *flags])
+                    self.assertEqual(json.loads(output.getvalue()), expected)
+        factory.assert_called_once_with('stub')
+        self.assertEqual(len(store.list_ungraded_live_blue_jobs()), 2)
 
     def test_grade_route(self):
         status, body = self.post(json.dumps({'answerKey': KEY, 'findings': FINDINGS}))

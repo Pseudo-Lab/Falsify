@@ -24,6 +24,7 @@
   const AI_ROUTES = [
     ['GET', /^\/v1\/ai\/capabilities$/],
     ['GET', /^\/v1\/ai\/queue$/],
+    ['GET', /^\/v1\/ai\/archive(?:\?(?:limit=[1-9][0-9]{0,2}(?:&before=[^&\s]{1,128})?|before=[^&\s]{1,128}(?:&limit=[1-9][0-9]{0,2})?))?$/],
     ['POST', /^\/v1\/ai\/uploads$/],
     ['POST', /^\/v1\/ai\/jobs$/],
     ['GET', new RegExp('^/v1/ai/jobs/' + JOB_ID + '$')],
@@ -56,6 +57,8 @@
     write_partial: '제출이 중간에 멈췄습니다. 다시 제출하면 완료된 단계를 재사용하고 남은 단계만 마칩니다.',
     write_unknown: '제출 응답이 끊겼습니다. 다시 제출하면 원격 상태를 대조해 남은 단계만 마칩니다.',
     archive_conflict: '같은 이름의 기존 페이지와 충돌했습니다.',
+    job_not_found: '서버 보관 기간이 만료되어 채점할 수 없어요.',
+    not_scoreable: '불완전하거나 유보된 실행은 자동 채점할 수 없어요.',
     payload_too_large: '제출 크기가 6 MiB 한도를 넘습니다.',
     rate_limited: '요청이 몰렸습니다. 잠시 뒤 다시 제출하세요.',
     session_expired: 'Atlassian 연결이 만료되었습니다. 다시 연결한 뒤 제출하세요.',
@@ -867,8 +870,11 @@
       return paperRequest('GET', '/v1/w8/answer-keys?list=1', { base });
     }
 
-    function gradeWithPublishedKey(fileHash, findings, { base } = {}) {
-      return paperRequest('POST', '/v1/w8/grade', { base, body: { fileHash: answerKeyHash(fileHash), findings } });
+    function gradeWithPublishedKey(fileHash, findings, opts = {}) {
+      const hash = answerKeyHash(fileHash);
+      const jobId = typeof opts?.jobId === 'string' && new RegExp('^' + JOB_ID + '$', 'i').test(opts.jobId) ? opts.jobId : '';
+      const body = jobId ? { fileHash: hash, jobId } : { fileHash: hash, findings };
+      return paperRequest('POST', '/v1/w8/grade', { body, base: opts?.base });
     }
 
     function historyPath(source) {

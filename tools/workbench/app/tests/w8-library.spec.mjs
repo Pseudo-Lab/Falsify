@@ -317,9 +317,9 @@ test('static hygiene, regenerated workbench.html, attachments section, and local
   assert.match(WORKBENCH_HTML_SRC, /src="w8-library\.js\?v=[0-9a-f]{12}"/);
   assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<script src="([\w-]+)\.js\?v=[0-9a-f]{12}" defer><\/script>/g)].map(m => m[1]), [
     'cloud-config', 'document-import', 'document-preview', 'paper-edits', 'blue-defect-sensor-core', 'external-proposals', 'blind-pdf', 'external-red', 'paper-anchors', 'external-exchange', 'browser-pdf', 'paragraph-pdf', 'paper-workspace', 'prompt-instructions',
-    'booth-edits', 'w8-search', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'
+    'booth-edits', 'w8-search', 'booth-recipe', 'booth-myai', 'booth-pageedit', 'w8-paper', 'w8-paper-links', 'w8-matcher', 'w8-blue', 'w8-csv', 'w8-red-key', 'w8-team', 'w8-paper-sync', 'w8-library', 'w8-history', 'w8-grading', 'blue-paper-reader', 'w8-doe-core', 'w8-doe-analytics', 'w8-doe-analytics-ui', 'w8-doe-ui', 'w8-workbench'
   ]);
-  assert.equal(WORKBENCH_HTML_SRC.match(/<script\b/g).length, 34);
+  assert.equal(WORKBENCH_HTML_SRC.match(/<script\b/g).length, 36);
   assert.deepEqual([...WORKBENCH_HTML_SRC.matchAll(/<link rel="stylesheet" href="([\w-]+\.css)\?v=[0-9a-f]{12}">/g)].map(m => m[1]), [
     'styles.css', 'document-red.css', 'experiment-ledger.css', 'hosted-ai.css', 'paper-workspace.css', 'external-blue-ui.css', 'blue-defect-sensor.css', 'event-theme.css', 'booth.css', 'booth-recipe.css', 'booth-myai.css', 'booth-pageedit.css', 'blue-paper-reader.css', 'w8-workbench.css', 'w8-doe.css'
   ]);

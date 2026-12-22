@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from .service import ServiceError
 
@@ -134,3 +135,123 @@ def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=Non
             raise ServiceError('invalid_request', 400, retryable=False)
         raise ServiceError('ai_unavailable', 503, retryable=True)
     return _format_output(result['response'], defect_ids, findings, excluded)
+
+
+UUID_RE = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', re.I)
+
+
+def can_score_result(result):
+    cov = result.get('coverage') or {}
+    rejected = (cov.get('resultCoverage') or {}).get('rejectedItems') or []
+    return (isinstance(result.get('findings'), list) and not result.get('partial')
+            and (not result.get('status') or result['status'] == 'ok') and cov.get('complete') is not False
+            and all(s == 'ok' for s in cov.get('batchStatuses') or [])
+            and not any(r.get('code') in ('model_abstain', 'model_refusal') for r in rejected))
+
+
+def clean_str(value, max_len=None):
+    return '' if value is None else str(value).strip()[:max_len]
+
+
+def clean_finding_id(item, index):
+    raw = clean_str(item.get('id'), 80)
+    internal = not raw or UUID_RE.fullmatch(raw) or raw.startswith('external-') or re.fullmatch(r'p[0-9]+', raw)
+    return clean_str(item.get('reportNumber'), 80) or (f'F-{index + 1}' if internal else raw)
+
+
+def _page_index(src):
+    idx, page = src.get('pageIndex'), src.get('page')
+    if type(idx) is int and idx >= 0:
+        return idx
+    if type(page) is int and page >= 1:
+        return page - 1
+    segment = clean_str(src.get('segmentId'))
+    label = src.get('locationLabel') or src.get('label') or ''
+    for pattern, text, offset in [(r'^(\d{1,6})\s*(?:쪽|p(?:age)?\.?)?$', clean_str(page), 1),
+                                  (r'^ocr-page-(\d{1,6})$', segment, 0),
+                                  (r'^(?:p(\d{1,6})-[a-z0-9]|page-(\d{1,6})$)', segment, 1),
+                                  (r'(?:PDF\s*p\.?|page|p\.)\s*(\d{1,6})\b|\b(\d{1,6})\s*쪽', label, 1)]:
+        match = re.search(pattern, text, re.I | re.ASCII)
+        if match and int(match[match.lastindex]) >= offset:
+            return int(match[match.lastindex]) - offset
+
+
+def _evidence(raw):
+    for entry in raw if isinstance(raw, list) else [raw]:
+        if isinstance(entry, str) and entry.strip():
+            yield dict(quote=entry.strip(), relation='')
+        if not isinstance(entry, dict):
+            continue
+        quote = clean_str(entry.get('quote', entry.get('text')))
+        relation = clean_str(entry.get('relation', entry.get('reason', entry.get('detail'))))
+        relation = relation or ' · '.join(filter(None, (clean_str(entry.get(k)) for k in ('label', 'title', 'doi', 'url'))))
+        if quote or relation:
+            page = _page_index(entry)
+            yield dict(quote=quote, relation=relation, **({} if page is None else {'pageIndex': page}))
+
+
+def project_hosted_findings(raw_findings):
+    findings = []
+    for index, item in enumerate(raw_findings):
+        src = item if isinstance(item, dict) else dict(rationale=item)
+        verdict = clean_str(src.get('verdictLabel') or src.get('verdict'), 80)
+        if verdict == '맞음' or clean_str(src.get('status') or src.get('state'), 40).lower() == 'rejected':
+            continue
+        label = clean_str(src.get('label'), 240)
+        location = clean_str(src.get('locationLabel') or src.get('location'), 240)
+        findings.append(dict(id=clean_finding_id(src, index), page=src.get('page'), pageIndex=_page_index(src),
+            locationLabel=location or ('' if re.fullmatch(r'구간 [0-9]+', label) else label), verdictLabel=verdict,
+            findingType=clean_str(src.get('findingType') or src.get('defectFamily') or src.get('type'), 120),
+            quote=clean_str(src.get('quote') or src.get('sourceQuote')), evidence=list(_evidence(src.get('evidence'))),
+            rationale=clean_str(src.get('rationale') or src.get('summary') or src.get('message'))))
+    return findings
+
+
+def _recall(verdicts):
+    total, detected, partial = len(verdicts), verdicts.count('detected'), verdicts.count('partial')
+    score = detected + 0.5 * partial
+    return dict(T=total, detected=detected, partial=partial, missed=total - detected - partial,
+                weightedScore=score, strictRecall=detected / total if total else None,
+                weightedRecall=score / total if total else None)
+
+
+def compute_run_metrics(grade_findings, answer_key, grading):
+    findings = {f['id'] for f in grade_findings if isinstance(f.get('id'), str) and f['id']}
+    matched, verdicts, graded, contradiction = set(), {}, set(), False
+    for item in grading.get('items') or []:
+        ids = findings.intersection(item.get('matchedFindingIds') or [])
+        matched.update(ids)
+        contradiction |= item.get('verdict') == 'missed' and bool(ids)
+        verdicts[item['defectId']] = item.get('verdict')
+        if item.get('verdict') in ('detected', 'partial', 'missed'):
+            graded.add(item['defectId'])
+    excluded = findings.intersection(m.get('findingId') for m in grading.get('excludedMatches') or []) - matched
+    denom = len(findings) - len(excluded)
+    return dict(**_defect_metrics(answer_key, verdicts, graded), findingCount=len(findings), matchedCount=len(matched),
+                excludedCount=len(excluded), contradiction=contradiction,
+                effectivePrecision=len(matched) / denom if denom and not contradiction else None,
+                unmatched=None if contradiction else denom - len(matched))
+
+
+def _defect_metrics(answer_key, verdicts, graded):
+    keys, groups = [], {}
+    for defect in answer_key.get('defects') or []:
+        keys.append(defect.get('defectId') or defect.get('id'))
+        if kind := clean_str(defect.get('findingType'), 32):
+            groups.setdefault(kind, []).append(verdicts.get(keys[-1]))
+    by_type = {k: {**{f: r[f] for f in ('detected', 'partial', 'weightedScore')}, 'n': r['T']}
+               for k, v in groups.items() for r in (_recall(v),)}
+    return dict(**_recall([verdicts.get(k) for k in keys]), incomplete=not keys or not graded.issuperset(keys), byType=by_type)
+
+
+def grade_archived_job(store, answer_key, *, job_id, file_hash, caller_owner_id=None, backend_factory=None, cli_socket=None):
+    owners = {caller_owner_id, 'pub:open'} if caller_owner_id else None
+    result = store.get_blue_job_for_grade(job_id, file_hash, allowed_owners=owners)
+    if result is None:
+        raise ServiceError('job_not_found', 404)
+    if not can_score_result(result):
+        raise ServiceError('not_scoreable', 422)
+    projected = project_hosted_findings(result['findings'])
+    grading = grade_findings(answer_key, projected, backend_factory=backend_factory, cli_socket=cli_socket)
+    store.record_archive_grade(job_id, file_hash, compute_run_metrics(projected, answer_key, grading))
+    return grading

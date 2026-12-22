@@ -1298,6 +1298,7 @@ export const confluenceInternal = Object.freeze({
   confine,
   assertReadOpen,
   bearerSession,
+  currentUserOf,
   withSession,
   callUpstream,
   fetchBounded,

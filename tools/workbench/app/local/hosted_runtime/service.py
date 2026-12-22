@@ -20,7 +20,7 @@ from review_limits import hosted_profile
 from .blue_sensor_bridge import (annotate_quote_status, format_sensor_advisory,
                                  run_hosted_blue_sensor, summarize_sensor)
 from .blue_visual_crops import select_hosted_blue_visual_crops
-from .config import EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
+from .config import _VERSION, EFFORTS, RuntimeConfig, provider_for_model, valid_agy_effort
 from .evidence import (EvidenceError, apply_edits as apply_evidence_edits,
                        artifact as evidence_artifact, check_text_ambiguity,
                        configure_store, handle as evidence_handle,
@@ -43,6 +43,8 @@ _USAGE_SOURCES = (
 )
 
 ERROR_MESSAGES = {
+    'job_not_found': 'The requested job was not found.',
+    'not_scoreable': 'This review cannot be scored.',
     'unauthorized': 'Service authentication failed.',
     'not_found': 'The requested resource was not found.',
     'invalid_request': 'The request is invalid.',
@@ -558,6 +560,11 @@ class RuntimeService:
         if not isinstance(config, RuntimeConfig):
             raise TypeError('RuntimeConfig required')
         self.config = config
+        release = Path(__file__).resolve().parents[3] / 'RELEASE_ID'
+        rel = os.getenv('HOSTED_AI_RELEASE_ID', '').strip()
+        if not rel and release.is_file():
+            rel = release.read_text(encoding='utf-8').strip()
+        self.engine_version = f'{_VERSION}+{rel}' if rel else _VERSION
         self.store = store if store is not None else Store(config.state_dir)
         self.review_runner = review_runner
         self.backend_factory = backend_factory
@@ -937,10 +944,15 @@ class RuntimeService:
         final_progress = _terminal_progress(result, 'completed')
         result_bytes = _json_bytes(result)
         if request.role != 'red' or not request.edits:
+            meta = None
+            if request.role == 'blue':
+                meta = dict(two_pass_req=request.two_pass, use_visual_req=request.use_visual,
+                            external_oracle_req=request.external_oracle, use_evidence=request.use_evidence,
+                            max_calls=request.max_calls, prompt=request.prompt, engine_version=self.engine_version)
             ok = _retry_store_busy(lambda: self.store.complete_job(
                 request.owner_id, request.job_id,
                 result=result, result_bytes=result_bytes, usage=usage,
-                provider_request_id=provider_request_id, progress=final_progress))
+                provider_request_id=provider_request_id, progress=final_progress, archive_meta=meta))
         else:
             _retry_store_busy(lambda: self.store.add_artifact(
                 request.owner_id, request.job_id, 'review.json', 'application/json', result_bytes))

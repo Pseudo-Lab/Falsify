@@ -171,6 +171,15 @@ export async function getRuntimeHealth(env, { timeoutMs = 4000 } = {}) {
   return readRuntimeJson(response);
 }
 
+export async function getRuntimeArchive(env, { limit = 100, before = '', timeoutMs = 8000 } = {}) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (before) params.set('before', before);
+  const response = await send(env, '/internal/v1/archive?' + params.toString(), {
+    ownerId: 'system:archive-read', timeoutMs,
+  });
+  return await readRuntimeJson(response);
+}
+
 export async function getRuntimeJob(env, { ownerId, jobId }) {
   const response = await send(env, `/internal/v1/jobs/${encodeURIComponent(jobId)}`, { ownerId });
   return readRuntimeJson(response);
@@ -186,19 +195,24 @@ export async function cancelRuntimeJob(env, { ownerId, jobId }) {
 }
 
 // Grades RED findings against one published answer key; the runtime owns the model call.
-export async function gradeRuntime(env, { ownerId, answerKey, findings, timeoutMs = 45000 }) {
+export async function gradeRuntime(env, { ownerId, answerKey, findings, jobId, fileHash, callerOwnerId, timeoutMs = 45000 }) {
   const response = await send(env, '/internal/v1/grade', {
     method: 'POST',
     ownerId,
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
-    body: JSON.stringify({ answerKey, findings }),
+    body: JSON.stringify({
+      answerKey,
+      ...(findings !== undefined ? { findings } : {}),
+      ...(jobId ? { jobId, fileHash, callerOwnerId } : {}),
+    }),
     timeoutMs,
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    if (['auth_required', 'permission_denied'].includes(body?.error?.code)) {
-      throw new AiError(503, 'grade_auth_unavailable');
-    }
+    const code = body?.error?.code;
+    if (['auth_required', 'permission_denied'].includes(code)) throw new AiError(503, 'grade_auth_unavailable');
+    if (response.status === 404 && code === 'job_not_found') throw new AiError(404, code);
+    if (response.status === 422 && code === 'not_scoreable') throw new AiError(422, code);
   }
   const { model, items, excludedMatches } = await readRuntimeJson(response);
   if (typeof model !== 'string' || !Array.isArray(items) || !Array.isArray(excludedMatches)) aiFail(503, 'ai_unavailable');

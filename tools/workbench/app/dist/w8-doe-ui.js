@@ -204,7 +204,8 @@
     // Session memory only: a new connection generation empties each cache on its next use, and a failed load is forgotten.
     const answerKeyCache = { gen: null, pending: null };
     const paperCache = { gen: null, entries: new Map() };
-    const n = {};
+    const n = { levelSelects: {} };
+    let analyticsUi;
     const td = value => el(doc, 'td', { text: String(value ?? '') });
     const thead = labels => el(doc, 'thead', {}, el(doc, 'tr', {}, ...labels.map(text => el(doc, 'th', { scope: 'col', text }))));
     const table = (labels, body, label) => el(doc, 'div', { className: 'w8-doe-scroll', tabIndex: 0, role: 'region', 'aria-label': label }, el(doc, 'table', { className: 'w8-doe-table' }, thead(labels), body));
@@ -417,7 +418,9 @@
       const area = on(el(doc, 'textarea', { rows: 4, value: prompt.text, 'aria-label': prompt.label }), 'input', () => { prompt.text = area.value; paintPreview(); });
       const limit = positiveInt(st.caps?.limits?.maxPromptChars, 0);
       if (limit) area.maxLength = limit;
-      return el(doc, 'div', { className: 'w8-doe-custom' }, el(doc, 'span', { className: 'booth-klab', text: prompt.label }), area, button('삭제', () => removePrompt(prompt.id)));
+      return el(doc, 'div', { className: 'w8-doe-custom' },
+        checkbox(prompt.label, prompt.selected, checked => { prompt.selected = checked; paintPreview(); }),
+        area, button('삭제', () => removePrompt(prompt.id)));
     }
     function teamPromptRow(item) {
       const id = 'team:' + item.attachmentId;
@@ -495,6 +498,7 @@
     function factorSelect(key, label) {
       const select = el(doc, 'select', { 'aria-label': label }, ...LEVEL_LABELS.map(([value, text]) => el(doc, 'option', { value, text })));
       select.value = st.levels[key];
+      n.levelSelects[key] = select;
       on(select, 'change', () => { st.levels[key] = select.value; n.oracle.hidden = st.levels.externalOracle === 'off'; paintPreview(); });
       return field(label, select);
     }
@@ -529,10 +533,10 @@
         // Closed deployments keep the auth mode they started with; open-access AI runs unsigned.
         aiRequest: (path, opts) => callAi(team, aiBase, aiAuth, path, opts),
         getPdfBytes: hash => bytesByHash.get(hash),
-        gradeWithPublishedKey: (fileHash, findings) => {
+        gradeWithPublishedKey: (fileHash, findings, opts) => {
           if (st.destroyed || st.runner !== runner || !teamDetailAllowed())
             return Promise.reject(Object.assign(new Error('auth'), { status: 401, code: 'auth_required' }));
-          return team.gradeWithPublishedKey(fileHash, findings);
+          return team.gradeWithPublishedKey(fileHash, findings, opts);
         },
         caps: st.caps, apiBase: aiBase, authMode, aiAuth,
         getConnectionGen: () => team.connectionGeneration(),
@@ -598,7 +602,7 @@
       const label = RUN_STATES[run.state] || run.state;
       if (run.state === 'failed' && run.error === 'upload_expired') return label + ' · PDF 재선택 필요';
       if (run.state === 'failed' && run.error === 'poll_failed') return label + ' · 상태 조회 재시도';
-      if (run.state === 'completed' && run.gradeState === 'none' && run.gradeError === 'result_expired') return label + ' · 보관 만료';
+      if (run.state === 'completed' && run.gradeError === 'result_expired') return label + ' · 보관 만료';
       if (run.gradeState === 'error') return label + ' · 채점 실패';
       return run.gradeState === 'graded' ? label + ' · 채점됨' : label;
     }
@@ -636,7 +640,8 @@
     function runRows(run) {
       const m = run.metrics;
       const allowed = teamDetailAllowed();
-      const regrade = allowed && run.gradeState === 'error' && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
+      const regrade = allowed && run.gradeState === 'error' && run.gradeError !== 'result_expired'
+        && button('재채점', () => { if (teamDetailAllowed()) st.runner?.retryGrade(run.runKey); });
       const modelLabel = run.effort ? run.model + ' (' + run.effort + ')' : run.model;
       const values = [run.seq, run.paperLabel, modelLabel, run.promptLabel, optionFlags(run), run.repeatIndex, stateLabel(run), pct(m?.weightedRecall), pct(m?.effectivePrecision), num(m?.U_count), secs(run.durationSec)];
       const detail = allowed && st.runner?.getRunFindings(run.runKey);
@@ -761,8 +766,9 @@
       n.promptStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status' });
       n.customPrompts = el(doc, 'div', { className: 'w8-doe-customs' });
       n.promptLimit = el(doc, 'p', { className: 'booth-small' });
+      n.oracleConsent = on(el(doc, 'input', { type: 'checkbox' }), 'change', () => { st.consent = n.oracleConsent.checked; });
       n.oracle = el(doc, 'div', { className: 'w8-doe-oracle', id: 'w8-doe-oracle', hidden: true }, el(doc, 'p', { className: 'booth-small', text: ORACLE_SCOPE }),
-        checkbox('이 실험에서 외부 조회 전송에 동의합니다.', false, checked => { st.consent = checked; }));
+        el(doc, 'label', { className: 'w8-doe-check' }, n.oracleConsent, '이 실험에서 외부 조회 전송에 동의합니다.'));
       n.repeats = on(el(doc, 'input', { type: 'number', min: 1, step: 1, value: '2', id: 'w8-doe-repeats' }), 'input', () => paintPreview());
       n.concurrency = el(doc, 'input', { type: 'number', min: 1, step: 1, value: '8', id: 'w8-doe-concurrency' });
       n.autoGrade = el(doc, 'input', { type: 'checkbox', checked: true, id: 'w8-doe-autograde' });
@@ -819,6 +825,54 @@
         el(doc, 'p', { className: 'booth-small', text: '여러 논문 × 모델 × 프롬프트 × 옵션 조합을 한 번에 실행해요. Confluence에 연결하면 공개 정답지로 자동 채점해 조건 간 차이를 비교해요.' }));
     }
 
+    function switchTab(analytics) {
+      n.run.hidden = analytics;
+      n.analytics.hidden = !analytics;
+      n.runTab.setAttribute('aria-selected', String(!analytics));
+      n.analyticsTab.setAttribute('aria-selected', String(analytics));
+      if (analytics) void analyticsUi?.load(false);
+    }
+    function buildTabs() {
+      const panel = key => el(doc, 'div', { id: 'w8-doe-panel-' + key, role: 'tabpanel', className: 'w8-doe-panel',
+        'aria-labelledby': 'w8-doe-tab-' + key, hidden: key !== 'run' });
+      const tab = (key, text) => button(text, () => switchTab(key === 'analytics'), { id: 'w8-doe-tab-' + key,
+        role: 'tab', 'aria-controls': 'w8-doe-panel-' + key, 'aria-selected': String(key === 'run') });
+      n.run = panel('run');
+      n.run.append(buildPapers(), buildFactors(), buildQueue(), buildDashboard());
+      n.analytics = panel('analytics');
+      n.runTab = tab('run', '배치 실행');
+      n.analyticsTab = tab('analytics', '누적 이력 & 분석');
+      const analytics = root.FalsifyW8DoeAnalytics;
+      if (analytics && root.FalsifyW8DoeAnalyticsUi) analyticsUi = root.FalsifyW8DoeAnalyticsUi.mount(n.analytics, {
+        doc, root, analytics, team, aiBase, getAvailableModels: () => st.caps?.models || [], onApplyAb: applyRecommendedAb,
+        downloadJson: (d, data, name) => downloadJson(d, JSON.stringify(data), name),
+      });
+      return el(doc, 'div', { className: 'w8-doe-tabs', role: 'tablist', 'aria-label': '배치 DOE 보기' }, n.runTab, n.analyticsTab);
+    }
+    function applyRecommendedAb(ab) {
+      switchTab(false);
+      const available = st.caps ? st.caps.models || [] : ab.models;
+      st.models = new Set(ab.models.filter(m => available.includes(m)));
+      Object.assign(st.effortByModel, ab.effortByModel);
+      const id = ab.prompts?.[0]?.id;
+      const manual = ab.needsManualPrompt || !['p0', 'p2'].includes(id);
+      st.prompts = st.prompts.filter(p => !p.id.startsWith('team:'));
+      for (const p of st.prompts) p.selected = !manual && p.id === id;
+      for (const [key] of OPTION_FACTORS) {
+        const levels = ab[key + 'Levels'];
+        st.levels[key] = n.levelSelects[key].value = levels.length > 1 ? 'both' : levels[0] ? 'on' : 'off';
+      }
+      n.oracle.hidden = st.levels.externalOracle === 'off';
+      st.consent = n.oracleConsent.checked = false;
+      n.capsStatus.textContent = (manual ? '추천 기준 설정은 사용자/팀 프롬프트입니다. 프롬프트를 직접 선택하거나 입력해 주세요. ' : '')
+        + (st.models.size < ab.models.length ? '사용할 수 없는 모델을 제외했어요. 모델을 직접 선택해 주세요.' : '추천 단일 요인 A/B 조건을 채웠어요.')
+        + (n.oracle.hidden ? '' : ' 외부 오라클 동의 체크박스를 직접 확인해 주세요.');
+      paintModels();
+      paintPrompts();
+      paintPreview();
+      n.runTab.focus();
+    }
+
     /* ---------- lifecycle ---------- */
     async function refreshTeam() {
       if (!team.isConnected() || team.connectionGeneration() !== st.sessionGen) {
@@ -864,6 +918,7 @@
     }
     function destroy() {
       st.destroyed = true;
+      analyticsUi?.destroy();
       clearDetailUi();
       root.removeEventListener?.('storage', onStorage);
       doc.removeEventListener('falsify:w8-paper-sync', onSync);
@@ -874,7 +929,7 @@
       host.replaceChildren();
     }
 
-    host.replaceChildren(buildHead(), buildPapers(), buildFactors(), buildQueue(), buildDashboard());
+    host.replaceChildren(buildHead(), buildTabs(), n.run, n.analytics);
     root.addEventListener?.('storage', onStorage);
     doc.addEventListener('falsify:w8-paper-sync', onSync);
     doc.addEventListener('click', onDocClick);

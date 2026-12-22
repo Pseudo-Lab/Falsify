@@ -9,6 +9,7 @@ import {
   cancelRuntimeJob,
   createRuntimeJob,
   createRuntimeUpload,
+  getRuntimeArchive,
   getRuntimeArtifact,
   getRuntimeHealth,
   getRuntimeJob,
@@ -1688,6 +1689,7 @@ function paperRouteOpen(template, settings) {
 const AI_ROUTES = {
   '/v1/ai/capabilities': { GET: ctx => capabilitiesResponse(ctx.settings) },
   '/v1/ai/queue': { GET: ctx => publicQueue(ctx, ctx.settings) },
+  '/v1/ai/archive': { GET: ctx => publicArchive(ctx, ctx.settings) },
   '/v1/ai/guest': { POST: ctx => createGuest(ctx) },
   '/v1/ai/uploads': { POST: ctx => createUpload(ctx) },
   '/v1/ai/jobs': { POST: ctx => createJob(ctx) },
@@ -1711,7 +1713,7 @@ export function matchAi(pathname) {
 
 function allowMethods(template) {
   if (template === '/v1/ai/guest') return 'POST, OPTIONS';
-  if (template === '/v1/ai/queue') return 'GET, OPTIONS';
+  if (template === '/v1/ai/queue' || template === '/v1/ai/archive') return 'GET, OPTIONS';
   return AI_ALLOW_METHODS;
 }
 
@@ -1757,6 +1759,65 @@ async function publicQueue(ctx, settings) {
   return json(200, sanitizeQueue(health?.queue, settings.models));
 }
 
+const ARCHIVE_CURSOR = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function archiveFields(source, keys, accept) {
+  const fields = {};
+  for (const key of keys) {
+    if (accept(source?.[key])) fields[key] = source[key];
+  }
+  return fields;
+}
+
+const archiveMetric = value => Number.isFinite(value) || typeof value === 'boolean';
+
+function archiveGrade(grade) {
+  if (!isObject(grade)) return null;
+  const result = archiveFields(grade, [
+    'T', 'detected', 'partial', 'missed', 'strictRecall', 'weightedScore', 'weightedRecall', 'findingCount',
+    'matchedCount', 'excludedCount', 'effectivePrecision', 'unmatched', 'contradiction', 'incomplete',
+  ], value => value === null || archiveMetric(value));
+  if (isObject(grade.byType)) {
+    result.byType = Object.fromEntries(Object.entries(grade.byType)
+      .filter(([key, stats]) => /^[\p{L}\p{N}][\p{L}\p{N}\s_.-]{0,31}$/u.test(key) && isObject(stats))
+      .map(([key, stats]) => [key, archiveFields(stats, ['n', 'detected', 'partial', 'weightedScore'], Number.isFinite)]));
+  }
+  return result;
+}
+
+function sanitizeArchiveItem(item) {
+  const result = archiveFields(item, [
+    'archiveId', 'createdAt', 'completedAt', 'durationSec', 'paperSlot', 'model', 'effort', 'promptLabel',
+    'promptSlot', 'twoPassReq', 'useVisualReq', 'externalOracleReq', 'useEvidence', 'maxCalls', 'harnessId',
+    'engineVersion', 'findingCount', 'gradedAt',
+  ], value => value === null || typeof value === 'string' || archiveMetric(value));
+  result.usage = archiveFields(item.usage, [
+    'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens',
+  ], Number.isFinite);
+  result.observed = archiveFields(item.observed, [
+    'complete', 'calls', 'chunks', 'verifyPassApplied', 'visualAttached', 'oracleEnabled', 'oracleMismatches',
+  ], archiveMetric);
+  result.grade = archiveGrade(item.grade);
+  return result;
+}
+
+async function publicArchive(ctx, settings) {
+  if (ctx.request.method !== 'GET') aiFail(405, 'method_not_allowed', { Allow: 'GET' });
+  if (!settings.enabled) aiFail(404, 'not_found');
+  const params = ctx.url.searchParams;
+  const rawLimit = params.get('limit') ?? '100';
+  const limit = Number(rawLimit);
+  const before = params.get('before');
+  if (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 100) aiFail(400, 'invalid_request');
+  if (before !== null && !ARCHIVE_CURSOR.test(before)) aiFail(400, 'invalid_request');
+  const { items, nextBefore } = await getRuntimeArchive(ctx.env, { limit, before, timeoutMs: 8000 });
+  if (!Array.isArray(items) || !items.every(isObject)) aiFail(503, 'ai_unavailable');
+  return json(200, {
+    items: items.map(sanitizeArchiveItem),
+    nextBefore: typeof nextBefore === 'string' && ARCHIVE_CURSOR.test(nextBefore) ? nextBefore : null,
+  });
+}
+
 async function publicCapabilities(ctx, settings) {
   if (ctx.request.method !== 'GET') aiFail(405, 'method_not_allowed', { Allow: 'GET' });
   const guest = await optionalGuestOwner(ctx, settings);
@@ -1798,6 +1859,7 @@ export async function handleAiRequest(ctx) {
     // report that guest's upload cap through the existing limits object.
     if (ctx.match.template === '/v1/ai/capabilities') return await publicCapabilities(ctx, settings);
     if (ctx.match.template === '/v1/ai/queue') return await publicQueue(ctx, settings);
+    if (ctx.match.template === '/v1/ai/archive') return await publicArchive(ctx, settings);
     // Paper tools have their own kill switch and do not spend a model budget, so hosting can stay off.
     // Off: 404 before auth and before any runtime call. On: the same owner resolution as /v1/ai/jobs.
     const paperOpen = paperRouteOpen(ctx.match.template, settings);

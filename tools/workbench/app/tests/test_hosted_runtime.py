@@ -1,6 +1,7 @@
 """Offline tests for the hosted runtime (durable jobs, PDF intake, HTTP seam)."""
 
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -991,6 +992,80 @@ class EditTests(BaseRuntimeTest):
 
 
 class HttpTests(BaseRuntimeTest):
+    def test_archive_migrates_v3_and_survives_retention(self):
+        store = Store(self.state_dir)
+        upload, _ = store.put_upload(OWNER, 'private.pdf', 'application/pdf', b'pdf')
+        result = dict(harness=dict(id='blue', maxCalls=7, instructions=' a\r\nb '), harnessHash='private',
+                      coverage=dict(complete=True, calls=4, chunks=['x'], textBatches=3, verifyPass=dict(applied=True),
+                                    visual=dict(requested=True, attached=2)), findings=[{}],
+                      sensorSummary=dict(oracle=dict(enabled=False, mismatches=0)), zeroDropSummary=dict(private=1))
+        with store._write() as conn:
+            conn.execute('DROP TABLE archive_runs')
+            conn.execute('PRAGMA user_version=3')
+            conn.execute("UPDATE schema_meta SET value='3' WHERE key='version'")
+            conn.executemany("""INSERT INTO jobs(id, owner_id, idempotency_key, request_hash, role, state,
+                progress, model, effort, provider, upload_id, created_at, updated_at, completed_at, result)
+                VALUES (?, ?, ?, 'hash', ?, 'completed', '{}', 'model', 'high', 'cli', ?,
+                '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.250Z', '2026-01-01T00:00:01.250Z', ?)""",
+                [(str(i), OTHER if i == 48 else OWNER, str(i), 'red' if i == 47 else 'blue',
+                  upload['id'], json.dumps(result)) for i in range(49)])
+        migrated = Store(self.state_dir)
+        with migrated._read() as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '4')
+            self.assertEqual(conn.execute('PRAGMA foreign_key_list(archive_runs)').fetchall(), [])
+        runs = migrated.list_archive_runs()
+        self.assertEqual(len(runs['items']), 47)
+        first = runs['items'][0]
+        self.assertEqual((first['durationSec'], first['engineVersion'], first['maxCalls']), (1.25, '', 7))
+        self.assertEqual((first['twoPassReq'], first['useVisualReq'], first['externalOracleReq']), (True, True, False))
+        self.assertEqual(first['observed'], dict(complete=True, calls=4, chunks=3, verifyPassApplied=True,
+                                                visualAttached=2, oracleEnabled=False, oracleMismatches=0))
+        salt = (self.state_dir / '.archive_salt').read_bytes()
+        self.assertEqual(len(salt), 32)
+        for field, digest, prefix, length in [('paperSlot', upload['sha256'], 'p_', 16),
+                                               ('promptSlot', hashlib.sha256(b'a\nb').hexdigest(), 'pr_', 12)]:
+            self.assertEqual(first[field], prefix + hmac.new(salt, digest.encode(), 'sha256').hexdigest()[:length])
+        self.assertEqual(migrated.prune_jobs(retention_seconds=1, now=2000000000), 49)
+        self.assertEqual(Store(self.state_dir).list_archive_runs(), runs)
+        self.assertEqual(migrated.list_ungraded_live_blue_jobs(), [])
+
+    def test_archive_public_cursor_and_live_blue_metadata(self):
+        with patch.dict(os.environ, {'HOSTED_AI_RELEASE_ID': 'release-a'}):
+            service = self.service(FakeRunner())
+        upload = self.upload(service)
+        for i, role in enumerate(['blue', 'blue', 'blue', 'red']):
+            job = self.body(upload, role=role, job_id=f'archive-{i}', key=f'archive-key-{i}', useEvidence=False)
+            service.submit_job(job)
+            self.assertEqual(wait_state(service, OWNER, job['jobId'])['state'], 'completed')
+        with service.store._write() as conn:
+            conn.execute("UPDATE archive_runs SET completed_at='2026-01-02T03:04:05.678Z'")
+        _, port = self._serve(service)
+        path = '/internal/v1/archive'
+        status, _, data = self._request(port, 'GET', path + '?limit=2')
+        self.assertEqual(status, 200)
+        page = json.loads(data)
+        self.assertEqual(len(page['items']), 2)
+        cursor = page['nextBefore']
+        self.assertEqual(cursor, '2026-01-02T03:04:05.678Z|' + page['items'][-1]['archiveId'])
+        status, _, data = self._request(port, 'GET', path + '?before=' + quote(cursor))
+        self.assertEqual(status, 200)
+        last = json.loads(data)
+        self.assertIsNone(last['nextBefore'])
+        items = page['items'] + last['items']
+        ids = [row['archiveId'] for row in items]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(ids, sorted(set(ids), reverse=True))
+        self.assertTrue(items[0]['engineVersion'].endswith('+release-a'))
+        self.assertIs(items[0]['useEvidence'], False)
+        self.assertIs(items[0]['twoPassReq'], False)
+        self.assertEqual(items[0]['usage']['inputTokens'], 11)
+        for secret in ('job_id', 'paper_hash', 'prompt_hash', 'harness_hash', 'byDefect', 'week', 'owner_id',
+                       'filename', OWNER, upload['sha256'], 'paper.pdf', job['prompt']):
+            self.assertNotIn(secret, json.dumps(items))
+        for query in ['limit=0', 'limit=101', 'limit=x', 'before=', 'before=bad', 'before=' + cursor[:-1]]:
+            self.assertEqual(self._request(port, 'GET', path + '?' + query)[0], 400)
+
     def test_disconnect_during_reply_does_not_send_a_second_response(self):
         for error in (BrokenPipeError, ConnectionResetError):
             for stage in ('headers', 'body'):

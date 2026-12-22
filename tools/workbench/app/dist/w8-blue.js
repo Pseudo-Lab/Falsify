@@ -490,7 +490,8 @@
   function readW8Runs(ls){
     const data = readJson(ls, RUNS_STORE_KEY);
     if(!data || data.schema !== RUNS_STORE_KEY || !Array.isArray(data.runs)) return [];
-    return data.runs.filter(r => isObj(r) && typeof r.id === 'string' && HEX_64.test(r.fileHash || ''));
+    return data.runs.filter(r => isObj(r) && typeof r.id === 'string' && HEX_64.test(r.fileHash || ''))
+      .map(r => ({ authSource: '', ...r }));
   }
   function writeW8Runs(ls, runs){
     return writeJson(ls, RUNS_STORE_KEY, { schema: RUNS_STORE_KEY, runs });
@@ -1283,6 +1284,7 @@
       return { source: 'password', token: data.token, apiBase: data.apiBase, author: isObj(data.author) ? data.author : null, expiresAt: cleanStr(data.expiresAt) };
     }
     function currentToken(){ return st.session ? st.session.token : ''; }
+    function hostedAuthSource(){ return st.session?.source || (openMode() ? 'open' : ''); }
     async function resolveSession(){
       // Open mode sends no Authorization header: no login and no guest token.
       if(openMode()) return { source: 'open', token: '', apiBase: st.apiBase, author: null, expiresAt: '' };
@@ -1491,6 +1493,7 @@
         fileName: art.name,
         detector: DETECTOR_HOSTED,
         sourceKind: 'hosted',
+        authSource: meta.authSource || '',
         jobId: job.id,
         requestId: 'hosted:' + job.id,
         model: cleanModel(job.model || meta.model),
@@ -1588,6 +1591,7 @@
     function fallbackJobMeta(job){
       return {
         id: 'pend-' + job.id,
+        authSource: hostedAuthSource(),
         fileHash: st.artifact?.sha256 || '',
         revision: st.artifact?.revision || '',
         fileName: st.artifact?.name || 'hosted.pdf',
@@ -1729,6 +1733,7 @@
       // Snapshot the click before upload. Keep only its digest for comparing unanswered submissions.
       const body = buildHostedJobBody();
       const meta = { model: st.model, effort: effectiveHostedEffort(), condition: cleanStr(st.condition, 160),
+        authSource: hostedAuthSource(),
         promptLabel: st.promptLabel, privatePrompt: st.privatePrompt, useEvidence: body.useEvidence };
       if(reusePending?.fileHash !== art.sha256) reusePending = null;
       const upload = reusePending?.uploadId
@@ -1737,6 +1742,7 @@
       body.uploadId = upload.id;
       const requestHash = await digestText(JSON.stringify(body), d.cryptoApi, d.Encoder);
       const retry = reusePending?.requestHash === requestHash;
+      if(retry) meta.authSource = reusePending.authSource || '';
       body.idempotencyKey = retry ? reusePending.idempotencyKey
         : 'w8blue-' + (await digestText(art.sha256 + '\n' + makeId('run', d.cryptoApi) + '\n' + d.nowFn(), d.cryptoApi, d.Encoder)).slice(0, 40);
       const nowIso = new Date(d.nowFn()).toISOString();
@@ -3290,6 +3296,8 @@
         textContent: '채점 완료 · 적중 ' + g.detected + ' · 부분 ' + g.partial + ' · 놓침 ' + g.missed + ' (회수율 ' + g.strictRecall + '%)' }));
     }
     function gradeErrorMessage(err){
+      if(err?.code === 'job_not_found') return '서버 보관 기간이 만료되어 채점할 수 없어요.';
+      if(err?.code === 'not_scoreable') return '불완전하거나 유보된 실행은 자동 채점할 수 없어요.';
       if(err?.code === 'grade_auth_unavailable') return '서버 AI 채점 인증이 만료되어 지금은 채점할 수 없어요. 운영자에게 문의해 주세요.';
       if([400, 413].includes(err?.status)) return '채점 요청 크기가 한도를 넘거나 형식이 올바르지 않아요.';
       if(err?.status === 401 || err?.status === 403 || err?.code === 'auth_required') return '팀 로그인 후 AI 채점을 사용할 수 있어요.';
@@ -3298,14 +3306,15 @@
     }
     async function gradeActiveRun(){
       const run = activeCompletedRun(currentRunsRaw(st.artifact.sha256));
-      const findings = projectGradeFindings(run.findings);
+      const useServerJob = Boolean(run.jobId && (run.authSource === 'open' || run.authSource === 'hook'));
       const key = gradeKey(run);
       st.gradeBusyKey = key;
       st.gradeError = null;
       renderResults();
       let published;
       try{
-        published = await d.teamFn().gradeWithPublishedKey(run.fileHash, findings, teamPromptBaseOpts());
+        published = await d.teamFn().gradeWithPublishedKey(run.fileHash, useServerJob ? undefined : projectGradeFindings(run.findings),
+          useServerJob ? { ...teamPromptBaseOpts(), jobId: run.jobId } : teamPromptBaseOpts());
         st.publishedGrades.set(key, published);
       }catch(err){
         if(st.artifact?.sha256 === run.fileHash) st.gradeError = { key, message: gradeErrorMessage(err) };

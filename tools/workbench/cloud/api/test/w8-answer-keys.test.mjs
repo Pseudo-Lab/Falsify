@@ -6,6 +6,7 @@ import { confluenceInternal } from '../src/confluence.mjs';
 import { handleW8, matchW8, w8RequestBudgetMs } from '../src/w8-team.mjs';
 import { W8_DEFAULT_LIBRARY_PARENT_ID as ROOT } from '../src/w8-paper-sync.mjs';
 import { setAiFetchForTests } from '../src/ai-runtime-client.mjs';
+import { atlassianOwner } from '../src/ai-identity.mjs';
 
 const CLOUD = '33333333-3333-3333-3333-333333333333';
 const T0 = 1_700_300_000_000;
@@ -40,6 +41,10 @@ function mockConfluence(attachments, files = {}) {
     assert.equal(init.method || 'GET', 'GET');
     if (u.pathname === '/oauth/token/accessible-resources') return jsonRes(200, [{ id: CLOUD, url: 'https://falsify.atlassian.net', scopes: [] }]);
     const wiki = u.pathname.slice(u.pathname.indexOf('/wiki/'));
+    if (wiki === '/wiki/rest/api/user/current') {
+      assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer access-0');
+      return jsonRes(200, { accountId: 'acct-alpha' });
+    }
     if (wiki === '/wiki/api/v2/spaces/65737') return jsonRes(200, { id: '65737', key: 'Falsify' });
     if (wiki === '/wiki/api/v2/pages/' + ROOT) return jsonRes(200, { id: ROOT, spaceId: '65737', status: 'current' });
     if (wiki.endsWith('/restriction-state')) return jsonRes(200, { state: 'OPEN' });
@@ -231,11 +236,14 @@ describe('GET /v1/w8/answer-keys?list=1', () => {
 describe('POST /v1/w8/grade', () => {
   const published = () => mockConfluence([keyAttachment('att1', 'sha256:' + HASH)], { att1: ledger() });
   const findings = [{ id: 'F1', text: 'finding' }];
+  const jobId = '11111111-1111-4111-8111-111111111111';
   const grade = (mock, body = { fileHash: HASH, findings }) => call('/v1/w8/grade', { method: 'POST', body, fetchImpl: mock.fetchImpl });
 
   test('grades findings against the published key through the runtime', async () => {
     const runtime = stubRuntime(() => jsonRes(200, { ...GRADING, usage: { tokens: 9 } }));
-    const res = await grade(published());
+    const mock = published();
+    const res = await grade(mock);
+    assert.ok(!mock.calls.some(path => path.endsWith('/user/current')));
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true, answerKey: ledger(), grading: GRADING });
     assert.equal(runtime.length, 1);
@@ -243,6 +251,55 @@ describe('POST /v1/w8/grade', () => {
     assert.equal(runtime[0].init.method, 'POST');
     assert.equal(runtime[0].init.headers['X-Falsify-Owner-Id'], 'w8:grade');
     assert.deepEqual(JSON.parse(runtime[0].init.body), { answerKey: ledger(), findings });
+  });
+
+  test('grades a job as the current Confluence user and ignores any supplied owner', async () => {
+    const runtime = stubRuntime(() => jsonRes(200, GRADING));
+    const mock = published();
+    const res = await grade(mock, { fileHash: HASH.toUpperCase(), jobId, callerOwnerId: 'atl:fake' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, answerKey: ledger(), grading: GRADING });
+    assert.equal(mock.calls.filter(path => path.endsWith('/user/current')).length, 1);
+    assert.equal(runtime.length, 1);
+    assert.equal(runtime[0].init.headers['X-Falsify-Owner-Id'], 'w8:grade');
+    assert.deepEqual(JSON.parse(runtime[0].init.body), {
+      answerKey: ledger(), jobId, fileHash: HASH, callerOwnerId: await atlassianOwner(CLOUD, 'acct-alpha'),
+    });
+  });
+
+  test('rejects missing identity before key lookup or grading', async () => {
+    const runtime = stubRuntime(() => jsonRes(200, GRADING));
+    const res = await grade({ fetchImpl: async () => jsonRes(200, {}) }, { fileHash: HASH, jobId });
+    assert.equal(res.status, 401);
+    assert.equal((await res.json()).error.code, 'unauthorized');
+    assert.equal(runtime.length, 0);
+  });
+
+  test('requires exactly one valid findings array or job UUID before upstream calls', async () => {
+    const mock = published();
+    const runtime = stubRuntime(() => jsonRes(200, GRADING));
+    for (const input of [{}, { jobId, findings: [] }, { jobId, findings: null }, { jobId: null, findings },
+      { jobId: [jobId] }, { jobId: 'invalid' }, { jobId: 'invalid', findings }]) {
+      const res = await grade(mock, { fileHash: HASH, ...input });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).error.code, 'invalid_request');
+    }
+    assert.equal(mock.calls.length + runtime.length, 0);
+  });
+
+  test('only preserves matching job error codes and statuses', async () => {
+    for (const [status, code, expectedStatus, expectedCode] of [
+      [404, 'job_not_found', 404, 'job_not_found'], [422, 'not_scoreable', 422, 'not_scoreable'],
+      [404, 'not_found', 503, 'upstream_unavailable'], [404, 'not_scoreable', 503, 'upstream_unavailable'],
+      [422, 'job_not_found', 400, 'invalid_request'],
+    ]) {
+      stubRuntime(() => jsonRes(status, { error: { code, message: 'private details' } }));
+      const res = await grade(published(), { fileHash: HASH, jobId });
+      assert.equal(res.status, expectedStatus);
+      const { error } = await res.json();
+      assert.equal(error.code, expectedCode);
+      assert.doesNotMatch(error.message, /private details/);
+    }
   });
 
   test('answers 404 without calling the runtime when no key is published for the hash', async () => {

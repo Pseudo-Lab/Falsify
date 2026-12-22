@@ -183,7 +183,7 @@ test('static hygiene: safe DOM only, no inline style, dialogs, run events, beare
   assert.match(SHELL, /id="w8-doe-open"[\s\S]*?배치 DOE 실험/);
   assert.doesNotMatch(SHELL, /\sstyle=/);
   assert.match(BUILD, /'w8-workbench\.css', 'w8-doe\.css'\]/);
-  assert.match(BUILD, /'blue-paper-reader', 'w8-doe-core', 'w8-doe-ui', 'w8-workbench'/);
+  assert.match(BUILD, /'blue-paper-reader', 'w8-doe-core', 'w8-doe-analytics', 'w8-doe-analytics-ui', 'w8-doe-ui', 'w8-workbench'/);
   assert.match(WORKBENCH, /session\.hidden = step !== 'edit' && step !== 'review';/);
   assert.match(WORKBENCH, /byId\('w8-doe'\)\.hidden = step !== 'doe';/);
   assert.match(WORKBENCH, /doeView \|\|= Promise\.resolve\(paperSync\?\.ready\)/);
@@ -936,6 +936,18 @@ test('restored count and unknown count both load on demand, expand, then toggle 
   assert.equal(t.grades.length, 0);
 });
 
+test('restored regrade passes the hosted job ID and reports expired grading results', async () => {
+  const t = await restoredView(() => detailJob());
+  t.team.gradeWithPublishedKey = async (...args) => {
+    t.grades.push(args);
+    throw { status: 404, code: 'job_not_found' };
+  };
+  t.button('재채점').click();
+  await until(() => t.rows.textContent.includes('완료 · 보관 만료'), 'expired grade');
+  assert.deepEqual(t.grades[0][2], { jobId: 'job0' });
+  assert.equal(t.button('재채점'), undefined);
+});
+
 test('expired detail and all-expired CSV immediately remove retry and show the expiry label', async () => {
   for (const label of ['결과 (1)', '지적 CSV (15열)']) {
     const t = await restoredView(() => expiredJob);
@@ -1150,4 +1162,92 @@ test('multiple Claude models group into one dropdown box with live selection sum
   group.dispatchEvent(esc);
   assert.equal(group.open, false);
   view.destroy();
+});
+
+async function analyticsView(items) {
+  require('../dist/w8-doe-analytics.js');
+  require('../dist/w8-doe-analytics-ui.js');
+  const t = await mountView();
+  t.doc.createElementNS = (_, tag) => new El(tag);
+  const requests = [];
+  t.team.aiRequest = async (...args) => { requests.push(args); return { items, nextBefore: null }; };
+  return { ...t, requests };
+}
+
+test('DOE opens on the run tab, loads the archive on demand and downloads valid JSON', async () => {
+  const items = [{ archiveId: 'a', model: 'm', paperSlot: 'p', grade: null, findingCount: 2 }];
+  const { byId, doc, requests, view, host } = await analyticsView(items);
+  const run = byId('w8-doe-tab-run'), analytics = byId('w8-doe-tab-analytics');
+  const panel = tab => byId(tab.getAttribute('aria-controls'));
+  assert.equal(run.getAttribute('role'), 'tab');
+  assert.equal(run.getAttribute('aria-selected'), 'true');
+  assert.equal(panel(run).getAttribute('role'), 'tabpanel');
+  assert.ok(panel(run).all().includes(byId('w8-doe-preview')));
+  assert.equal(panel(analytics).hidden, true);
+  assert.equal(requests.length, 0);
+  analytics.click();
+  assert.equal(panel(run).hidden, true);
+  assert.equal(panel(analytics).hidden, false);
+  assert.equal(analytics.getAttribute('aria-selected'), 'true');
+  await until(() => byId('w8-an-kpis'), 'archive loaded');
+  byId('w8-an-download-json').click();
+  assert.deepEqual(JSON.parse(await doc.blobs[0].text()).items, items);
+  run.click();
+  assert.equal(panel(run).hidden, false);
+  assert.equal(analytics.getAttribute('aria-selected'), 'false');
+  analytics.click();
+  assert.deepEqual(requests, [[AI, '/v1/ai/archive?limit=100', { auth: false }]]);
+  view.destroy();
+  assert.equal(host.children.length, 0);
+});
+
+test('recommended A/B selects only P2, keeps two actual matrix cells and clears prior oracle consent', async () => {
+  const t = await analyticsView([{ archiveId: 'a', model: CAPS.models[0], effort: 'low', promptLabel: 'P2',
+    paperSlot: 'p', externalOracleReq: true, grade: { weightedRecall: 0.7, effectivePrecision: 0.8, unmatched: 5 } }]);
+  t.team.listBluePrompts = async () => ({ items: [{ attachmentId: '42', label: 'Team prompt' }] });
+  t.view.show();
+  await until(() => t.inputIn('w8-doe-team-prompts').length, 'team prompt available');
+  toggle(t.inputIn('w8-doe-team-prompts')[0]);
+  await until(() => t.rec.specs.at(-1).prompts.some(p => p.id === 'team:42'), 'team prompt loaded');
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  t.byId('w8-doe-add-prompt').click();
+  const area = t.host.all().find(n => n.tagName === 'TEXTAREA');
+  area.value = 'saved prompt';
+  area.dispatchEvent(new Event('input'));
+  const select = label => t.host.all().find(n => n.getAttribute('aria-label') === label);
+  select('외부 오라클').value = 'both';
+  select('외부 오라클').dispatchEvent(new Event('change'));
+  toggle(t.inputIn('w8-doe-oracle')[0]);
+  assert.equal(t.view.state().consent, true);
+  t.byId('w8-doe-tab-analytics').click();
+  await until(() => t.byId('w8-an-apply-ab'), 'recommendation ready');
+  t.byId('w8-an-apply-ab').click();
+  assert.equal(t.byId('w8-doe-panel-run').hidden, false);
+  const spec = t.rec.specs.at(-1);
+  assert.deepEqual(spec.models, [CAPS.models[0]]);
+  assert.equal(spec.effortByModel[CAPS.models[0]], 'low');
+  assert.deepEqual(spec.prompts.map(p => p.id), ['p2']);
+  assert.equal(t.inputIn('w8-doe-team-prompts')[0].checked, false);
+  assert.equal(t.host.all().find(n => n.tagName === 'TEXTAREA').value, 'saved prompt');
+  assert.equal(select('2단계 자체 검증').value, 'both');
+  assert.equal(select('외부 오라클').value, 'on');
+  assert.equal(t.byId('w8-doe-oracle').hidden, false);
+  assert.equal(t.inputIn('w8-doe-oracle')[0].checked, false);
+  assert.equal(t.view.state().consent, false);
+  assert.match(t.host.textContent, /동의 체크박스를 직접 확인/);
+  assert.equal(require('../dist/w8-doe-core.js').expandMatrix(spec, CAPS).cellCount, 2);
+});
+
+test('a manual recommendation asks for a prompt and drops unavailable models', async () => {
+  const t = await analyticsView([{ archiveId: 'b', model: 'retired', effort: 'high', promptLabel: 'custom',
+    paperSlot: 'p', grade: { weightedRecall: 0.7, effectivePrecision: 0.8 } }]);
+  t.byId('w8-doe-tab-analytics').click();
+  await until(() => t.byId('w8-an-apply-ab'), 'manual recommendation ready');
+  t.byId('w8-an-apply-ab').click();
+  assert.match(t.host.textContent, /프롬프트를 직접 선택하거나 입력/);
+  assert.match(t.host.textContent, /사용할 수 없는 모델/);
+  assert.deepEqual(t.rec.specs.at(-1).prompts, []);
+  assert.deepEqual(t.rec.specs.at(-1).models, [CAPS.models[0]]);
+  assert.equal(t.byId('w8-doe-oracle').hidden, true);
+  assert.equal(t.view.state().consent, false);
 });

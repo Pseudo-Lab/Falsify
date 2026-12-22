@@ -1,0 +1,281 @@
+/* Cumulative BLUE history and comparisons. AGPL-3.0-only. */
+(function (root, factory) {
+  'use strict';
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.FalsifyW8DoeAnalyticsUi = api;
+})(globalThis, function () {
+  'use strict';
+  const finite = Number.isFinite;
+  const num = x => finite(x) ? String(+x.toFixed(2)) : '—';
+  const pct = x => finite(x) ? (100 * x).toFixed(1) + '%' : '—';
+  const delta = x => finite(x) ? (x > 0 ? '+' : '') + pct(x) + 'p' : '—';
+  const secs = x => finite(x) ? num(x) + '초' : '—';
+  const scored = r => r.grade && !r.grade.incomplete;
+  const gradingHint = '채점 완료 이력이 쌓이면 산점도와 1차 파레토 전선이 표시됩니다. 배치 DOE에서 Confluence 연결 후 자동 채점하거나 기존 완료 실행의 [재채점]을 눌러 주세요.';
+
+  function mount(host, { doc, root, analytics, team, aiBase, getAvailableModels, onApplyAb, downloadJson }) {
+    let runs = [], configs, effects, weaknesses, report, champion, selected, efficiency;
+    let generation = 0, pending, destroyed = false, tokens = false;
+    const id = key => 'w8-an-' + key;
+    function el(tag, props, ...children) {
+      const node = Object.assign(doc.createElement(tag), props);
+      node.append(...children);
+      return node;
+    }
+    function button(key, text, click) {
+      const node = el('button', { type: 'button', className: 'booth-btn line slim', id: key ? id(key) : '' }, text);
+      node.addEventListener('click', click);
+      return node;
+    }
+    const card = (key, title, ...kids) => el('section', { id: id(key), className: 'w8-doe-card' },
+      el('h3', { className: 'w8-doe-title' }, title), ...kids);
+    function table(label, headers, rows) {
+      const head = el('tr', {}, ...headers.map(h => el('th', { scope: 'col' }, h)));
+      const body = el('tbody', {});
+      for (const cells of rows) body.append(el('tr', {}, ...cells.map(v => el('td', {}, typeof v === 'number' ? String(v) : v ?? '—'))));
+      const scroll = el('div', { className: 'w8-doe-scroll', tabIndex: 0 },
+        el('table', { className: 'w8-doe-table' }, el('thead', {}, head), body));
+      scroll.setAttribute('role', 'region');
+      scroll.setAttribute('aria-label', label);
+      return scroll;
+    }
+
+    const status = el('span', { id: id('status'), className: 'booth-small' });
+    status.setAttribute('role', 'status');
+    const content = el('div', { className: 'w8-an-content' });
+    const backup = button('download-json', 'JSON 백업 다운로드', () =>
+      downloadJson(doc, { exportedAt: new Date().toISOString(), count: runs.length, items: runs }, 'falsify-blue-archive.json'));
+    backup.disabled = true;
+    const refresh = () => load(true);
+    host.replaceChildren(el('div', { className: 'w8-doe-actions' }, button('refresh', '새로고침', refresh), backup, status), content);
+
+    function load(force = false) {
+      if (destroyed) return;
+      if (force || !pending) pending = fetchArchive(++generation);
+      return pending;
+    }
+    async function fetchArchive(gen) {
+      status.textContent = '누적 이력을 불러오는 중…';
+      const rows = new Map(), cursors = new Set();
+      let before;
+      try {
+        do {
+          const path = '/v1/ai/archive?limit=100' + (before ? '&before=' + encodeURIComponent(before) : '');
+          const page = await team.aiRequest(aiBase, path, { auth: false });
+          if (gen !== generation) return;
+          for (const r of page.items) if (!rows.has(r.archiveId)) rows.set(r.archiveId, r);
+          before = page.nextBefore;
+          if (cursors.has(before)) break;
+          cursors.add(before);
+        } while (before != null);
+      } catch {
+        if (gen === generation) {
+          pending = null;
+          status.textContent = '누적 이력을 불러오지 못했어요. 새로고침해 주세요.';
+        }
+        return;
+      }
+      runs = [...rows.values()];
+      backup.disabled = !runs.length;
+      status.textContent = before != null ? '커서가 반복되어 여기까지 불러왔어요. 새로고침해 주세요.'
+        : runs.length ? '' : '아직 누적된 BLUE 실행 이력이 없습니다.';
+      if (runs.length) render();
+      else content.replaceChildren();
+    }
+
+    function svg(tag, attrs, text) {
+      const node = doc.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      if (text != null) node.textContent = text;
+      return node;
+    }
+    function axes(plot, label, max, quality) {
+      const tick = (x, y, text, anchor = 'middle') => plot.append(svg('text', { x, y, 'text-anchor': anchor }, text));
+      tick(48, 16, '가중 재현율', 'start');
+      tick(240, 273, label);
+      for (let i = 0; i <= 4; i++) {
+        const x = 48 + 96 * i, y = 228 - 48 * i;
+        plot.append(svg('line', { x1: 48, x2: 432, y1: y, y2: y }), svg('line', { x1: x, x2: x, y1: 36, y2: 228 }));
+        tick(40, y + 4, i * 25 + '%', 'end');
+        tick(x, 249, quality ? i * 25 + '%' : num(max * i / 4), !quality && i === 4 ? 'end' : 'middle');
+      }
+    }
+    const points = new Map();
+    function point(c, cx, cy, frontier) {
+      const classes = ['w8-an-point', frontier && 'is-frontier', c === champion && 'is-champion'].filter(Boolean).join(' ');
+      const circle = svg('circle', { cx, cy, r: Math.min(9, 3 + 1.5 * Math.sqrt(c.scoredN)), tabindex: 0,
+        role: 'button', 'data-config-key': c.configKey, 'aria-label': c.label + ' · ' + metrics(c) });
+      const select = () => inspect(c);
+      circle.addEventListener('focus', select);
+      circle.addEventListener('click', select);
+      circle.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(); }
+      });
+      points.set(circle, { c, classes });
+      return circle;
+    }
+    function scatter(quality, label, xValue) {
+      const data = report.leaderboard.filter(c => finite(c.weightedRecall.mean) && finite(xValue(c)))
+        .sort((a, b) => xValue(a) - xValue(b));
+      if (!data.length) return el('p', { className: 'w8-doe-note w8-an-empty' },
+        champion ? '이 축에 표시할 채점 지표가 없습니다.' : gradingHint);
+      const plot = svg('svg', { viewBox: '0 0 460 280', role: 'img', 'aria-label': label + ' 대비 가중 재현율과 1차 파레토 전선' });
+      const max = quality ? 1 : Math.ceil(xValue(data.at(-1)) / 4) * 4 || 1;
+      axes(plot, label, max, quality);
+      const line = [], dots = [];
+      for (const c of data) {
+        const x = 48 + 384 * xValue(c) / max, y = 228 - 192 * c.weightedRecall.mean;
+        const frontier = quality ? c.isQualityFrontier : efficiency.has(c.configKey);
+        if (frontier) line.push(x + ',' + y);
+        dots.push(point(c, x, y, frontier));
+      }
+      plot.append(svg('polyline', { class: 'w8-an-frontier', points: line.join(' ') }), ...dots);
+      return plot;
+    }
+    const inspector = el('div', { id: id('inspector'), className: 'w8-doe-note' });
+    inspector.setAttribute('aria-live', 'polite');
+    const qualityPlot = el('div', { id: id('scatter-quality') });
+    const efficiencyPlot = el('div', { id: id('scatter-efficiency') });
+    const time = button('eff-time', '소요시간', () => plots(false));
+    const cost = button('eff-tokens', '평균 토큰', () => plots(true));
+    function plots(useTokens) {
+      tokens = useTokens;
+      time.setAttribute('aria-pressed', String(!tokens));
+      cost.setAttribute('aria-pressed', String(tokens));
+      efficiency = analytics.frontierFlags(report.leaderboard, { xKey: tokens ? 'totalTokens.mean' : 'durationSec.median',
+        yKey: 'weightedRecall', xHigherBetter: false });
+      points.clear();
+      qualityPlot.replaceChildren(scatter(true, '정밀도', c => c.effectivePrecision.mean));
+      efficiencyPlot.replaceChildren(scatter(false, tokens ? '평균 토큰' : '중앙 소요시간 (초)',
+        c => tokens ? c.totalTokens.mean : c.durationSec.median));
+      inspect(selected);
+      renderBoard();
+    }
+    function metrics(c) {
+      return ['채점 ' + c.scoredN + '/' + c.n, '가중 재현율 ' + pct(c.weightedRecall.mean), '정밀도 ' + pct(c.effectivePrecision.mean),
+        '중앙 소요 ' + secs(c.durationSec.median), '평균 토큰 ' + num(c.totalTokens.mean)].join(' · ');
+    }
+    function flags(c) {
+      return [c.isQualityFrontier && '품질', efficiency.has(c.configKey) && '효율'].filter(Boolean).join(' · ') || '—';
+    }
+    function inspect(c) {
+      inspector.hidden = !c;
+      if (!c) return inspector.replaceChildren();
+      selected = c;
+      for (const [circle, p] of points) circle.setAttribute('class', p.classes + (c === p.c ? ' is-selected' : ''));
+      const j = report.judgments.find(row => row.configKey === c.configKey);
+      inspector.replaceChildren(el('strong', {}, c.label), el('div', {}, metrics(c)),
+        el('div', {}, '논문 ' + c.paperCount + '편 · 엄격 재현율 ' + pct(c.strictRecall.mean) + ' · 미매칭 ' + num(c.unmatched.mean)
+          + ' · 파레토 ' + flags(c) + ' · ' + j.verdict + ' (' + j.reason + ')'),
+        el('small', {}, '실선은 1차 파레토 전선, 점선 테두리는 기준 설정입니다. 점을 선택해 설정별 지표를 확인하세요.'));
+    }
+
+    const board = el('div', { id: id('leaderboard') });
+    function summary() {
+      const counts = new Map();
+      for (const r of runs) {
+        const key = analytics.configKeyOf(r);
+        counts.set(key, (counts.get(key) || 0) + r.findingCount);
+      }
+      return table('설정 요약 표', ['설정', '전체 n', '채점 n', '중앙 소요시간', '평균 토큰', '평균 지적 수'],
+        configs.slice().sort((a, b) => b.n - a.n).map(c => [c.label, c.n, c.scoredN, secs(c.durationSec.median),
+          num(c.totalTokens.mean), num(counts.get(c.configKey) / c.n)]));
+    }
+    function renderBoard() {
+      if (!champion) return board.replaceChildren(summary());
+      const rows = report.leaderboard.map((c, i) => {
+        const j = report.judgments[i];
+        const badge = el('span', { className: 'w8-doe-badge w8-an-badge-' + j.verdict.toLowerCase(), title: j.reason }, j.verdict);
+        const choose = button('', '기준 선택', () => rank(c.configKey));
+        choose.disabled = c === champion;
+        return [c.label, flags(c), c.scoredN + '/' + c.n, pct(c.weightedRecall.mean), pct(c.effectivePrecision.mean),
+          secs(c.durationSec.median), j.k, delta(j.dWR), delta(j.dPrec), badge, choose];
+      });
+      board.replaceChildren(table('Champion vs Challenger 리더보드',
+        ['설정', '파레토', '채점/전체', '가중재현율', '정밀도', '중앙 소요', '비교 k', 'Δ재현율', 'Δ정밀도', '판정', '기준'], rows));
+    }
+    function diagnostics() {
+      const s = weaknesses.signals;
+      const chips = ['시각 생략 ' + s.visualSkipCount, '오라클 불일치 ' + s.oracleMismatchRuns,
+        '검증 미적용 ' + s.verifyPassOffRuns, '미매칭 5+ ' + s.highUnmatchedRuns];
+      return [card('weaknesses', '약점 프로파일',
+        el('div', { className: 'w8-doe-actions' }, ...chips.map(text => el('span', { className: 'w8-doe-badge' }, text))),
+        table('유형별 약점', ['유형', '총 결함', '탐지', '부분', '미탐', '미탐률', '가중재현율'],
+          weaknesses.byType.map(t => [t.type, t.n, t.detected, t.partial, t.missedCount, pct(t.missRate), pct(t.weightedRecall)]))),
+      card('effects', '대응 주효과', table('대응 주효과', ['요인', '기준 → 비교', '층 k', '유효 실행', 'Δ가중재현율', 'Δ정밀도', 'Δ미매칭', 'Δ소요(초)'],
+        effects.flatMap(e => e.comparisons.map(c => [e.factor, e.baseline + ' → ' + c.level, c.strataCount, c.validRunsCount,
+          delta(c.deltaWeightedRecall), delta(c.deltaPrecision), num(c.deltaUnmatched), num(c.deltaDurationSec)]))))];
+    }
+
+    const message = el('span', { className: 'booth-small' });
+    message.setAttribute('role', 'status');
+    const recommend = () => analytics.recommendSingleFactorAb(champion, effects, weaknesses, getAvailableModels());
+    const apply = button('apply-ab', '추천 단일 요인 A/B DOE 채우기', () => onApplyAb(recommend()));
+    const copy = button('copy-brief', '개선 브리프 복사', async () => {
+      const clipboard = root.navigator?.clipboard;
+      const failure = '복사하지 못했어요. 클립보드 권한을 확인해 주세요.';
+      if (!clipboard?.writeText) { message.textContent = failure; return; }
+      const leaderboard = report.leaderboard.map(c => ({ ...c, isEfficiencyFrontier: efficiency.has(c.configKey) }));
+      const brief = analytics.formatImprovementBrief({ ...report, leaderboard, effects, weaknesses, recommendation: recommend() });
+      try {
+        await clipboard.writeText(brief);
+        message.textContent = '개선 브리프를 클립보드에 복사했어요.';
+      } catch { message.textContent = failure; }
+    });
+    function rank(key) {
+      const graded = configs.filter(c => c.scoredN);
+      const current = graded.find(c => c.configKey === key);
+      report = graded.length ? analytics.rankAndJudge(graded, runs, current?.configKey) : { leaderboard: [] };
+      champion = selected = report.leaderboard.find(c => c.configKey === report.championKey);
+      apply.disabled = copy.disabled = !champion;
+      message.textContent = champion ? '추천 변경 요인 · ' + recommend().factor : '';
+      plots(tokens);
+    }
+    function historyRow(r) {
+      const grade = scored(r) ? r.grade : null;
+      const options = [r.twoPassReq && '2P', r.useVisualReq && 'V', r.externalOracleReq && 'O'].filter(Boolean);
+      const total = r.usage ? (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0) : null;
+      return [r.completedAt, r.paperSlot, r.model, r.promptLabel, options.join(' · ') || '—', r.findingCount,
+        pct(grade?.weightedRecall), pct(grade?.effectivePrecision), secs(r.durationSec), num(total)];
+    }
+    function history() {
+      const model = el('select', { id: id('filter-model') }, el('option', { value: '' }, '전체 모델'));
+      model.setAttribute('aria-label', '모델');
+      for (const m of new Set(runs.map(r => r.model))) model.append(el('option', { value: m }, m));
+      const graded = el('input', { id: id('filter-graded'), type: 'checkbox' });
+      const data = el('div', { className: 'w8-doe-sub' });
+      function filter() {
+        const rows = runs.filter(r => (!model.value || r.model === model.value) && (!graded.checked || scored(r)));
+        data.replaceChildren(table('누적 실행 이력 표', ['완료 시각', '논문 슬롯', '모델', '프롬프트', '옵션', '지적',
+          '가중재현율', '정밀도', '소요시간', '토큰'], rows.map(historyRow)));
+      }
+      model.addEventListener('change', filter);
+      graded.addEventListener('change', filter);
+      filter();
+      return card('history', '누적 실행 이력', el('div', { className: 'w8-doe-actions' }, model,
+        el('label', { className: 'w8-doe-check' }, graded, '채점 완료만 보기')), data);
+    }
+    function render() {
+      configs = analytics.aggregateConfigs(runs);
+      weaknesses = analytics.analyzeWeaknesses(runs);
+      effects = analytics.pooledMainEffects(runs);
+      rank(champion?.configKey);
+      const kpis = [['총 누적 실행', runs.length], ['채점 완료', runs.filter(scored).length],
+        ['고유 설정', configs.length], ['고유 논문 슬롯', new Set(runs.map(r => r.paperSlot)).size]];
+      content.replaceChildren(el('div', { id: id('kpis') }, ...kpis.map(([name, value]) =>
+        el('div', {}, name, el('strong', {}, String(value))))),
+      el('div', { className: 'w8-an-plots' }, card('quality', '품질 산점도', qualityPlot),
+        card('efficiency', '효율 산점도', el('div', { className: 'w8-an-toggle' }, time, cost), efficiencyPlot)),
+      inspector, card('ranking', champion ? 'Champion vs Challenger 리더보드' : '설정 요약', board),
+      ...diagnostics(), el('div', { id: id('actions'), className: 'w8-doe-actions' }, copy, apply, message), history());
+    }
+    function destroy() {
+      destroyed = true;
+      generation++;
+      host.replaceChildren();
+    }
+    return { load, refresh, destroy };
+  }
+  return Object.freeze({ mount });
+});
