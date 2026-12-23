@@ -10,6 +10,7 @@ import json
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -233,6 +234,47 @@ class MetricParityTests(unittest.TestCase):
                     dict(resultCoverage=dict(rejectedItems=[dict(code='model_refusal')]))]:
             self.assertFalse(can_score_result(dict(findings=raw, coverage=cov)))
 
+    def test_key_kind_js_parity(self):
+        grading = dict(items=[item('D1', 'detected', ['F1']), item('D2')], excludedMatches=[])
+        for kind in ('natural-partial', 'synthetic-complete'):
+            self.compare_js(FINDINGS, dict(KEY, keyKind=kind), grading)
+        natural = compute_run_metrics(project_hosted_findings(FINDINGS), dict(KEY, keyKind='natural-partial'), grading)
+        self.assertEqual((natural['keyKind'], natural['effectivePrecision'], natural['unmatched']),
+                         ('natural-partial', None, None))
+
+
+class KeyKindTests(unittest.TestCase):
+    grading = dict(items=[item('D1', 'detected', ['F1']), item('D2')], excludedMatches=[])
+
+    def test_key_kind_controls_precision_and_unmatched(self):
+        base = compute_run_metrics(FINDINGS, KEY, self.grading)
+        self.assertEqual((base['effectivePrecision'], base['unmatched']), (1 / 3, 2))
+        self.assertNotIn('keyKind', base)
+        self.assertEqual(compute_run_metrics(FINDINGS, dict(KEY, keyKind=None), self.grading), base)
+        self.assertEqual(compute_run_metrics(FINDINGS, dict(KEY, keyKind='synthetic-complete'), self.grading),
+                         dict(base, keyKind='synthetic-complete'))
+        self.assertEqual(compute_run_metrics(FINDINGS, dict(KEY, keyKind='natural-partial'), self.grading),
+                         dict(base, keyKind='natural-partial', effectivePrecision=None, unmatched=None))
+        clean = dict(defects=[], cleanControl=True)
+        self.assertEqual(compute_run_metrics(FINDINGS, dict(clean, keyKind='natural-partial'), {}),
+                         compute_run_metrics(FINDINGS, clean, {}))
+
+    def test_unknown_key_kind_is_an_invalid_request(self):
+        for kind in ('natural', '', 1, ['natural-partial']):
+            with self.subTest(kind=kind), self.assertRaises(ServiceError) as caught:
+                grade_findings(dict(KEY, keyKind=kind), [], backend_factory=self.fail)
+            self.assertEqual((caught.exception.code, caught.exception.status), ('invalid_request', 400))
+        for kind in (None, 'synthetic-complete', 'natural-partial'):
+            self.assertEqual(len(grade_findings(dict(KEY, keyKind=kind), [])['items']), 2)
+
+    def test_verification_fields_are_opt_in(self):
+        raw = [dict(FINDINGS[0], quoteStatus=' ' + 's' * 40, codeVerification=dict(status='error', reason='r', note='', x=1)),
+               dict(FINDINGS[1], quoteStatus=' ', codeVerification='bad')]
+        plain = project_hosted_findings(raw)
+        self.assertFalse({'quoteStatus', 'codeVerification'} & set().union(*plain))
+        self.assertEqual(project_hosted_findings(raw, include_verify=True), [
+            dict(plain[0], quoteStatus='s' * 40, codeVerification=dict(status='error', reason='r')), plain[1]])
+
 
 class GradeHttpTests(unittest.TestCase):
     def setUp(self):
@@ -261,14 +303,14 @@ class GradeHttpTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def completed(self, owner='atl:owner', status='ok', paper=b'paper'):
+    def completed(self, owner='atl:owner', status='ok', paper=b'paper', findings=FINDINGS):
         store = self.server.service.store
         upload, _ = store.put_upload(owner, 'private.pdf', 'application/pdf', paper)
         job = str(uuid.uuid4())
         store.create_job(owner_id=owner, job_id=job, idempotency_key=job, request_hash=job,
                          role='blue', model='m', effort='high', provider='cli', progress={}, upload_id=upload['id'])
         store.transition(owner, job, ['queued'], 'running')
-        result = dict(findings=FINDINGS, status=status, coverage=dict(complete=True))
+        result = dict(findings=findings, status=status, coverage=dict(complete=True))
         store.complete_job(owner, job, result=result, result_bytes=json.dumps(result).encode(), usage=None,
                            archive_meta=dict(prompt='private'))
         return dict(answerKey=KEY, jobId=job, fileHash=upload['sha256'], callerOwnerId='atl:owner')
@@ -331,6 +373,78 @@ class GradeHttpTests(unittest.TestCase):
                     self.assertEqual(json.loads(output.getvalue()), expected)
         factory.assert_called_once_with('stub')
         self.assertEqual(len(store.list_ungraded_live_blue_jobs()), 2)
+
+    def backfill(self, *flags, key=KEY, items=None):
+        store = self.server.service.store
+        digest = hashlib.sha256(b'paper').hexdigest()
+        path = store.state_dir / 'map.json'
+        path.write_text(json.dumps({digest: key}))
+        backend = FakeBackend(dict(items=items or [item('D1', 'detected', ['F1']), item('D2')], excludedMatches=[]))
+        with patch('hosted_runtime.grade_service._default_backend', return_value=backend), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            backfill_grade.main(['--state-dir', str(store.state_dir), '--answer-keys', str(path), *flags])
+        return json.loads(output.getvalue())
+
+    def private_row(self, job):
+        with self.server.service.store._read() as conn:
+            return dict(conn.execute('SELECT * FROM archive_runs WHERE job_id=?', (job,)).fetchone())
+
+    def test_pruned_runs_stay_gradeable_for_owner_and_operator_only(self):
+        store = self.server.service.store
+        owned, public, operator = self.completed(), self.completed('pub:open'), self.completed('atl:third')
+        unscoreable = self.completed(status='abstain')
+        self.assertEqual(store.prune_jobs(retention_seconds=1, now=time.time() + 60), 4)
+        self.assertEqual(store.list_ungraded_live_blue_jobs(), [])
+        for payload, expected in [(dict(owned, callerOwnerId='atl:other'), (404, 'job_not_found')),
+                                  (operator, (404, 'job_not_found')), (unscoreable, (422, 'not_scoreable'))]:
+            status, body = self.post(json.dumps(payload))
+            self.assertEqual((status, body['error']['code']), expected)
+        for payload in (owned, public):
+            status, body = self.post(json.dumps(payload))
+            self.assertEqual((status, body['archiveRun']['grade']['detected']), (200, 1))
+        self.assertEqual(self.backfill(), dict(total_ungraded=2, matched=2, graded=1, skipped_not_scoreable=1, errors=0))
+        self.assertEqual(json.loads(self.private_row(operator['jobId'])['grade_json'])['detected'], 1)
+
+    def test_archive_responses_never_include_private_grading_data(self):
+        store = self.server.service.store
+        payload = self.completed('atl:secret-owner', findings=[
+            dict(FINDINGS[0], quote='SECRET QUOTE', rationale='SECRET WHY', quoteStatus='SECRET STATUS',
+                 codeVerification=dict(status='confirmed', note='SECRET NOTE'))])
+        self.backfill()
+        self.backfill('--regrade', items=[item('D1'), item('D2')])
+        row = self.private_row(payload['jobId'])
+        self.assertEqual(row['owner_id'], 'atl:secret-owner')
+        for secret in ('SECRET QUOTE', 'SECRET WHY', 'SECRET STATUS', 'SECRET NOTE'):
+            self.assertIn(secret, row['findings_json'])
+        self.assertIsNotNone(row['grade_history_json'])
+        for public in (store.list_archive_runs(), store.get_public_archive_run(payload['jobId'], payload['fileHash'])):
+            text = json.dumps(public).lower()
+            for private in ('secret', 'owner', 'scoreable', 'findings_json', 'codeverification', 'quotestatus', 'history'):
+                self.assertNotIn(private, text)
+
+    def test_regrade_keeps_history_and_http_keeps_first_grade(self):
+        payload = self.completed()
+        job = payload['jobId']
+        self.assertEqual(self.post(json.dumps(payload))[0], 200)
+        first = self.private_row(job)
+        self.server.service.store.prune_jobs(retention_seconds=1, now=time.time() + 60)
+        self.assertEqual(self.backfill()['total_ungraded'], 0)
+        key = dict(KEY, keyKind='natural-partial', keyVersion='v2.1')
+        self.assertEqual(self.backfill('--regrade', key=key, items=[item('D1'), item('D2')]),
+                         dict(total_ungraded=1, matched=1, graded=1, skipped_not_scoreable=0, errors=0))
+        second = self.private_row(job)
+        grade = json.loads(second['grade_json'])
+        self.assertEqual((grade['detected'], grade['keyKind'], grade['keyVersion'], grade['unmatched']),
+                         (0, 'natural-partial', 'v2.1', None))
+        previous = [dict(grade=json.loads(first['grade_json']), gradedAt=first['graded_at'])]
+        self.assertEqual(json.loads(second['grade_history_json']), previous)
+        self.assertEqual(self.post(json.dumps(payload))[0], 200)
+        self.assertEqual(self.private_row(job), second)
+        self.backfill('--regrade', key=dict(KEY, keyVersion='bad version'))
+        third = self.private_row(job)
+        self.assertNotIn('keyVersion', json.loads(third['grade_json']))
+        self.assertEqual(json.loads(third['grade_history_json']),
+                         previous + [dict(grade=grade, gradedAt=second['graded_at'])])
 
     def test_grade_route(self):
         status, body = self.post(json.dumps({'answerKey': KEY, 'findings': FINDINGS}))

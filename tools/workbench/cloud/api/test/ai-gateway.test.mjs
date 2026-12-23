@@ -3490,6 +3490,19 @@ test('archive keeps only positive safe integer visual and oracle counts', async 
   });
 });
 
+test('archive grades keep only known key kinds and short key versions', async () => {
+  const valid = [{ keyKind: 'synthetic-complete', keyVersion: 'v1.2:a_b-c' }, { keyKind: 'natural-partial', keyVersion: 'a'.repeat(32) }];
+  const invalid = [{ keyKind: 'natural', keyVersion: 'a'.repeat(33) }, { keyKind: null, keyVersion: null },
+    { keyKind: true, keyVersion: 2 }, { keyKind: ['natural-partial'], keyVersion: 'bad/version' }, { keyVersion: '' },
+    { ownerId: 'secret', findings: ['secret'], gradeHistory: ['secret'] }];
+  const archive = { items: [...valid, ...invalid].map(grade => ({ grade })), nextBefore: null };
+  await withApp({ AI_HOSTING_ENABLED: 'true', AI_STUB_ARCHIVE: JSON.stringify(archive) }, async (_mf, call) => {
+    const response = await call('GET', '/v1/ai/archive');
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.items.map(item => item.grade), [...valid, ...invalid.map(() => ({}))]);
+  });
+});
+
 test('archive checks method, hosting, limit and timestamp plus v4 UUID cursor before proxying', async () => {
   const path = '/v1/ai/archive';
   await withApp({ AI_HOSTING_ENABLED: 'true' }, async (mf, call) => {

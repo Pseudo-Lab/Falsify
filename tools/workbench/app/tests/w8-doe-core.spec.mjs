@@ -125,6 +125,16 @@ test('computeRunMetrics uses unique finding ids, lets a match win over an exclus
   assert.equal(Doe.computeRunMetrics([], KEY, grading).effectivePrecision, null, 'no findings: precision is missing, not 0');
 });
 
+test('key kind drops precision and unmatched counts for partial natural keys only', () => {
+  const findings = [{ id: 'F1' }, { id: 'F2' }];
+  const metrics = keyKind => Doe.computeRunMetrics(findings, { ...KEY, ...(keyKind === undefined ? {} : { keyKind }) }, GRADED.grading);
+  const plain = metrics();
+  assert.deepEqual([plain.effectivePrecision, plain.U_count, 'keyKind' in plain], [0.5, 1, false]);
+  assert.deepEqual(metrics('natural-partial'), { ...plain, effectivePrecision: null, U_count: null, keyKind: 'natural-partial' });
+  assert.deepEqual(metrics('synthetic-complete'), { ...plain, keyKind: 'synthetic-complete' });
+  assert.deepEqual(metrics('other'), plain);
+});
+
 function scoredRun(fields, weightedRecall, extra = {}) {
   const byDefect = [{ defectId: 'D1', findingType: '수치', difficulty: null, externalLookupRequired: null, verdict: weightedRecall >= 1 ? 'detected' : 'missed', score: weightedRecall >= 1 ? 1 : 0 }];
   return {

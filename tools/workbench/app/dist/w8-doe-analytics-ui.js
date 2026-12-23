@@ -32,6 +32,7 @@
 
   function mount(host, { doc, root, analytics, team, aiBase, getAvailableModels, onApplyAb, onOpenRun, downloadJson }) {
     let runs = [], normal, configs, effects, weaknesses, report, champion, selected, efficiency;
+    let keyKind = 'synthetic-complete', manualKeyKind = false, mixedKinds = false, activeRuns = [];
     let generation = 0, pending, destroyed = false, tokens = false;
     const id = key => 'w8-an-' + key;
     function el(tag, props, ...children) {
@@ -66,7 +67,15 @@
       downloadJson(doc, { exportedAt: new Date().toISOString(), count: runs.length, items: runs }, 'falsify-blue-archive.json'));
     backup.disabled = true;
     const refresh = () => load(true);
-    host.replaceChildren(el('div', { className: 'w8-doe-actions' }, button('refresh', '새로고침', refresh), backup, status), content);
+    const keyKindSelect = el('select', { id: id('filter-key-kind'), hidden: true },
+      el('option', { value: 'synthetic-complete' }, '합성·완전 키'), el('option', { value: 'natural-partial' }, '자연·부분 키'));
+    keyKindSelect.setAttribute('aria-label', '정답지 유형');
+    keyKindSelect.addEventListener('change', () => {
+      keyKind = keyKindSelect.value;
+      manualKeyKind = true;
+      render();
+    });
+    host.replaceChildren(el('div', { className: 'w8-doe-actions' }, button('refresh', '새로고침', refresh), backup, keyKindSelect, status), content);
 
     function load(force = false) {
       if (destroyed) return;
@@ -98,8 +107,17 @@
       show(rows, before != null ? '커서가 반복되어 여기까지 불러왔어요. 새로고침해 주세요.'
         : rows.size ? '' : '아직 누적된 BLUE 실행 이력이 없습니다.');
     }
+    function syncKeyKind() {
+      const has = kind => runs.some(r => analytics.keyKindOf(r) === kind);
+      const hasSynthetic = has('synthetic-complete'), hasNatural = has('natural-partial');
+      if (!manualKeyKind || !has(keyKind)) keyKind = hasNatural && !hasSynthetic ? 'natural-partial' : 'synthetic-complete';
+      mixedKinds = hasSynthetic && hasNatural;
+      keyKindSelect.hidden = !hasNatural;
+      keyKindSelect.value = keyKind;
+    }
     function show(rows, text) {
       runs = [...rows.values()];
+      syncKeyKind();
       backup.disabled = !runs.length;
       status.textContent = text;
       if (runs.length) render();
@@ -258,7 +276,7 @@
     function rank(key) {
       const graded = configs.filter(c => c.scoredN);
       const current = graded.find(c => c.configKey === key);
-      report = graded.length ? analytics.rankAndJudge(graded, runs, current?.configKey) : { leaderboard: [] };
+      report = graded.length ? analytics.rankAndJudge(graded, activeRuns, current?.configKey) : { leaderboard: [] };
       champion = selected = report.leaderboard.find(c => c.configKey === report.championKey);
       apply.disabled = copy.disabled = !champion;
       message.textContent = champion ? '추천 변경 요인 · ' + recommend().factor : '';
@@ -275,19 +293,19 @@
     function history() {
       const model = el('select', { id: id('filter-model') }, el('option', { value: '' }, '전체 모델'));
       model.setAttribute('aria-label', '모델');
-      for (const m of new Set(runs.map(r => r.model))) model.append(el('option', { value: m }, m));
+      for (const m of new Set(activeRuns.map(r => r.model))) model.append(el('option', { value: m }, m));
       const graded = el('input', { id: id('filter-graded'), type: 'checkbox' });
       const data = el('div', { className: 'w8-doe-sub' });
       function filter() {
-        const rows = runs.filter(r => (!model.value || r.model === model.value) && (!graded.checked || analytics.isScored(r)));
+        const rows = activeRuns.filter(r => (!model.value || r.model === model.value) && (!graded.checked || analytics.isScored(r)));
         data.replaceChildren(table('누적 실행 이력 표', ['완료 시각', '논문 슬롯', '모델', '프롬프트', '옵션', '지적',
           '가중재현율', '정밀도', '소요시간', '토큰'], rows.map(historyRow)));
       }
       model.addEventListener('change', filter);
       graded.addEventListener('change', filter);
       filter();
-      const cleanCount = runs.filter(analytics.isCleanControl).length;
-      const cleanNote = cleanCount ? [el('span', { className: 'booth-small' }, '무결함 대조 ' + cleanCount + '건 별도 집계')] : [];
+      const cleanCount = activeRuns.filter(analytics.isCleanControl).length;
+      const cleanNote = cleanCount ? [el('span', { className: 'booth-small' }, '무결함 대조 ' + cleanCount + '건 별도 집계 (원본 플래그 수 상한 기준)')] : [];
       return card('history', '누적 실행 이력', el('div', { className: 'w8-doe-actions' }, model,
         el('label', { className: 'w8-doe-check' }, graded, '채점 완료만 보기'), ...cleanNote), data);
     }
@@ -299,15 +317,18 @@
       return [el('p', { id: id('guidance'), className: 'w8-doe-note' }, text)];
     }
     function render() {
-      normal = runs.filter(r => !analytics.isCleanControl(r));
+      activeRuns = analytics.filterByKeyKind(runs, keyKind);
+      normal = activeRuns.filter(r => !analytics.isCleanControl(r));
       configs = analytics.aggregateConfigs(normal);
-      weaknesses = analytics.analyzeWeaknesses(runs);
-      effects = analytics.pooledMainEffects(runs);
+      weaknesses = analytics.analyzeWeaknesses(activeRuns);
+      effects = analytics.pooledMainEffects(activeRuns);
       rank(champion?.configKey);
       const scoredCount = normal.filter(analytics.isScored).length;
       const kpis = [['총 누적 실행', normal.length], ['채점 완료', scoredCount],
         ['고유 설정', configs.length], ['고유 논문 슬롯', new Set(normal.map(r => r.paperSlot)).size]];
-      content.replaceChildren(el('div', { id: id('kpis') }, ...kpis.map(([name, value]) =>
+      const splitNote = mixedKinds ? [el('p', { id: id('key-kind-note'), className: 'w8-doe-note' },
+        '합성·완전 키와 자연·부분 키는 지표를 섞지 않고 분리 집계해요. 상단 [정답지 유형]에서 전환할 수 있어요.')] : [];
+      content.replaceChildren(...splitNote, el('div', { id: id('kpis') }, ...kpis.map(([name, value]) =>
         el('div', {}, name, el('strong', {}, String(value))))), ...guidance(scoredCount),
       el('div', { className: 'w8-an-plots' }, card('quality', '품질 산점도', qualityPlot),
         card('efficiency', '효율 산점도', el('div', { className: 'w8-an-toggle' }, time, cost), efficiencyPlot)),

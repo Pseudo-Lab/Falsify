@@ -357,6 +357,61 @@ test('low grading shows progress guidance and clean controls are counted apart',
   assert.doesNotMatch(enough.get('history').textContent, /별도 집계/);
 });
 
+const naturalRun = (i, model, weightedRecall, changes) => run(i, { model, ...changes,
+  grade: { keyKind: 'natural-partial', weightedRecall, effectivePrecision: null, unmatched: null } });
+const kpis = t => t.get('kpis').children.map(n => n.textContent);
+
+test('mixed key kinds open on synthetic results and switch every view without mixing', async () => {
+  const clean = run(20, { grade: { cleanControl: true, cleanFlagCount: 1 } });
+  const items = [...sample(), clean, ...[0, 1, 2].flatMap(i => [naturalRun(30 + i, 'alpha', 0.4), naturalRun(33 + i, 'beta', 0.8)]),
+    naturalRun(36, 'gamma', 0.1)];
+  const t = view(() => page(items));
+  await t.load();
+  const select = t.get('filter-key-kind');
+  assert.deepEqual([select.hidden, select.value, select.attrs['aria-label']], [false, 'synthetic-complete', '정답지 유형']);
+  assert.deepEqual(select.children.map(n => [n.value, n.textContent]),
+    [['synthetic-complete', '합성·완전 키'], ['natural-partial', '자연·부분 키']]);
+  assert.match(t.get('key-kind-note').textContent, /섞지 않고 분리 집계/);
+  assert.deepEqual(kpis(t), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
+  assert.match(t.rows('leaderboard')[1].textContent, /beta.*-20\.0%p.*REJECT/);
+  assert.equal(t.rows('history').length, 9);
+  assert.doesNotMatch(t.host.textContent, /gamma/);
+
+  select.value = 'natural-partial';
+  select.fire('change');
+  assert.deepEqual(kpis(t), ['총 누적 실행7', '채점 완료7', '고유 설정3', '고유 논문 슬롯3']);
+  assert.equal(t.rows('history').length, 8);
+  assert.match(t.get('history').textContent, /무결함 대조 1건 별도 집계 \(원본 플래그 수 상한 기준\)/);
+  assert.equal(t.rows('weaknesses').length, 0);
+  assert.deepEqual(t.rows('effects')[0].children.slice(2, 5).map(n => n.textContent), ['3', '6', '+40.0%p']);
+  assert.match(t.rows('leaderboard')[0].textContent, /beta.*80\.0%.*\+40\.0%p.*HOLD/);
+  t.rows('leaderboard')[0].all('button')[0].click();
+  assert.match(t.rows('leaderboard')[0].textContent, /beta.*CHAMPION/);
+  assert.match(t.rows('leaderboard')[1].textContent, /alpha.*-40\.0%p.*REJECT/);
+  t.get('download-json').click();
+  assert.deepEqual(t.downloads[0][1].items, items);
+
+  await t.refresh();
+  assert.equal(select.value, 'natural-partial');
+  assert.equal(t.rows('history').length, 8);
+  select.value = 'synthetic-complete';
+  select.fire('change');
+  assert.deepEqual(kpis(t), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
+});
+
+test('the key kind follows the only graded kind and stays hidden without natural runs', async () => {
+  const t = view(i => page(i === 1 ? [naturalRun(1, 'alpha', 0.4), run(2)] : sample()));
+  await t.load();
+  const select = t.get('filter-key-kind');
+  assert.deepEqual([select.hidden, select.value], [false, 'natural-partial']);
+  assert.equal(t.get('key-kind-note'), undefined);
+  assert.equal(t.rows('history').length, 1);
+  select.fire('change');
+  await t.refresh();
+  assert.deepEqual([select.hidden, select.value], [true, 'synthetic-complete']);
+  assert.equal(t.rows('history').length, 8);
+});
+
 test('cards use h2 headings and verdicts read Korean first', async () => {
   const t = view(() => page(sample()));
   await t.load();

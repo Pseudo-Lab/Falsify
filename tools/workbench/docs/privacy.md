@@ -1,6 +1,6 @@
 # Falsify Paper Workbench: data and privacy
 
-Updated 2026-11-19. Operator: Shinick Han. Support and deletion requests: [repository issues](https://github.com/Shinick-Han/falsify-workbench/issues). Do not post credentials, private papers, or private records in public issues; request a private follow-up instead.
+Updated 2026-12-23. Operator: Shinick Han. Support and deletion requests: [repository issues](https://github.com/Shinick-Han/falsify-workbench/issues). Do not post credentials, private papers, or private records in public issues; request a private follow-up instead.
 
 ## Local use
 
@@ -24,7 +24,11 @@ Connecting or restoring an archive does not execute a model. Explicit RED/BLUE e
 
 ## Hosted AI (server execution)
 
-Where hosted AI is offered (for example the event page), the PDF you choose and the job you start (role, prompt or Harness, selected edits, model and effort) are sent to the Falsify API on Cloudflare Workers and from there to the Falsify hosted runtime server. Model jobs send the document content and prompt to the selected provider (Anthropic or OpenAI). "Apply" jobs that only write your own edits into the PDF make no model call. The runtime keeps uploads, job state and produced files (such as the edited PDF) for at most 7 days and then deletes them. The API keeps a job index without the result body or prompt. Guest access on the event page uses an anonymous random session that expires after at most 6 hours; no account, name or email is needed. Rate limits use short-lived counters.
+Where hosted AI is offered (for example the event page), the PDF you choose and the job you start (role, prompt or Harness, selected edits, model and effort) are sent to the Falsify API on Cloudflare Workers and from there to the Falsify hosted runtime server. Model jobs send the document content and prompt to the selected provider (Anthropic or OpenAI). "Apply" jobs that only write your own edits into the PDF make no model call. Uploads (the PDF bytes), job state, prompts and produced files (such as the edited PDF) expire on the runtime and are deleted within 7 days. The API keeps a job index without the result body or prompt. Guest access on the event page uses an anonymous random session that expires after at most 6 hours; no account, name or email is needed. Rate limits use short-lived counters.
+
+A private record of every completed BLUE job may stay in the operator's runtime database for longer than 7 days, with no automatic expiry, so results can be graded and audited later. It holds the ownership identifier of the job (a hash of the Confluence site and account identifiers, an internal Workbench account identifier, a random guest session identifier, or one shared public identifier), the BLUE findings (location, type, quoted excerpts from the paper, rationale and evidence, and verification status), run metadata, hashes of the PDF and prompt, and current and earlier grades. It does not hold the PDF or the prompt text.
+
+The public run archive (`/v1/ai/archive`) shows only part of that record: run metadata (archive ID, timestamps, model, effort, prompt label, Harness ID and run options), salted paper and prompt slots, observed counts and usage, and the current grade summary. It never returns the ownership identifier, finding text or quotes, prompts, PDF bytes or earlier grades.
 
 ## Event booth submissions (AWS Community Day, 2026-11-22)
 

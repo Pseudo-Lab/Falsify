@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 KNOWN_PRESET_HASHES = {
     '7aa78b8c9a2722212c81a2e57306884a6a5edc04ac38b08b3f2e64cd0b55c45f': 'P0',
     'e85b3e3a2ce76890cf284e4fe4c675acda87c195a58e76035fc9d640639949f6': 'P2',
@@ -146,7 +146,7 @@ class Store:
         with contextlib.closing(self._raw_connection(init=True)) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, 4, 5, SCHEMA_VERSION):
                 raise StoreError('state_schema_unsupported')
             conn.execute("CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             meta = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
@@ -192,19 +192,38 @@ class Store:
             two_pass_req INTEGER, use_visual_req INTEGER, external_oracle_req INTEGER, team_up_req INTEGER, code_verify_req INTEGER,
             use_evidence INTEGER NOT NULL DEFAULT 1, max_calls INTEGER, harness_id TEXT NOT NULL DEFAULT '',
             harness_hash TEXT NOT NULL DEFAULT '', engine_version TEXT NOT NULL DEFAULT '',
-            finding_count INTEGER NOT NULL DEFAULT 0, usage_json TEXT, observed_json TEXT, grade_json TEXT, graded_at TEXT)""")
+            finding_count INTEGER NOT NULL DEFAULT 0, usage_json TEXT, observed_json TEXT, grade_json TEXT, graded_at TEXT,
+            owner_id TEXT NOT NULL DEFAULT '', scoreable INTEGER, findings_json TEXT, grade_history_json TEXT)""")
         conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_cursor ON archive_runs(completed_at DESC, archive_id DESC)')
         conn.execute('CREATE INDEX IF NOT EXISTS archive_runs_paper ON archive_runs(paper_hash)')
         columns = {row['name'] for row in conn.execute('PRAGMA table_info(archive_runs)')}
-        for name in ('team_up_req', 'code_verify_req'):
+        for name, kind in [('team_up_req', 'INTEGER'), ('code_verify_req', 'INTEGER'),
+                           ('owner_id', "TEXT NOT NULL DEFAULT ''"), ('scoreable', 'INTEGER'),
+                           ('findings_json', 'TEXT'), ('grade_history_json', 'TEXT')]:
             if name not in columns:
-                conn.execute(f'ALTER TABLE archive_runs ADD COLUMN {name} INTEGER')
+                conn.execute(f'ALTER TABLE archive_runs ADD COLUMN {name} {kind}')
         if version < 4:
             self._backfill_archive_runs(conn)
+        elif version in (4, 5):
+            self._backfill_live_archive_findings(conn)
 
     def _backfill_archive_runs(self, conn):
         for job in conn.execute('SELECT j.*, u.sha256 AS upload_sha256' + _BLUE_JOBS):
             self._archive(conn, job, {})
+
+    def _backfill_live_archive_findings(self, conn):
+        for job in conn.execute('SELECT j.*' + _BLUE_JOBS + """ AND (j.id, u.sha256) IN
+                (SELECT job_id, paper_hash FROM archive_runs WHERE findings_json IS NULL)""").fetchall():
+            conn.execute('UPDATE archive_runs SET owner_id=?, scoreable=?, findings_json=? WHERE job_id=?',
+                         (*self._grade_source_columns(job, _load(job['result']) or {}), job['id']))
+
+    @staticmethod
+    def _grade_source_columns(job, result):
+        """Private owner_id, scoreable and findings_json values that outlive the job row."""
+        from .grade_service import can_score_result, project_hosted_findings  # grade_service imports this module
+        raw = result.get('findings')
+        return (job['owner_id'] if 'owner_id' in job.keys() else '', 1 if can_score_result(result) else 0,
+                _dump(project_hosted_findings(raw, include_verify=True)) if isinstance(raw, list) else None)
 
     @staticmethod
     def _archive(conn, job, meta):
@@ -216,8 +235,9 @@ class Store:
         duration = datetime.fromisoformat(job['completed_at']) - datetime.fromisoformat(job['created_at'])
         conn.execute("""INSERT INTO archive_runs (archive_id, job_id, created_at, completed_at, duration_sec,
             paper_hash, model, effort, prompt_hash, prompt_label, two_pass_req, use_visual_req, external_oracle_req,
-            team_up_req, code_verify_req, use_evidence, max_calls, harness_id, harness_hash, engine_version, finding_count, usage_json, observed_json)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
+            team_up_req, code_verify_req, use_evidence, max_calls, harness_id, harness_hash, engine_version, finding_count, usage_json, observed_json,
+            owner_id, scoreable, findings_json)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
             (str(uuid.uuid4()), job['id'], job['created_at'], job['completed_at'], duration.total_seconds(),
              job['upload_sha256'], job['model'], job['effort'], digest, KNOWN_PRESET_HASHES.get(digest, 'custom'),
              meta.get('two_pass_req', 'verifyPass' in cov),
@@ -226,7 +246,8 @@ class Store:
              meta.get('team_up_req', 'teamUp' in cov), meta.get('code_verify_req', 'codeVerify' in cov),
              meta.get('use_evidence', job['use_evidence']), meta.get('max_calls', harness.get('maxCalls')),
              harness.get('id', ''), result.get('harnessHash', ''), meta.get('engine_version', ''),
-             len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle, sensor))))
+             len(result.get('findings') or []), job['usage'], _dump(Store._observed(cov, visual, oracle, sensor)),
+             *Store._grade_source_columns(job, result)))
 
     @staticmethod
     def _observed(cov, visual, oracle, sensor=None):
@@ -294,11 +315,46 @@ class Store:
         if row and (allowed_owners is None or row['owner_id'] in allowed_owners):
             return _load(row['result'])
 
-    def record_archive_grade(self, job_id, paper_hash, grade_metrics):
+    def get_grade_source(self, job_id, paper_hash, allowed_owners=None):
+        """Return the live job result, or the archived findings once the job has been pruned."""
+        live = self.get_blue_job_for_grade(job_id, paper_hash, allowed_owners=allowed_owners)
+        if live is not None:
+            return {'kind': 'live', 'result': live}
+        with self._read() as conn:
+            row = conn.execute("""SELECT owner_id, scoreable, findings_json FROM archive_runs
+                WHERE job_id=? AND paper_hash=? AND findings_json IS NOT NULL""", (job_id, paper_hash)).fetchone()
+        if row and (allowed_owners is None or (row['owner_id'] and row['owner_id'] in allowed_owners)):
+            return {'kind': 'archived', 'findings': _load(row['findings_json']), 'scoreable': bool(row['scoreable'])}
+        return None
+
+    def record_archive_grade(self, job_id, paper_hash, grade_metrics, *, allow_regrade=False):
         with self._write() as conn:
+            if allow_regrade:
+                return self._replace_grade(conn, job_id, paper_hash, grade_metrics)
             return conn.execute("""UPDATE archive_runs SET grade_json=?, graded_at=?
                 WHERE job_id=? AND paper_hash=? AND grade_json IS NULL""",
                 (_dump(grade_metrics), utc_now(), job_id, paper_hash)).rowcount == 1
+
+    @staticmethod
+    def _replace_grade(conn, job_id, paper_hash, grade_metrics):
+        row = conn.execute("""SELECT grade_json, graded_at, grade_history_json FROM archive_runs
+            WHERE job_id=? AND paper_hash=?""", (job_id, paper_hash)).fetchone()
+        if row is None:
+            return False
+        history = row['grade_history_json']
+        if row['grade_json'] is not None:
+            history = _dump([*(_load(history) or []),
+                             {'grade': _load(row['grade_json']), 'gradedAt': row['graded_at']}])
+        conn.execute("""UPDATE archive_runs SET grade_json=?, graded_at=?, grade_history_json=?
+            WHERE job_id=? AND paper_hash=?""", (_dump(grade_metrics), utc_now(), history, job_id, paper_hash))
+        return True
+
+    def list_gradeable_archive_runs(self, *, regrade=False):
+        with self._read() as conn:
+            return [tuple(row) for row in conn.execute("""SELECT a.job_id, a.paper_hash FROM archive_runs a
+                LEFT JOIN jobs j ON a.job_id=j.id WHERE (a.findings_json IS NOT NULL
+                OR (j.id IS NOT NULL AND j.state='completed' AND j.role='blue'))"""
+                + ('' if regrade else ' AND a.grade_json IS NULL'))]
 
     def list_ungraded_live_blue_jobs(self):
         with self._read() as conn:

@@ -18,6 +18,8 @@ DEFECT_FIELDS = ('defectId', 'page', 'pages', 'locationLabel', 'before', 'after'
 EXCLUDED_FIELDS = ('id', 'page', 'location', 'quote', 'detail')
 FINDING_FIELDS = ('id', 'page', 'pageIndex', 'locationLabel', 'findingType', 'verdictLabel',
                   'quote', 'rationale', 'evidence')
+VERIFY_FIELDS = ('status', 'computed', 'reported', 'note', 'reason')
+VALID_KEY_KINDS = frozenset({'synthetic-complete', 'natural-partial'})
 
 RULES = """당신은 논문 결함 찾기 과제의 채점자입니다. 공식 결함(defects)마다 BLUE 지적(findings)이 그 결함을 찾아냈는지 판정하세요.
 
@@ -72,11 +74,18 @@ def _is_dict_list(items, *, allow_empty=True):
     return isinstance(items, list) and (allow_empty or bool(items)) and all(isinstance(x, dict) for x in items)
 
 
+def _validate_key_kind(answer_key):
+    kind = answer_key.get('keyKind')
+    if kind is not None and not (isinstance(kind, str) and kind in VALID_KEY_KINDS):
+        raise ServiceError('invalid_request', 400)
+
+
 def _validate_inputs(answer_key, findings):
     defects = answer_key.get('defects') if isinstance(answer_key, dict) else None
     clean = isinstance(answer_key, dict) and answer_key.get('cleanControl') is True
     if not _is_dict_list(defects, allow_empty=clean) or not _is_dict_list(findings):
         raise ServiceError('invalid_request', 400)
+    _validate_key_kind(answer_key)
     defect_ids = [item.get('defectId') or item.get('id') for item in defects]
     if not all(isinstance(d_id, str) and d_id for d_id in defect_ids):
         raise ServiceError('invalid_request', 400)
@@ -225,7 +234,14 @@ def _projected_location(src):
     return location or ('' if re.fullmatch(r'구간 [0-9]+', label) else label)
 
 
-def project_hosted_findings(raw_findings):
+def _attach_verify(dst, src):
+    if isinstance(src.get('codeVerification'), dict):
+        dst['codeVerification'] = _pick(src['codeVerification'], VERIFY_FIELDS)
+    if isinstance(src.get('quoteStatus'), str) and src['quoteStatus'].strip():
+        dst['quoteStatus'] = src['quoteStatus'].strip()
+
+
+def project_hosted_findings(raw_findings, *, include_verify=False):
     findings = []
     for index, item in enumerate(raw_findings):
         src = item if isinstance(item, dict) else dict(rationale=item)
@@ -237,6 +253,8 @@ def project_hosted_findings(raw_findings):
             findingType=clean_str(src.get('findingType') or src.get('defectFamily') or src.get('type'), 120),
             quote=clean_str(src.get('quote') or src.get('sourceQuote')), evidence=list(_evidence(src.get('evidence'))),
             rationale=clean_str(src.get('rationale') or src.get('summary') or src.get('message'))))
+        if include_verify:
+            _attach_verify(findings[-1], src)
     return _resolve_projected_ids(findings)
 
 
@@ -258,6 +276,15 @@ def _finding_ids(findings):
     return {f['id'] for f in findings if isinstance(f.get('id'), str) and f['id']}
 
 
+def _apply_key_kind(metrics, answer_key):
+    kind = answer_key.get('keyKind')
+    if kind == 'natural-partial':  # the key lists only some real defects, so unmatched findings are not false alarms
+        metrics.update(effectivePrecision=None, unmatched=None)
+    if kind is not None:
+        metrics['keyKind'] = kind
+    return metrics
+
+
 def compute_run_metrics(grade_findings, answer_key, grading):
     findings = _finding_ids(grade_findings)
     if answer_key.get('cleanControl') is True and not answer_key.get('defects'):
@@ -272,10 +299,11 @@ def compute_run_metrics(grade_findings, answer_key, grading):
             graded.add(item['defectId'])
     excluded = findings.intersection(m.get('findingId') for m in grading.get('excludedMatches') or []) - matched
     denom = len(findings) - len(excluded)
-    return dict(**_defect_metrics(answer_key, verdicts, graded), findingCount=len(findings), matchedCount=len(matched),
-                excludedCount=len(excluded), contradiction=contradiction,
-                effectivePrecision=len(matched) / denom if denom and not contradiction else None,
-                unmatched=None if contradiction else denom - len(matched))
+    metrics = dict(**_defect_metrics(answer_key, verdicts, graded), findingCount=len(findings), matchedCount=len(matched),
+                   excludedCount=len(excluded), contradiction=contradiction,
+                   effectivePrecision=len(matched) / denom if denom and not contradiction else None,
+                   unmatched=None if contradiction else denom - len(matched))
+    return _apply_key_kind(metrics, answer_key)
 
 
 def _defect_metrics(answer_key, verdicts, graded):
@@ -289,16 +317,28 @@ def _defect_metrics(answer_key, verdicts, graded):
     return dict(**_recall([verdicts.get(k) for k in keys]), incomplete=not keys or not graded.issuperset(keys), byType=by_type)
 
 
-def grade_archived_job(store, answer_key, *, job_id, file_hash, caller_owner_id=None, backend_factory=None, cli_socket=None):
-    owners = {caller_owner_id, 'pub:open'} if caller_owner_id else None
-    result = store.get_blue_job_for_grade(job_id, file_hash, allowed_owners=owners)
-    if result is None:
+def _source_findings(source):
+    if source is None:
         raise ServiceError('job_not_found', 404)
-    if not can_score_result(result):
+    live = source['kind'] == 'live'
+    if not (can_score_result(source['result']) if live else source['scoreable']):
         raise ServiceError('not_scoreable', 422)
-    projected = project_hosted_findings(result['findings'])
+    return project_hosted_findings(source['result']['findings']) if live else source['findings']
+
+
+def _key_version(answer_key):
+    version = answer_key.get('keyVersion')
+    valid = isinstance(version, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,32}', version)
+    return {'keyVersion': version} if valid else {}
+
+
+def grade_archived_job(store, answer_key, *, job_id, file_hash, caller_owner_id=None, backend_factory=None,
+                       cli_socket=None, allow_regrade=False):
+    owners = {caller_owner_id, 'pub:open'} if caller_owner_id else None
+    projected = _source_findings(store.get_grade_source(job_id, file_hash, allowed_owners=owners))
     grading = grade_findings(answer_key, projected, backend_factory=backend_factory, cli_socket=cli_socket,
                              seed=f'{file_hash}:{job_id}')
-    metrics = compute_run_metrics(projected, answer_key, grading)
-    store.record_archive_grade(job_id, file_hash, {**metrics, 'judgeModel': grading['model'], 'rubricHash': RUBRIC_HASH})
+    metrics = {**compute_run_metrics(projected, answer_key, grading), 'judgeModel': grading['model'],
+               'rubricHash': RUBRIC_HASH, **_key_version(answer_key)}
+    store.record_archive_grade(job_id, file_hash, metrics, allow_regrade=allow_regrade)
     return grading

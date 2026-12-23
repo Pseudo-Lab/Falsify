@@ -140,6 +140,12 @@
     return { T, detected, partial, missed: T - detected - partial, strictRecall: T ? detected / T : null,
       weightedScore, weightedRecall: T ? weightedScore / T : null };
   }
+  // A natural-partial key lists only some real defects, so unmatched findings are not false positives.
+  function applyKeyKind(metrics, answerKey) {
+    const kind = ['synthetic-complete', 'natural-partial'].includes(answerKey?.keyKind) ? answerKey.keyKind : null;
+    if (kind === 'natural-partial') return { ...metrics, effectivePrecision: null, U_count: null, keyKind: kind };
+    return kind ? { ...metrics, keyKind: kind } : metrics;
+  }
   // F: unique graded finding ids. M: matched ids in F. E: excluded ids in F that no defect matched.
   function computeRunMetrics(gradeFindings, answerKey, grading) {
     const F = idSet(gradeFindings, f => f?.id);
@@ -154,12 +160,12 @@
     const byDefect = defectRows(answerKey, items);
     const graded = new Set(items.filter(i => Object.hasOwn(SCORES, i.verdict)).map(i => i.defectId));
     const precDenom = F.size - E.size;
-    return {
+    return applyKeyKind({
       ...recallOf(byDefect), findingCount: F.size, matchedCount: M.size, excludedCount: E.size, contradiction,
       effectivePrecision: !contradiction && precDenom > 0 ? M.size / precDenom : null,
       U_count: contradiction ? null : F.size - M.size - E.size,
       byDefect, incomplete: !byDefect.length || byDefect.some(d => !graded.has(d.defectId)),
-    };
+    }, answerKey);
   }
 
   /* ---------- batch summary ---------- */

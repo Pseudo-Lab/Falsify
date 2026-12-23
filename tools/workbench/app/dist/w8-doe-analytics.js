@@ -22,6 +22,16 @@
     c.externalOracleReq && 'O', c.teamUpReq && '팀업', c.codeVerifyReq && '수치검증', c.useEvidence && '근거', '예산 ' + (c.maxCalls ?? '기본'), c.engineVersion].filter(Boolean).join(' · ');
   const isCleanControl = r => r.grade?.cleanControl === true;
   const isScored = r => Boolean(r.grade && !r.grade.incomplete && !isCleanControl(r));
+  // Rows graded before key kinds existed used synthetic, complete keys.
+  function keyKindOf(r) {
+    if (isCleanControl(r)) return 'clean-control';
+    if (!isScored(r)) return null;
+    return r.grade?.keyKind === 'natural-partial' ? 'natural-partial' : 'synthetic-complete';
+  }
+  // The two kinds never share a score. Clean controls serve both; ungraded runs stay in the default view.
+  const filterByKeyKind = (runs, kind) => kind === 'natural-partial'
+    ? runs.filter(r => isCleanControl(r) || keyKindOf(r) === 'natural-partial')
+    : runs.filter(r => keyKindOf(r) !== 'natural-partial');
   function unique(runs) {
     const ids = new Set();
     return runs.filter(({ archiveId }) => {
@@ -256,6 +266,6 @@
     ].filter(Boolean).join('\n').replace(/job_id|paper_hash|prompt_hash|harness_hash|defectId|answerKey|week/gi, '…');
   }
 
-  return Object.freeze({ isCleanControl, isScored, pairedBootstrapCi, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses, v2SignalTexts,
+  return Object.freeze({ isCleanControl, isScored, keyKindOf, filterByKeyKind, pairedBootstrapCi, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses, v2SignalTexts,
     pooledMainEffects, rankAndJudge, recommendSingleFactorAb, formatImprovementBrief });
 });

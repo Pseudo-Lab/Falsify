@@ -1026,7 +1026,7 @@ class HttpTests(BaseRuntimeTest):
         job = dict(id='metrics', created_at='2026-01-01', completed_at='2026-01-02', upload_sha256='hash',
                    model='model', effort='high', use_evidence=1, usage=None, result=json.dumps(result))
         with store._write() as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 6)
             Store._archive(conn, job, {})
         observed = store.get_public_archive_run('metrics', 'hash')['observed']
         self.assertEqual(observed, dict(base, visualHighDpi=1, visualPanels=2, vectorCharts=3,
@@ -1052,8 +1052,8 @@ class HttpTests(BaseRuntimeTest):
                   upload['id'], json.dumps(result)) for i in range(49)])
         migrated = Store(self.state_dir)
         with migrated._read() as conn:
-            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '5')
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 6)
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '6')
             self.assertEqual(conn.execute('PRAGMA foreign_key_list(archive_runs)').fetchall(), [])
         runs = migrated.list_archive_runs()
         self.assertEqual(len(runs['items']), 47)
@@ -1079,8 +1079,8 @@ class HttpTests(BaseRuntimeTest):
         store = Store(self.state_dir)
         salt = (self.state_dir / '.archive_salt').read_bytes()
         with store._write() as conn:
-            conn.execute('ALTER TABLE archive_runs DROP COLUMN team_up_req')
-            conn.execute('ALTER TABLE archive_runs DROP COLUMN code_verify_req')
+            for column in ('team_up_req', 'code_verify_req', 'owner_id', 'scoreable', 'findings_json', 'grade_history_json'):
+                conn.execute(f'ALTER TABLE archive_runs DROP COLUMN {column}')
             conn.execute('PRAGMA user_version=4')
             conn.execute("UPDATE schema_meta SET value='4' WHERE key='version'")
             conn.executemany("""INSERT INTO archive_runs(archive_id, job_id, created_at, completed_at,
@@ -1092,15 +1092,54 @@ class HttpTests(BaseRuntimeTest):
             for _ in range(2):
                 migrated = Store(self.state_dir)
                 with migrated._read() as conn:
-                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 5)
-                    self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '5')
+                    self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 6)
+                    self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '6')
                     actual = [tuple(row) for row in conn.execute('SELECT * FROM archive_runs ORDER BY archive_id')]
-                    self.assertEqual(actual, [row + (None, None) for row in rows])
+                    self.assertEqual(actual, [row + (None, None, '', None, None, None) for row in rows])
                 self.assertEqual((self.state_dir / '.archive_salt').read_bytes(), salt)
                 items = migrated.list_archive_runs()['items']
                 self.assertEqual(len(items), 47)
                 self.assertTrue(all(r['teamUpReq'] is None and r['codeVerifyReq'] is None for r in items))
             backfill.assert_not_called()
+
+    def test_v5_migration_rescues_live_findings_and_leaves_other_rows_alone(self):
+        store = Store(self.state_dir)
+        salt = (self.state_dir / '.archive_salt').read_bytes()
+        upload, _ = store.put_upload(OWNER, 'private.pdf', 'application/pdf', b'pdf')
+        finding = dict(id='F1', quote='q' * 5000, rationale='why', quoteStatus='s' * 40,
+                       codeVerification=dict(status='confirmed', computed=0, reported=None, extra='x'))
+        for job, status in [('live', 'ok'), ('abstained', 'abstain')]:
+            store.create_job(owner_id=OWNER, job_id=job, idempotency_key=job, request_hash=job, role='blue', model='m',
+                             effort='high', provider='cli', progress={}, upload_id=upload['id'])
+            store.transition(OWNER, job, ['queued'], 'running')
+            store.complete_job(OWNER, job, result=dict(findings=[finding], status=status), result_bytes=b'{}',
+                               usage=None, archive_meta={})
+        with store._write() as conn:
+            conn.execute("""INSERT INTO archive_runs(archive_id, job_id, created_at, completed_at, paper_hash, model,
+                effort, grade_json, graded_at) VALUES ('a', 'pruned', '2026-01-01', '2026-01-02', 'paper', 'm', 'high',
+                '{"T":1}', '2026-01-03')""")
+            for column in ('owner_id', 'scoreable', 'findings_json', 'grade_history_json'):
+                conn.execute(f'ALTER TABLE archive_runs DROP COLUMN {column}')
+            conn.execute('PRAGMA user_version=5')
+            conn.execute("UPDATE schema_meta SET value='5' WHERE key='version'")
+            before = {row['job_id']: tuple(row) for row in conn.execute('SELECT * FROM archive_runs')}
+        for _ in range(2):
+            store = Store(self.state_dir)
+            with store._read() as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 6)
+                rows = {row['job_id']: tuple(row) for row in conn.execute('SELECT * FROM archive_runs')}
+            self.assertEqual({job: row[:-4] for job, row in rows.items()}, before)
+            self.assertEqual(rows['pruned'][-4:], ('', None, None, None))
+            self.assertEqual([rows[job][-4:-2] for job in ('live', 'abstained')], [(OWNER, 1), (OWNER, 0)])
+        self.assertEqual((self.state_dir / '.archive_salt').read_bytes(), salt)
+        self.assertEqual(store.prune_jobs(retention_seconds=1, now=time.time() + 60), 2)
+        source = store.get_grade_source('live', upload['sha256'], allowed_owners={OWNER})
+        self.assertEqual((source['kind'], source['scoreable']), ('archived', True))
+        kept = source['findings'][0]
+        self.assertEqual((kept['quote'], kept['quoteStatus']), (finding['quote'], finding['quoteStatus']))
+        self.assertEqual(kept['codeVerification'], dict(status='confirmed', computed=0))
+        self.assertIsNone(store.get_grade_source('live', upload['sha256'], allowed_owners={OTHER}))
+        self.assertIsNone(store.get_grade_source('pruned', 'paper'))
 
     def test_archive_team_and_verification_requests_and_observations(self):
         store = Store(self.state_dir)

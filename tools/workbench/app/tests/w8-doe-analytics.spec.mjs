@@ -37,6 +37,30 @@ test('controls have separate flag and cost accounting and cannot become automati
   assert.deepEqual(A.aggregateConfigs([rows[0]])[0].cleanControl, { n: 0, flaggedRuns: 0, flagRate: null, meanFlags: null });
 });
 
+const natural = { keyKind: 'natural-partial', effectivePrecision: null, unmatched: null };
+
+test('key kinds default to synthetic and filtering keeps controls in both views and ungraded runs in the default', () => {
+  const rows = [run(.5), run(.5, {}, { keyKind: 'synthetic-complete' }), run(.5, {}, natural),
+    run(.5, {}, { ...natural, incomplete: true }), { ...run(1), grade: null },
+    run(1, {}, { cleanControl: true, keyKind: 'natural-partial' })];
+  assert.deepEqual(rows.map(A.keyKindOf), ['synthetic-complete', 'synthetic-complete', 'natural-partial', null, null, 'clean-control']);
+  const kept = kind => A.filterByKeyKind(rows, kind).map(r => rows.indexOf(r));
+  assert.deepEqual(kept('natural-partial'), [2, 5]);
+  assert.deepEqual(kept('synthetic-complete'), [0, 1, 3, 4, 5]);
+  assert.deepEqual(kept(), kept('synthetic-complete'));
+});
+
+test('a synthetic REJECT and a natural HOLD never combine into a false PROMOTE', () => {
+  const rows = [1, 2, 3].flatMap(paperSlot => [
+    run(.5, { model: 'a', paperSlot }), run(.4, { model: 'b', paperSlot }),
+    run(.4, { model: 'a', paperSlot }, natural), run(.8, { model: 'b', paperSlot }, natural)]);
+  const judge = list => A.rankAndJudge(A.aggregateConfigs(list), list, A.configKeyOf(rows[0])).judgments.find(j => j.verdict !== 'CHAMPION');
+  assert.equal(judge(rows).verdict, 'PROMOTE', 'unfiltered rows show the hazard');
+  const synthetic = judge(A.filterByKeyKind(rows)), partial = judge(A.filterByKeyKind(rows, 'natural-partial'));
+  assert.deepEqual([synthetic.verdict, synthetic.dWR], ['REJECT', -.1]);
+  assert.deepEqual([partial.verdict, partial.dWR, partial.dPrec, partial.reason], ['HOLD', .4, null, '정밀도 비교 불가']);
+});
+
 test('bootstrap is reproducible and requires two paper deltas', () => {
   assert.equal(A.pairedBootstrapCi([]), null);
   assert.equal(A.pairedBootstrapCi([.1]), null);
