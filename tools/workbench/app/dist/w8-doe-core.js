@@ -82,6 +82,7 @@
       promptText: cell.prompt.text, privatePrompt: cell.prompt.privatePrompt === true, twoPass: cell.twoPass,
       teamUp: cell.teamUp, codeVerify: cell.codeVerify,
       useVisual: cell.useVisual, externalOracle: cell.externalOracle, repeatIndex, maxCalls: spec.maxCalls || 0,
+      ...(paper.attachmentId ? { paperAttachmentId: paper.attachmentId } : {}),
       ...(paper.hasAnswerKey !== undefined ? { hasAnswerKey: paper.hasAnswerKey } : {}), ...runDefaults(),
     };
   }
@@ -357,6 +358,7 @@
   function persistable(run) {
     const out = {};
     for (const field of PERSIST_FIELDS) out[field] = run[field];
+    if (run.paperAttachmentId) out.paperAttachmentId = run.paperAttachmentId;
     // Answer-key defect ids stay on the device that graded them only while the page is open.
     out.metrics = run.metrics && { ...run.metrics, byDefect: run.metrics.byDefect.map(({ defectId, ...rest }) => rest) };
     return out;
@@ -414,7 +416,7 @@
     function changed() { if (st.destroyed) return; persist(); notify(); }
     function persist() {
       if (!d.storage) return;
-      const runs = st.runs.filter(r => r.jobId).map(persistable);
+      const runs = st.runs.filter(r => r.jobId || ['failed', 'interrupted'].includes(r.state)).map(persistable);
       try {
         d.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, apiBase: d.apiBase, authMode: d.authMode,
           autoGrade: st.autoGrade, teamBatchGen: st.teamBatchGen,
@@ -719,6 +721,22 @@
       changed();
     }
 
+    function resetRunForRetry(run, resetKeys, staleUploadKeys) {
+      if (isPollFailure(run) && run.jobId) {
+        st.pollAttempts.delete(run.runKey);
+        Object.assign(run, { state: 'running', error: '' });
+        return;
+      }
+      if (!['failed', 'interrupted'].includes(run.state) || !run.promptText) return;
+      if (run.error === 'upload_expired' || run.error === 'invalid_request') staleUploadKeys.add(uploadKey(run));
+      st.gradeInputs.delete(run.runKey);
+      st.runFindings.delete(run.runKey);
+      st.ambiguousRuns.delete(run.runKey);
+      st.recoveredRuns.delete(run.runKey);
+      Object.assign(run, runDefaults());
+      resetKeys.add(uploadKey(run));
+    }
+
     const api = {
       start(runs, opts = {}) {
         const req = Number(opts.concurrency);
@@ -752,18 +770,12 @@
         changed();
       },
       retryFailed() {
+        if (genChanged()) { st.authPaused = true; changed(); return; }
         clearBlockedCooldowns();
-        const resetKeys = new Set(), busy = new Set(st.runs.filter(r => ['pending', 'submitting'].includes(r.state)).map(uploadKey));
-        for (const run of st.runs) {
-          if (isPollFailure(run) && run.jobId) Object.assign(run, { state: 'running', error: '' });
-          if (!['failed', 'interrupted'].includes(run.state) || !run.promptText || isPollFailure(run)) continue;
-          st.gradeInputs.delete(run.runKey);
-          st.runFindings.delete(run.runKey);
-          st.ambiguousRuns.delete(run.runKey);
-          st.recoveredRuns.delete(run.runKey);
-          Object.assign(run, runDefaults());
-          resetKeys.add(uploadKey(run));
-        }
+        const resetKeys = new Set(), staleUploadKeys = new Set();
+        const busy = new Set(st.runs.filter(r => ['pending', 'submitting'].includes(r.state)).map(uploadKey));
+        for (const run of st.runs) resetRunForRetry(run, resetKeys, staleUploadKeys);
+        for (const key of staleUploadKeys) if (!busy.has(key)) st.uploads.delete(key);
         for (const key of resetKeys) if (st.uploadRecovery.get(key)?.failed && !busy.has(key)) st.uploadRecovery.delete(key);
         st.cancelled = false;
         kickPolls();

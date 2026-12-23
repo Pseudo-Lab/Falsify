@@ -1275,3 +1275,87 @@ test('a manual recommendation asks for a prompt and drops unavailable models', a
   assert.equal(t.byId('w8-doe-oracle').hidden, true);
   assert.equal(t.view.state().consent, false);
 });
+
+test('reloaded team PDF batch keeps retry-failed active, rehydrates PDF and team prompt, and reruns failed jobs only', async () => {
+  const core = require('../dist/w8-doe-core.js');
+  const blue = { normalizeHostedFindings: x => x, projectGradeFindings: x => x }, grading = { canScore: () => true };
+  const storage = makeStorage();
+  const teamHash = sha(PDF_TEAM);
+  storage.setItem(core.STORAGE_KEY, JSON.stringify({
+    version: 1, apiBase: AI, authMode: 'atl', autoGrade: false, teamBatchGen: 3, connectionGen: 3,
+    batchId: 'b-p20', createdAt: '2026-12-23T00:00:00.000Z',
+    runs: [
+      { runKey: 'ok1', batchId: 'b-p20', seq: 1, paperIndex: 0, paperHash: teamHash, paperAttachmentId: 'att-p20',
+        cellKey: 'c1', model: CAPS.models[0], effort: 'high', promptId: 'team:77', promptLabel: 'W8 팀 · P20',
+        twoPass: false, useVisual: false, externalOracle: false, teamUp: false, codeVerify: false, repeatIndex: 1,
+        state: 'completed', jobId: 'job-ok', gradeState: 'none', gradeError: '', observed: { findingCount: 0 },
+        error: '', startedAt: 1, completedAt: 2, durationSec: 1, usage: null, metrics: null },
+      { runKey: 'fail1', batchId: 'b-p20', seq: 2, paperIndex: 0, paperHash: teamHash, paperAttachmentId: 'att-p20',
+        cellKey: 'c1', model: CAPS.models[0], effort: 'high', promptId: 'team:77', promptLabel: 'W8 팀 · P20',
+        twoPass: false, useVisual: false, externalOracle: false, teamUp: false, codeVerify: false, repeatIndex: 2,
+        state: 'failed', jobId: 'job-fail', gradeState: 'none', gradeError: '', observed: null,
+        error: 'provider_unavailable', startedAt: 1, completedAt: 2, durationSec: 1, usage: null, metrics: null },
+    ],
+  }));
+  const doc = makeDoc(), host = doc.createElement('section');
+  const { team, calls } = makeTeam({ gen: 3, attachments: [{ attachmentId: 'att-p20', title: 'P20.pdf' }] });
+  team.getBluePrompt = async id => ({ text: 'TEAM_PROMPT_BODY_' + id });
+  const submitted = [];
+  team.aiRequest = async (_, path, opts) => {
+    if (path === '/v1/ai/capabilities') return { ...CAPS, models: [CAPS.models[0]] };
+    if (path === '/v1/ai/uploads') return { upload: { id: 'up-p20', sha256: teamHash } };
+    if (path === '/v1/ai/jobs') { submitted.push(opts.body); return { job: { id: 'job-retried', state: 'completed', result: { status: 'ok', findings: [] } } }; }
+    return {};
+  };
+  const view = mount(host, { doc, team, core, blue, grading, storage, crypto: globalThis.crypto,
+    config: { hostedAi: { apiBase: AI } }, prompts: PROMPTS });
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  assert.match(byId('w8-doe-rows').textContent, /실패 · 모델 일시 오류/);
+  assert.equal(byId('w8-doe-retry').disabled, false, 'recoverable team batch keeps retry-failed active after reload');
+  byId('w8-doe-retry').click();
+  await until(() => submitted.length === 1 && byId('w8-doe-rows').textContent.includes('완료') && !byId('w8-doe-rows').textContent.includes('실패'), 'failed run retried and completed');
+  assert.equal(submitted[0].prompt, 'TEAM_PROMPT_BODY_77');
+  assert.deepEqual(calls.getPaperAttachment, ['att-p20']);
+  view.destroy();
+});
+
+test('reloaded local PDF shows retry guidance and re-enables retry once the matching PDF is selected again', async () => {
+  const core = require('../dist/w8-doe-core.js');
+  const blue = { normalizeHostedFindings: x => x, projectGradeFindings: x => x }, grading = { canScore: () => true };
+  const storage = makeStorage();
+  const localHash = sha(PDF_A);
+  const doc = makeDoc(), host = doc.createElement('section');
+  const { team } = makeTeam({ connected: false });
+  storage.setItem(core.STORAGE_KEY, JSON.stringify({
+    version: 1, apiBase: AI, authMode: 'public', autoGrade: false, teamBatchGen: null, connectionGen: team.gen,
+    batchId: 'b-loc', createdAt: '2026-12-23T00:00:00.000Z',
+    runs: [{ runKey: 'f1', batchId: 'b-loc', seq: 1, paperIndex: 0, paperHash: localHash, cellKey: 'c1',
+      model: CAPS.models[0], effort: 'high', promptId: 'p0', promptLabel: 'P0', twoPass: false, useVisual: false,
+      externalOracle: false, teamUp: false, codeVerify: false, repeatIndex: 1, state: 'failed', jobId: 'job-f1',
+      gradeState: 'none', gradeError: '', observed: null, error: 'timeout', startedAt: 1, completedAt: 2,
+      durationSec: 1, usage: null, metrics: null }],
+  }));
+  const submitted = [];
+  team.aiRequest = async (_, path, opts) => {
+    if (path === '/v1/ai/capabilities') return { ...CAPS, models: [CAPS.models[0]] };
+    if (path === '/v1/ai/uploads') return { upload: { id: 'up-loc', sha256: localHash } };
+    if (path === '/v1/ai/jobs') { submitted.push(opts.body); return { job: { id: 'job-ok2', state: 'completed', result: { status: 'ok', findings: [] } } }; }
+    return {};
+  };
+  const view = mount(host, { doc, team, core, blue, grading, storage, crypto: globalThis.crypto,
+    config: { hostedAi: { apiBase: AI } }, prompts: PROMPTS });
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  assert.equal(byId('w8-doe-retry').disabled, true);
+  assert.match(byId('w8-doe-queue-status').textContent, /같은 PDF를 다시 선택하면/);
+  const picker = byId('w8-doe-files');
+  picker.files = [new File([PDF_A], 'local.pdf')];
+  picker.dispatchEvent(new Event('change'));
+  await until(() => byId('w8-doe-retry').disabled === false, 'matching local PDF re-enables retry-failed');
+  assert.equal(byId('w8-doe-queue-status').textContent, '');
+  byId('w8-doe-retry').click();
+  await until(() => submitted.length === 1 && !byId('w8-doe-rows').textContent.includes('실패'), 'local PDF failed run retried');
+  assert.equal(submitted[0].prompt, 'BLUE P0 BODY');
+  view.destroy();
+});

@@ -1125,3 +1125,75 @@ test('unsigned AI stops before the next team batch submission after a connection
   assert.equal(h.runner.getState().authPaused, true);
   assert.equal(h.of('submit').length, 1);
 });
+
+test('retryFailed drops stale uploads after expiry or invalid_request, guards connection changes and resets poll backoff', async () => {
+  // 1. Ambiguous 503 -> upload_expired leaves stale upload cached; explicit retryFailed re-uploads with a new key.
+  let failSubmit = 'server';
+  const h = harness({
+    runs: plan({ papers: [{ ...PAPER_A, attachmentId: 'att-p20' }] }),
+    handlers: {
+      upload: () => ({ upload: { id: 'up-' + (h.of('upload').length + 1), sha256: PAPER_A.hash } }),
+      submit: (call, calls, defaults) => {
+        if (failSubmit === 'server') { failSubmit = 'expiry'; return rejectWith({ status: 503 }); }
+        if (failSubmit === 'expiry') { failSubmit = 'invalid'; return rejectWith(expiry); }
+        if (failSubmit === 'invalid') { failSubmit = ''; return rejectWith({ status: 400, code: 'invalid_request' }); }
+        return defaults.submit(call);
+      },
+    },
+  });
+  await h.start();
+  h.runner.retryFailed();
+  await h.flush();
+  assert.deepEqual([h.runner.getRuns()[0].state, h.runner.getRuns()[0].error], ['failed', 'upload_expired']);
+  // Failed run without jobId persists paperAttachmentId without leaking into de-identified exports.
+  const persisted = JSON.parse(h.store.get(Doe.STORAGE_KEY));
+  assert.equal(persisted.runs.length, 1);
+  assert.equal(persisted.runs[0].paperAttachmentId, 'att-p20');
+  assert.doesNotMatch(Doe.exportBatchJson(h.runner.getRuns(), h.runner.summary()), /att-p20/);
+  // Retry upload_expired -> clears stale upload, hits 400 invalid_request -> next retry clears stale upload again and completes.
+  h.runner.retryFailed();
+  await h.flush();
+  assert.deepEqual([h.runner.getRuns()[0].state, h.runner.getRuns()[0].error, h.of('upload').length], ['failed', 'invalid_request', 2]);
+  h.runner.retryFailed();
+  await h.flush();
+  assert.equal(h.of('upload').length, 3);
+  await h.clock.advance(2000);
+  assert.equal(h.runner.getRuns()[0].state, 'completed');
+
+  // 2. Connection change while idle must pause without wiping failed jobId from storage.
+  const gen = { value: 1 };
+  const g = harness({
+    runs: plan(), gen, aiAuth: false,
+    handlers: { poll: call => ({ job: { id: call.path.split('/')[4], state: 'failed', failure: { code: 'provider_unavailable' } } }) },
+  });
+  g.runner.start(plan(), { teamBatchGen: 1 });
+  await g.flush();
+  await g.clock.advance(2000);
+  const failedJobId = g.runner.getRuns()[0].jobId;
+  gen.value = 2;
+  g.runner.retryFailed();
+  assert.equal(g.runner.getState().authPaused, true);
+  assert.equal(g.runner.getRuns()[0].state, 'failed');
+  assert.equal(g.runner.getRuns()[0].jobId, failedJobId);
+  assert.equal(g.of('submit').length, 1);
+
+  // 3. Poll failure after deep backoff resets pollAttempts so retryFailed polls at 2s instead of 12s.
+  let polls = 0;
+  const p = harness({
+    runs: plan(),
+    handlers: {
+      poll: (call, calls, defaults) => {
+        polls++;
+        if (polls <= 4) return { job: { state: 'running' } };
+        if (polls === 5) return rejectWith(missingJob);
+        return defaults.poll(call);
+      },
+    },
+  });
+  await p.start();
+  for (const ms of [2000, 3000, 5000, 8000, 12000]) await p.clock.advance(ms);
+  assert.deepEqual([p.runner.getRuns()[0].state, p.runner.getRuns()[0].error], ['failed', 'poll_failed']);
+  p.runner.retryFailed();
+  await p.clock.advance(2000);
+  assert.equal(p.runner.getRuns()[0].state, 'completed');
+});
