@@ -268,10 +268,24 @@ def _exposure(distance, signal_count):
     return 'low'
 
 
-def _patched_table_item(store, paper_id, item_id, op):
-    """Return a deep copy of the table item with the operation's cell value applied."""
-    if not isinstance(item_id, str) or not item_id:
-        return None
+def _table_cell_edits(operations, changes):
+    """{itemId: {(row, column): after}} over every table-cell operation."""
+    by_id = _changes_by_id(changes)
+    edits = {}
+    for idx, op in enumerate(operations):
+        if not isinstance(op, dict) or op.get('kind') != 'table-cell':
+            continue
+        item_id = op.get('itemId') or by_id.get(_op_id(op, idx), {}).get('itemId')
+        if not isinstance(item_id, str) or not item_id:
+            continue
+        after = op.get('after')
+        if edits.setdefault(item_id, {}).setdefault((op.get('row'), op.get('column')), after) != after:
+            raise ValueError('visual_operations_overlap')
+    return edits
+
+
+def _patched_table_item(store, paper_id, item_id, edits):
+    """Return a deep copy of the table item with all of its edited cell values applied."""
     try:
         item = store.read_item(paper_id, item_id)
     except (KeyError, ValueError):
@@ -285,22 +299,18 @@ def _patched_table_item(store, paper_id, item_id, op):
     for cell in cells or []:
         if not isinstance(cell, dict):
             continue
-        if cell.get('row') == op.get('row') and cell.get('column') == op.get('column'):
-            cell['text'] = op.get('after')
+        position = (cell.get('row'), cell.get('column'))
+        if position in edits:
+            cell['text'] = edits[position]
             touched = True
     return patched if touched else None
 
 
 def _patched_table_signals(store, paper_id, operations, changes):
     """Re-evaluate Layer 0 D1 table arithmetic on the post-edit cell values."""
-    by_id = _changes_by_id(changes)
     signals = []
-    for idx, op in enumerate(operations):
-        if not isinstance(op, dict) or op.get('kind') != 'table-cell':
-            continue
-        op_id = _op_id(op, idx)
-        item_id = op.get('itemId') or by_id.get(op_id, {}).get('itemId')
-        item = _patched_table_item(store, paper_id, item_id, op)
+    for item_id, edits in _table_cell_edits(operations, changes).items():
+        item = _patched_table_item(store, paper_id, item_id, edits)
         if item is None:
             continue
         for signal in _audit_table_item(item, item.get('pageIndex', 0), item.get('id')):

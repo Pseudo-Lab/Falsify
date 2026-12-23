@@ -45,7 +45,7 @@ function view(request, clipboard, opts) {
 
 function run(i, overrides) {
   return { archiveId: String(i), completedAt: '2026-10-12T12:00:00Z', model: 'alpha', effort: 'high',
-    paperSlot: 'p_' + (i % 3), promptSlot: 'pr_1', promptLabel: 'P0', twoPassReq: false, useVisualReq: false,
+    paperSlot: 'p_' + (i % 6), promptSlot: 'pr_1', promptLabel: 'P0', twoPassReq: false, useVisualReq: false,
     externalOracleReq: false, durationSec: 10, usage: { inputTokens: 700, outputTokens: 100 },
     findingCount: 2, grade: null, ...overrides };
 }
@@ -59,18 +59,18 @@ test('history identifies requested team and verification options', async () => {
 
 test('clean runs appear in history and backup while normal KPIs, plots and diagnostics stay unchanged', async () => {
   const clean = { cleanControl: true, cleanFlagCount: 3, weightedRecall: 1, effectivePrecision: 1, unmatched: 8 };
-  const items = [...sample(), run(8, { grade: clean, model: 'control', paperSlot: 'new' }),
-    run(9, { grade: clean, durationSec: 999, usage: { inputTokens: 9999 } })];
+  const items = [...sample(), run(14, { grade: clean, model: 'control', paperSlot: 'new' }),
+    run(15, { grade: clean, durationSec: 999, usage: { inputTokens: 9999 } })];
   const t = view(() => page(items));
   await t.load();
-  assert.deepEqual(t.get('kpis').children.map(n => n.textContent), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
-  assert.match(t.get('inspector').textContent, /채점 3\/4.*중앙 소요 10초.*평균 토큰 800/);
+  assert.deepEqual(t.get('kpis').children.map(n => n.textContent), ['총 누적 실행14', '채점 완료12', '고유 설정3', '고유 논문 슬롯6']);
+  assert.match(t.get('inspector').textContent, /채점 6\/7.*중앙 소요 10초.*평균 토큰 800/);
   assert.equal(t.host.all('circle').length, 4);
   assert.match(t.get('weaknesses').textContent, /미매칭 5\+ 0/);
   assert.match(t.rows('history').at(-1).textContent, /무결함 대조 \(지적 3\)/);
   t.get('filter-graded').checked = true;
   t.get('filter-graded').fire('change');
-  assert.equal(t.rows('history').length, 6);
+  assert.equal(t.rows('history').length, 12);
   t.get('download-json').click();
   assert.deepEqual(t.downloads[0][1].items, items);
 });
@@ -130,7 +130,7 @@ test('47 ungraded runs retain both callouts, every config, counts, history, filt
   const items = Array.from({ length: 47 }, (_, i) => run(i, { model: i < 2 ? 'beta' : 'alpha', findingCount: i < 2 ? i : 3 }));
   const t = view(() => page(items));
   await t.load();
-  assert.deepEqual(t.get('kpis').children.map(n => n.textContent), ['총 누적 실행47', '채점 완료0', '고유 설정2', '고유 논문 슬롯3']);
+  assert.deepEqual(t.get('kpis').children.map(n => n.textContent), ['총 누적 실행47', '채점 완료0', '고유 설정2', '고유 논문 슬롯6']);
   for (const chart of ['scatter-quality', 'scatter-efficiency']) assert.match(t.get(chart).textContent, /채점 완료 이력.*Confluence.*재채점/);
   assert.equal(t.host.all('svg').length, 0);
   const summary = t.rows('leaderboard');
@@ -158,10 +158,10 @@ test('47 ungraded runs retain both callouts, every config, counts, history, filt
 function sample() {
   const grade = { weightedRecall: 0.8, effectivePrecision: 0.7, unmatched: 2,
     byType: { math: { n: 4, detected: 2, partial: 1, weightedScore: 2.5 } } };
-  return [0, 1, 2].flatMap(i => [run(i, { grade }), run(i + 3, { model: 'beta', durationSec: 5,
+  return [0, 1, 2, 3, 4, 5].flatMap(i => [run(i, { grade }), run(i + 6, { model: 'beta', durationSec: 5,
     usage: { inputTokens: 1000 }, observed: { verifyPassApplied: false },
     grade: { ...grade, weightedRecall: 0.6, effectivePrecision: 0.9 } })])
-    .concat(run(6, { grade: { ...grade, incomplete: true } }), run(7, { model: 'other' }));
+    .concat(run(12, { grade: { ...grade, incomplete: true } }), run(13, { model: 'other' }));
 }
 
 test('both plots share inspection, keyboard selection and a live cost frontier', async () => {
@@ -207,11 +207,11 @@ test('switching Champion updates paired comparisons, markers, brief and A/B. Fil
   let brief;
   const t = view(() => page(sample()), { writeText(text) { brief = text; } });
   await t.load();
-  assert.match(t.get('weaknesses').textContent, /시각 생략 0.*오라클 불일치 0.*검증 미적용 3.*미매칭 5\+ 0/);
-  assert.deepEqual(t.rows('weaknesses')[0].children.map(n => n.textContent), ['math', '24', '12', '6', '6', '25.0%', '62.5%']);
-  assert.deepEqual(t.rows('effects')[0].children.slice(0, 5).map(n => n.textContent), ['model', 'alpha → beta', '3', '6', '-20.0%p']);
+  assert.match(t.get('weaknesses').textContent, /시각 생략 0.*오라클 불일치 0.*검증 미적용 6.*미매칭 5\+ 0/);
+  assert.deepEqual(t.rows('weaknesses')[0].children.map(n => n.textContent), ['math', '48', '24', '12', '12', '25.0%', '62.5%']);
+  assert.deepEqual(t.rows('effects')[0].children.slice(0, 5).map(n => n.textContent), ['model', 'alpha → beta', '6', '12', '-20.0%p']);
   const challenger = t.rows('leaderboard')[1];
-  assert.equal(challenger.children[6].textContent, '3');
+  assert.equal(challenger.children[6].textContent, '6');
   assert.match(challenger.textContent, /-20.0%p.*REJECT/);
   t.get('apply-ab').click();
   assert.deepEqual(t.applied[0].models, ['alpha', 'beta']);
@@ -231,10 +231,10 @@ test('switching Champion updates paired comparisons, markers, brief and A/B. Fil
   assert.equal(t.applied[1].consent, false);
   t.get('filter-graded').checked = true;
   t.get('filter-graded').fire('change');
-  assert.equal(t.rows('history').length, 6);
+  assert.equal(t.rows('history').length, 12);
   t.get('filter-model').value = 'alpha';
   t.get('filter-model').fire('change');
-  assert.equal(t.rows('history').length, 3);
+  assert.equal(t.rows('history').length, 6);
 });
 
 test('missing cost and precision do not create fictitious points. Clipboard failure is inline', async () => {
@@ -363,8 +363,8 @@ const kpis = t => t.get('kpis').children.map(n => n.textContent);
 
 test('mixed key kinds open on synthetic results and switch every view without mixing', async () => {
   const clean = run(20, { grade: { cleanControl: true, cleanFlagCount: 1 } });
-  const items = [...sample(), clean, ...[0, 1, 2].flatMap(i => [naturalRun(30 + i, 'alpha', 0.4), naturalRun(33 + i, 'beta', 0.8)]),
-    naturalRun(36, 'gamma', 0.1)];
+  const items = [...sample(), clean, ...[0, 1, 2, 3, 4, 5].flatMap(i => [naturalRun(30 + i, 'alpha', 0.4), naturalRun(36 + i, 'beta', 0.8)]),
+    naturalRun(42, 'gamma', 0.1)];
   const t = view(() => page(items));
   await t.load();
   const select = t.get('filter-key-kind');
@@ -372,19 +372,19 @@ test('mixed key kinds open on synthetic results and switch every view without mi
   assert.deepEqual(select.children.map(n => [n.value, n.textContent]),
     [['synthetic-complete', '합성·완전 키'], ['natural-partial', '자연·부분 키']]);
   assert.match(t.get('key-kind-note').textContent, /섞지 않고 분리 집계/);
-  assert.deepEqual(kpis(t), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
+  assert.deepEqual(kpis(t), ['총 누적 실행14', '채점 완료12', '고유 설정3', '고유 논문 슬롯6']);
   assert.match(t.rows('leaderboard')[1].textContent, /beta.*-20\.0%p.*REJECT/);
-  assert.equal(t.rows('history').length, 9);
+  assert.equal(t.rows('history').length, 15);
   assert.doesNotMatch(t.host.textContent, /gamma/);
 
   select.value = 'natural-partial';
   select.fire('change');
-  assert.deepEqual(kpis(t), ['총 누적 실행7', '채점 완료7', '고유 설정3', '고유 논문 슬롯3']);
-  assert.equal(t.rows('history').length, 8);
+  assert.deepEqual(kpis(t), ['총 누적 실행13', '채점 완료13', '고유 설정3', '고유 논문 슬롯6']);
+  assert.equal(t.rows('history').length, 14);
   assert.match(t.get('history').textContent, /무결함 대조 1건 별도 집계 \(원본 플래그 수 상한 기준\)/);
   assert.equal(t.rows('weaknesses').length, 0);
-  assert.deepEqual(t.rows('effects')[0].children.slice(2, 5).map(n => n.textContent), ['3', '6', '+40.0%p']);
-  assert.match(t.rows('leaderboard')[0].textContent, /beta.*80\.0%.*\+40\.0%p.*HOLD/);
+  assert.deepEqual(t.rows('effects')[0].children.slice(2, 5).map(n => n.textContent), ['6', '12', '+40.0%p']);
+  assert.match(t.rows('leaderboard')[0].textContent, /beta.*80\.0%.*\+40\.0%p.*PROMOTE/);
   t.rows('leaderboard')[0].all('button')[0].click();
   assert.match(t.rows('leaderboard')[0].textContent, /beta.*CHAMPION/);
   assert.match(t.rows('leaderboard')[1].textContent, /alpha.*-40\.0%p.*REJECT/);
@@ -393,10 +393,10 @@ test('mixed key kinds open on synthetic results and switch every view without mi
 
   await t.refresh();
   assert.equal(select.value, 'natural-partial');
-  assert.equal(t.rows('history').length, 8);
+  assert.equal(t.rows('history').length, 14);
   select.value = 'synthetic-complete';
   select.fire('change');
-  assert.deepEqual(kpis(t), ['총 누적 실행8', '채점 완료6', '고유 설정3', '고유 논문 슬롯3']);
+  assert.deepEqual(kpis(t), ['총 누적 실행14', '채점 완료12', '고유 설정3', '고유 논문 슬롯6']);
 });
 
 test('the key kind follows the only graded kind and stays hidden without natural runs', async () => {
@@ -409,7 +409,26 @@ test('the key kind follows the only graded kind and stays hidden without natural
   select.fire('change');
   await t.refresh();
   assert.deepEqual([select.hidden, select.value], [true, 'synthetic-complete']);
-  assert.equal(t.rows('history').length, 8);
+  assert.equal(t.rows('history').length, 14);
+});
+
+test('the leaderboard states its exploratory role and shows the strict delta with its p-value', async () => {
+  const strictRun = (i, model, strictRecall) => run(i, { model, grade: { weightedRecall: 0.8, strictRecall, effectivePrecision: 1, unmatched: 0 } });
+  const t = view(() => page([0, 1, 2, 3, 4, 5].flatMap(i => [strictRun(i, 'alpha', 0.5), strictRun(i + 6, 'beta', 0.6)])));
+  await t.load();
+  assert.match(t.get('leaderboard').textContent, /탐색·개발\(Dev\) 비교용.*최소 6편.*정식 승격은 봉인 금고에서 확정해요/);
+  const beta = t.rows('leaderboard').find(row => /^beta/.test(row.textContent));
+  assert.deepEqual(beta.children.slice(6, 11).map(n => n.textContent), ['6', '0.0%p', '+10.0%p', '0.0156', '0.0%p']);
+  assert.match(beta.textContent, /PROMOTE/);
+  t.get('scatter-quality').all('circle').find(n => /^beta/.test(n.attrs['aria-label'])).click();
+  assert.match(t.get('inspector').textContent, /Δ엄격 재현율 \+10\.0%p · 개선 p 0\.0156/);
+});
+
+test('a clean run without a recorded flag count reads as unrecorded', async () => {
+  const t = view(() => page([run(0, { grade: { cleanControl: true } }), run(1, { grade: { cleanControl: true, cleanFlagCount: 0 } })]));
+  await t.load();
+  assert.match(t.rows('history')[0].textContent, /무결함 대조 \(지적 미기록\)/);
+  assert.match(t.rows('history')[1].textContent, /무결함 대조 \(지적 0\)/);
 });
 
 test('cards use h2 headings and verdicts read Korean first', async () => {

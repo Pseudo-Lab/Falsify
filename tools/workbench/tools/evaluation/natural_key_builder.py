@@ -12,9 +12,11 @@ from-spot and verify-candidates also need the MCP SDK for the RED distance rule.
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
+import random
 import re
 import sys
 
@@ -53,21 +55,26 @@ _SPOT_TYPES = (
     ('statistical', 'D1'),
     ('reagent', 'TERM'),
 )
+# A sign set apart from its number; after a number or bracket the same mark is a subtraction or a range.
+_SIGN_GAP = re.compile(r'(?<![\d)%])(?<![\d)%] )([-−+]) (?=\.?\d)')
 _TYPOGRAPHY = str.maketrans('−–—‘’“”', '---\'\'""')
 _HEX64 = re.compile(r'[0-9a-f]{64}')
+PAIR_COUNTS = ('total', 'error_only', 'corrected_only', 'both', 'neither')
+BOOTSTRAP_RESAMPLES = 1000
+BOOTSTRAP_SEED = 30
 
 
 # --- text matching ---------------------------------------------------------
 
 def _squash(text: str) -> str:
-    return ' '.join(text.translate(_TYPOGRAPHY).split())
+    return _SIGN_GAP.sub(r'\1', ' '.join(text.split())).translate(_TYPOGRAPHY)
 
 
 def _bounded(needle: str) -> str:
     """Pattern for needle that never matches inside a longer number or word."""
     head = tail = ''
     if needle[0].isdigit():
-        head = r'(?<![A-Za-z0-9])(?<!\d[.,])'
+        head = r'(?<![A-Za-z0-9])(?<!\d[.,])(?<![-−+])'
     elif needle[0].isascii() and needle[0].isalpha():
         head = r'(?<![A-Za-z])'
     if needle[-1].isdigit():
@@ -94,12 +101,12 @@ def _is_prose(obs: dict) -> bool:
 
 
 def _overlaps(text: str, other: str) -> bool:
-    """Fuzzy match for sentences; a short value such as p = 0.004 must occur literally."""
+    """Whether other quotes text; only a sentence may match in part or fuzzily."""
     left, right = _obs(text), _obs(other)
-    if not left['norm'] or not right['norm']:
-        return False
-    return (_contains(left['norm'], right['norm']) or _contains(right['norm'], left['norm'])
-            or (_is_prose(left) and _quote_close(left, right)))
+    if _contains(left['norm'], right['norm']):
+        return True
+    return _is_prose(right) and (_contains(right['norm'], left['norm'])
+                                 or (_is_prose(left) and _quote_close(left, right)))
 
 
 # --- shared key building ---------------------------------------------------
@@ -130,12 +137,15 @@ def infer_surface(explicit: str, location: str) -> str:
 
 def _direction(before: str, after: str) -> str:
     try:
-        wrong, right = (float(value.rstrip('%').replace(',', '')) for value in (before, after))
-    except ValueError:
+        wrong, right = (Decimal(value.rstrip('%').replace(',', '')) for value in (before, after))
+        if before.endswith('%') != after.endswith('%'):  # 54% against 0.54
+            wrong, right = (number / 100 if value.endswith('%') else number
+                            for value, number in ((before, wrong), (after, right)))
+        if wrong == right:
+            return ''
+        return ' (실제보다 크게 기재됨)' if wrong > right else ' (실제보다 작게 기재됨)'
+    except InvalidOperation:
         return ''
-    if wrong == right:
-        return ''
-    return ' (실제보다 크게 기재됨)' if wrong > right else ' (실제보다 작게 기재됨)'
 
 
 def _place(issue: dict) -> str:
@@ -178,6 +188,7 @@ def _issue(raw: dict, index: int) -> dict:
         'rationale': _text(raw, 'rationale', 'error_annotation', 'detail'),
         'findingType': _finding_type(raw),
         'detectability': detectability,
+        **{name: _text(raw, name) for name in ('itemId', 'paperHash') if _text(raw, name)},
     }
     issue['hitCriteria'] = _text(raw, 'hitCriteria') or _hit_criteria(issue)
     target = f'{_place(issue)}을(를)' if location or issue['page'] else '같은 대상을'
@@ -191,6 +202,16 @@ def _excluded(issue: dict) -> dict:
             'quote': issue['quote'] or issue['before'], 'detail': issue['rationale']}
 
 
+def _near_signal(issue: dict, signal: dict) -> bool:
+    """Whether a sensor signal is about this defect, not merely on its page."""
+    page = signal.get('pageIndex')
+    if issue['page'] and page is not None and page != issue['page'] - 1:
+        return False
+    if issue.get('itemId') and signal.get('itemId') == issue['itemId']:
+        return True
+    return any(_overlaps(issue[key], str(signal.get('excerpt') or '')) for key in ('before', 'quote'))
+
+
 def assess_difficulty(issue: dict, sensor_signals) -> dict:
     """L1-L4 from the RED distance rule over the signals near this defect."""
     from paper_red_detectability import _distance_rule
@@ -198,11 +219,7 @@ def assess_difficulty(issue: dict, sensor_signals) -> dict:
     page_index = issue['page'] - 1 if issue['page'] else None
     family = issue['findingType']
     op = {'kind': SURFACE_KIND[issue['surface']], 'family': family, 'pageIndex': page_index}
-    near = [
-        signal for signal in sensor_signals or []
-        if (page_index is not None and signal.get('pageIndex') == page_index)
-        or any(_overlaps(issue[key], str(signal.get('excerpt') or '')) for key in ('before', 'quote'))
-    ]
+    near = [signal for signal in sensor_signals or [] if _near_signal(issue, signal)]
     difficulty, reasons = _distance_rule(op, {'family': family}, near)
     if sensor_signals is None:
         reasons = [*reasons, 'sensor_not_run']
@@ -423,25 +440,19 @@ def normalize_findings(findings: list[dict]) -> list[dict]:
             for item in project_hosted_findings(flagged)]
 
 
-def _norm_label(text: str) -> str:
-    text = re.sub(r'\bfig(?:ures?|s)?\.?\s*(?=[s\d]|$)|그림\s*', 'figure ', _norm_quote(text))
-    return re.sub(r'\btab(?:les?)?\.?\s*(?=[s\d]|$)|표\s*(?=[s\d])', 'table ', text).strip()
-
-
-def _same_label(defect: dict, finding: dict) -> bool:
-    left = _norm_label(defect.get('locationLabel') or '')
-    right = _norm_label(finding['locationLabel'] or finding['quote'])
-    return bool(left and right) and (_contains(left, right) or _contains(right, left))
-
-
-def _near_anchor(defect: dict, quote: str) -> bool:
-    """Whether quote covers the words around the erroneous value."""
+def _quote_context(defect: dict) -> str:
+    """The defect quote with its erroneous and corrected values cut out as NUL marks."""
     values = [_norm_quote(_squash(defect.get(key) or '')) for key in ('before', 'after')]
     pattern = '|'.join(_bounded(value) for value in sorted(values, key=len, reverse=True) if value)
     text = _norm_quote(_squash(defect.get('quote') or ''))
-    parts = re.split(pattern, text) if pattern else [text]
-    found = _obs(quote)
-    return any(_quote_close(_obs(part), found) for part in [*parts, ' '.join(parts)])
+    return re.sub(pattern, '\0', text) if pattern else text
+
+
+def _near_anchor(quote_ctx: str, quote: str) -> bool:
+    """Whether quote covers the sentence around the value; fewer than four words are no anchor."""
+    parts, found = quote_ctx.split('\0'), _obs(quote)
+    return _is_prose(found) and any(_is_prose(part) and _quote_close(part, found)
+                                    for part in map(_obs, [*parts, ' '.join(parts)]))
 
 
 def _on_page(defect: dict, findings: list[dict]) -> list[dict]:
@@ -450,21 +461,18 @@ def _on_page(defect: dict, findings: list[dict]) -> list[dict]:
             if page is None or item['pageIndex'] is None or item['pageIndex'] == page - 1]
 
 
-def _error_flagged(defect: dict, findings: list[dict]) -> bool:
-    return any(_overlaps(defect.get(key) or '', item['quote'])
-               for item in _on_page(defect, findings) for key in ('before', 'quote'))
-
-
-def _corrected_flagged(defect: dict, findings: list[dict]) -> bool:
-    return any(_overlaps(defect.get('after') or '', item['quote'])
-               or _same_label(defect, item) or _near_anchor(defect, item['quote'])
-               for item in _on_page(defect, findings))
+def _matches_side(value: str, quote_ctx: str, findings: list[dict]) -> bool:
+    """The one rule for both PDFs: a finding quotes this side's value or the sentence around it."""
+    return any(_overlaps(value or quote_ctx, item['quote']) or _near_anchor(quote_ctx, item['quote'])
+               for item in findings)
 
 
 def _score_defect(defect: dict, errors: list[dict], corrections: list[dict]) -> dict:
     if not (defect.get('before') or defect.get('quote')):
         raise ValueError(f"defect {defect.get('defectId')} has no before or quote to match; run verify-candidates first")
-    error, corrected = _error_flagged(defect, errors), _corrected_flagged(defect, corrections)
+    context = _quote_context(defect)
+    error, corrected = (_matches_side(defect.get(key) or '', context, _on_page(defect, findings))
+                        for key, findings in (('before', errors), ('after', corrections)))
     return {'defectId': defect.get('defectId'), 'errorFlagged': error, 'correctedFlagged': corrected,
             'pairDetected': error and not corrected, 'cancelledOut': error and corrected}
 
@@ -477,11 +485,46 @@ def score_pair_diff(answer_key: dict, error_findings: list[dict], corrected_find
     both = sum(row['cancelledOut'] for row in rows)
     corrected_only = sum(row['correctedFlagged'] for row in rows) - both
     return {
-        'schema': PAIR_SCHEMA, 'total': total, 'error_only': error_only, 'corrected_only': corrected_only,
+        'schema': PAIR_SCHEMA,
+        'paperHash': (answer_key.get('paper') or {}).get('fileHash') or answer_key.get('paperHash'),
+        'total': total, 'error_only': error_only, 'corrected_only': corrected_only,
         'both': both, 'neither': total - error_only - corrected_only - both,
         'mcnemar': mcnemar_exact(error_only, corrected_only),
         'wilson95': wilson_interval(error_only, total) if total else None,
         'defects': rows,
+    }
+
+
+def _paper_cluster_ci95(clusters: list[dict]):
+    """Percentile interval of the pair-detected rate, resampling whole papers."""
+    if len(clusters) < 2:
+        return None
+    rng = random.Random(BOOTSTRAP_SEED)
+    rates = []
+    for _ in range(BOOTSTRAP_RESAMPLES):
+        sample = rng.choices(clusters, k=len(clusters))
+        rates.append(sum(row['error_only'] for row in sample) / sum(row['total'] for row in sample))
+    rates.sort()
+    return [rates[round(BOOTSTRAP_RESAMPLES * 0.025)], rates[round(BOOTSTRAP_RESAMPLES * 0.975) - 1]]
+
+
+def score_pair_diff_corpus(paper_reports: list[dict]) -> dict:
+    """Totals over per-paper score_pair_diff reports, or {'paperHash', 'report'} wrappers of them."""
+    papers: dict[str, dict] = {}
+    for entry in paper_reports:
+        report = entry.get('report') or entry
+        paper_hash = entry.get('paperHash') or report.get('paperHash')
+        if not paper_hash:
+            raise ValueError('every pair-diff report needs a paperHash')
+        counts = papers.setdefault(paper_hash, dict.fromkeys(PAIR_COUNTS, 0))
+        for name in PAIR_COUNTS:
+            counts[name] += report[name]
+    clusters = [papers[paper_hash] for paper_hash in sorted(papers) if papers[paper_hash]['total']]
+    totals = {name: sum(row[name] for row in clusters) for name in PAIR_COUNTS}
+    return {
+        'schema': PAIR_SCHEMA, 'paperCount': len(clusters), **totals,
+        'pairDetectedRate': totals['error_only'] / totals['total'] if clusters else None,
+        'paperClusterCi95': _paper_cluster_ci95(clusters),
     }
 
 

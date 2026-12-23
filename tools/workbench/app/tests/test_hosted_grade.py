@@ -3,6 +3,8 @@
 import hashlib
 import http.client
 import io
+import itertools
+import random
 import subprocess
 import uuid
 from unittest.mock import patch
@@ -58,6 +60,35 @@ class FakeBackend:
         return self.result
 
 
+def claims_key(rows):
+    """Answer key and judge items from (defect id, group or None, verdict, finding ids) rows."""
+    defects = [dict(defectId=d_id, findingType='수치' if index % 2 else '인용', **(dict(sharedRootGroup=group) if group else {}))
+               for index, (d_id, group, _, _) in enumerate(rows)]
+    return dict(defects=defects), dict(items=[item(d_id, verdict, ids) for d_id, _, verdict, ids in rows], excludedMatches=[])
+
+
+def best_score(rows):
+    """Brute force: the best weighted score when every finding goes to one group."""
+    links = {}
+    for d_id, group, _, ids in rows:
+        for f_id in ids:
+            links.setdefault(f_id, set()).add(group or d_id)
+    owners = (dict(zip(links, choice)) for choice in itertools.product(*links.values()))
+    return max(sum((1 if verdict == 'detected' else 0.5) for d_id, group, verdict, ids in rows
+                   if any(owner[f_id] == (group or d_id) for f_id in ids)) for owner in owners)
+
+
+# 13 contested findings between two groups: assigning them one by one reaches weight 27, the optimum is 28.
+CONTESTED_13 = [
+    ('D1', 'G', 'detected', ['F8']), ('D2', 'H', 'detected', ['F4', 'F10', 'F11']),
+    ('D3', 'G', 'detected', ['F5', 'F9', 'F10']), ('D4', 'H', 'detected', ['F13']), ('D5', 'G', 'detected', ['F1']),
+    ('D6', 'H', 'detected', ['F3', 'F5']), ('D7', 'G', 'detected', ['F4', 'F6', 'F12', 'F13']),
+    ('D8', 'H', 'detected', ['F6', 'F12']), ('D9', 'G', 'detected', ['F2']), ('D11', 'G', 'detected', ['F10']),
+    ('D12', 'H', 'detected', ['F8', 'F9']), ('D13', 'G', 'detected', ['F7', 'F11']),
+    ('D14', 'H', 'detected', ['F1', 'F4', 'F7']), ('D15', 'G', 'partial', ['F3', 'F12']),
+    ('D16', 'H', 'partial', ['F2', 'F11', 'F13'])]
+
+
 class GradeTests(unittest.TestCase):
     def grade(self, backend, key=KEY, findings=FINDINGS):
         return grade_findings(key, findings, backend_factory=lambda: backend)
@@ -103,6 +134,28 @@ class GradeTests(unittest.TestCase):
                 self.grade(FakeBackend({'items': items, 'excludedMatches': []}))
             self.assertEqual((caught.exception.code, caught.exception.status),
                              ('ai_unavailable', 503))
+
+    def test_duplicate_defect_ids_are_an_invalid_request(self):
+        with self.assertRaises(ServiceError) as caught:
+            self.grade(FakeBackend(), dict(defects=[dict(defectId='D1'), dict(id='D1')]), [])
+        self.assertEqual((caught.exception.code, caught.exception.status), ('invalid_request', 400))
+
+    def test_prompt_hides_trailing_legacy_verifier_tags_only(self):
+        tagged = '[CODE_VERIFIED: x] 표본 수가 다름'
+        findings = [dict(FINDINGS[0], rationale=tagged + ' [CODE_CONSISTENT: 1=1]\n[CODE_VERIFIED: 2 != 3] '), FINDINGS[1]]
+        backend = FakeBackend({'items': [item('D1'), item('D2')], 'excludedMatches': []})
+        self.grade(backend, findings=findings)
+        prompt = backend.calls[0][0]
+        self.assertEqual([f['rationale'] for f in json.loads(prompt[prompt.index('{'):])['findings']],
+                         [tagged, FINDINGS[1]['rationale']])
+        self.assertTrue(findings[0]['rationale'].endswith('[CODE_VERIFIED: 2 != 3] '))
+
+    def test_one_finding_is_credited_to_one_defect_or_one_shared_group(self):
+        shotgun = {'items': [item('D1', 'detected', ['F1']), item('D2', 'detected', ['F1'])], 'excludedMatches': []}
+        self.assertEqual(self.grade(FakeBackend(shotgun))['items'],
+                         [item('D1', 'detected', ['F1']), item('D2')])
+        grouped = dict(KEY, defects=[dict(d, sharedRootGroup='G') for d in KEY['defects']])
+        self.assertEqual(self.grade(FakeBackend(shotgun), grouped)['items'], shotgun['items'])
 
     def test_no_findings_skips_backend(self):
         backend = FakeBackend()
@@ -175,10 +228,9 @@ class MetricParityTests(unittest.TestCase):
         const {byDefect,U_count,...metrics} = doe.computeRunMetrics(projected,key,grading);
         const byType = {};
         for (const kind of new Set(byDefect.map(d => d.findingType).filter(Boolean))) {
-          const defects = key.defects.filter(d=>d.findingType===kind);
-          const {T,detected,partial,weightedScore} =
-            doe.computeRunMetrics(projected,{defects},grading);
-          byType[kind] = {n:T,detected,partial,weightedScore};
+          const rows = byDefect.filter(d => d.findingType === kind), count = v => rows.filter(d => d.verdict === v).length;
+          byType[kind] = {n:rows.length,detected:count('detected'),partial:count('partial'),
+            weightedScore:rows.reduce((sum,d) => sum+d.score,0)};
         }
         console.log(JSON.stringify([projected,{...metrics,unmatched:U_count,byType}]));
         """
@@ -186,7 +238,71 @@ class MetricParityTests(unittest.TestCase):
         js_findings, js_metrics = json.loads(out)
         findings = project_hosted_findings(raw)
         self.assertEqual([{k: v for k, v in f.items() if k != 'page'} for f in findings], js_findings)
-        self.assertEqual(compute_run_metrics(findings, key, grading), js_metrics)
+        metrics = compute_run_metrics(findings, key, grading)
+        self.assertEqual(metrics, js_metrics)
+        return metrics
+
+    def compare_rows(self, rows):
+        key, grading = claims_key(rows)
+        ids = dict.fromkeys(f_id for row in rows for f_id in row[3])
+        return self.compare_js([dict(id=f_id) for f_id in ids], key, grading)
+
+    def test_group_assignment_is_globally_optimal(self):
+        cases = {
+            'thirteen contested findings': (CONTESTED_13, 14, 13),
+            'group split': ([('D1', 'G', 'detected', ['F1']), ('D2', 'G', 'detected', ['F2']),
+                             ('D3', 'H', 'partial', ['F2'])], 2, 2),
+            'shotgun': ([(d, None, 'detected', ['F1']) for d in ('D1', 'D2', 'D3')], 1, 1),
+            'duplicates of one defect': ([('D1', None, 'detected', ['F1', 'F2'])], 1, 2),
+            'equal findings serve several groups': (
+                [(d, g, 'detected', ['F1', 'F2']) for d, g in (('D1', 'G'), ('D2', 'G'), ('D3', 'H'), ('D4', 'I'))], 3, 2),
+            'augmenting path': ([('D1', None, 'detected', ['F1', 'F2']), ('D2', None, 'detected', ['F1'])], 2, 2),
+            'heavier verdict first': ([('D1', None, 'partial', ['F1']), ('D2', None, 'detected', ['F1'])], 1, 1),
+        }
+        for name, (rows, score, matched) in cases.items():
+            with self.subTest(name):
+                metrics = self.compare_rows(rows)
+                self.assertEqual((metrics['weightedScore'], metrics['matchedCount']), (score, matched))
+                self.assertEqual(best_score(rows), score)
+                self.assertFalse(metrics['contradiction'])
+        self.assertLessEqual(self.compare_rows(cases['shotgun'][0])['strictRecall'], 1 / 3)
+
+    def test_random_assignments_match_brute_force_and_js(self):
+        rng, cases = random.Random(30), []
+        for _ in range(300):
+            ids = [f'F{n}' for n in range(rng.randint(1, 6))]
+            cases.append([(f'D{n}', rng.choice([None, 'G', 'H']), rng.choice(['detected', 'partial']),
+                           rng.sample(ids, rng.randint(1, len(ids)))) for n in range(rng.randint(1, 7))])
+        script = """
+        const doe = require('./app/dist/w8-doe-core.js');
+        console.log(JSON.stringify(JSON.parse(require('fs').readFileSync(0,'utf8')).map(([findings,key,grading]) => {
+          const m = doe.computeRunMetrics(findings,key,grading);
+          return [m.weightedScore, m.detected, m.matchedCount, m.contradiction];
+        })));
+        """
+        inputs = [([dict(id=f'F{n}') for n in range(6)], *claims_key(rows)) for rows in cases]
+        js = json.loads(subprocess.check_output(['node', '-e', script], cwd=ROOT, input=json.dumps(inputs).encode()))
+        for rows, args, expected in zip(cases, inputs, js):
+            m = compute_run_metrics(*args)
+            self.assertEqual([m['weightedScore'], m['detected'], m['matchedCount'], m['contradiction']], expected, rows)
+            self.assertEqual(m['weightedScore'], best_score(rows), rows)
+
+    def test_ghost_match_stays_a_contradiction_after_formatting(self):
+        response = dict(items=[item('D1', 'detected', ['ghost']), item('D2', 'partial', ['F1'])], excludedMatches=[])
+        grading = grade_findings(KEY, FINDINGS, backend_factory=lambda: FakeBackend(response))
+        self.assertEqual(grading['items'], [dict(item('D1'), invalidMatch=True), item('D2', 'partial', ['F1'])])
+        for judged in (grading, response):
+            metrics = self.compare_js(FINDINGS, KEY, judged)
+            self.assertEqual((metrics['contradiction'], metrics['detected'], metrics['partial'], metrics['effectivePrecision']),
+                             (True, 0, 1, None))
+        lost = dict(items=[item('D1', 'detected', ['F1']), item('D2', 'partial', ['F1'])],
+                    excludedMatches=[dict(findingId='F1', issueId='X1', reason='')])
+        grading = grade_findings(KEY, FINDINGS, backend_factory=lambda: FakeBackend(lost))
+        self.assertEqual(grading['items'][1], item('D2'))
+        for judged in (grading, lost):
+            metrics = self.compare_js(FINDINGS, KEY, judged)
+            self.assertEqual((metrics['contradiction'], metrics['matchedCount'], metrics['excludedCount'], metrics['unmatched']),
+                             (False, 1, 0, 2))
 
     def test_doe_unique_matches_exclusions_contradiction_and_incomplete(self):
         key = {'defects': [

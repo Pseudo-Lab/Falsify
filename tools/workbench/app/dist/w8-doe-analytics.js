@@ -21,7 +21,7 @@
   const configLabel = c => [c.model, c.effort, c.promptLabel, c.promptSlot != null && '슬롯 ' + c.promptSlot, c.twoPassReq && '2P', c.useVisualReq && 'V',
     c.externalOracleReq && 'O', c.teamUpReq && '팀업', c.codeVerifyReq && '수치검증', c.useEvidence && '근거', '예산 ' + (c.maxCalls ?? '기본'), c.engineVersion].filter(Boolean).join(' · ');
   const isCleanControl = r => r.grade?.cleanControl === true;
-  const isScored = r => Boolean(r.grade && !r.grade.incomplete && !isCleanControl(r));
+  const isScored = r => Boolean(r.grade && !r.grade.incomplete && r.grade.contradiction !== true && !isCleanControl(r));
   // Rows graded before key kinds existed used synthetic, complete keys.
   function keyKindOf(r) {
     if (isCleanControl(r)) return 'clean-control';
@@ -57,7 +57,7 @@
     return { mean: m, sd: n > 1 ? Math.sqrt(sum(xs.map(x => (x - m) ** 2)) / (n - 1)) : null, n };
   }
   function cleanSummary(rows) {
-    const flags = rows.map(r => r.grade.cleanFlagCount ?? 0), n = flags.length;
+    const flags = rows.map(r => r.grade.cleanFlagCount).filter(finite), n = flags.length;
     const flaggedRuns = flags.filter(x => x > 0).length;
     return { n, flaggedRuns, flagRate: n ? flaggedRuns / n : null, meanFlags: mean(flags) };
   }
@@ -158,67 +158,114 @@
     });
   }
 
-  function pairedBootstrapCi(diffs, { resamples = 1000, seed = 2401 } = {}) {
-    const n = diffs.length;
-    if (n < 2) return null;
-    function mulberry32() {
+  function mulberry32(seed) {
+    return () => {
       seed = (seed + 0x6D2B79F5) >>> 0;
       let t = seed;
       t = Math.imul(t ^ t >>> 15, t | 1);
       t ^= t + Math.imul(t ^ t >>> 7, t | 61);
       return ((t ^ t >>> 14) >>> 0) / 4294967296;
-    }
+    };
+  }
+  function pairedBootstrapCi(diffs, { resamples = 1000, seed = 2401 } = {}) {
+    const n = diffs.length;
+    if (n < 2) return null;
+    const random = mulberry32(seed);
     const means = Array.from({ length: resamples }, () => {
       let total = 0;
-      for (let i = 0; i < n; i++) total += diffs[Math.floor(mulberry32() * n)];
+      for (let i = 0; i < n; i++) total += diffs[Math.floor(random() * n)];
       return total / n;
     }).sort((a, b) => a - b);
     return [.025, .975].map(p => means[Math.floor(p * resamples)]);
   }
+  // One-sided p-value for "the mean paired difference exceeds margin": exact up to 14 pairs, seeded Monte Carlo beyond.
+  function pairedSignFlipP(diffs, { margin = 0, resamples = 4000, seed = 2401 } = {}) {
+    const zs = diffs.map(d => d - margin).filter(z => Math.abs(z) > 1e-12), m = zs.length;
+    if (m === 0) return 1;
+    const threshold = sum(zs) - 1e-12;
+    const reaches = flipped => zs.reduce((total, z, i) => total + (flipped(i) ? -z : z), 0) >= threshold;
+    let count = 0;
+    if (m <= 14) {
+      for (let mask = 0; mask < 2 ** m; mask++) count += reaches(i => mask >> i & 1);
+      return count / 2 ** m;
+    }
+    const random = mulberry32(seed);
+    for (let i = 0; i < resamples; i++) count += reaches(() => random() < 0.5);
+    return (count + 1) / (resamples + 1);
+  }
   const atMost = (value, threshold) => finite(value) && value <= threshold;
-  function ciVerdict({ dWR, dPrec, dDurPct, dUPct, dWR_ci, dCleanFpr }, requireCi) {
-    if (requireCi && dCleanFpr > 0.05) return ['HOLD', '무결함 대조군 FPR 증가'];
+  const negate = xs => xs.map(x => -x);
+  // Natural keys are partial, so precision is undefined and only recall decides.
+  function naturalVerdict({ signFlipP, nonInferiorP }, dPrimary, diffs, { passes, nonInferiorityMargin: margin }) {
+    if (dPrimary <= -margin && passes(pairedSignFlipP(negate(diffs), { margin }))) return ['REJECT', '자연 재현율 하락'];
+    if (dPrimary >= 0.02 && passes(signFlipP)) return ['PROMOTE', '자연 재현율 개선 (탐색)'];
+    return ['HOLD', passes(nonInferiorP) ? '자연 비열등성 통과 (정밀도 미정의)' : '승격 기준 미달'];
+  }
+  const recallFell = (dPrimary, diffs, passes) => dPrimary <= -0.01 && passes(pairedSignFlipP(negate(diffs)));
+  const precisionFell = ({ dPrec, dPrec_ci }, requireCi) => atMost(dPrec, -0.05) && (!requireCi || dPrec_ci?.[1] < 0);
+  function syntheticVerdict(stats, dPrimary, diffs, { passes, requireCi }) {
+    const { dPrec, dDurPct, dUPct, signFlipP, nonInferiorP } = stats;
+    if (recallFell(dPrimary, diffs, passes) || precisionFell(stats, requireCi)) return ['REJECT', '재현율 또는 정밀도 하락'];
+    if (!finite(dPrec)) return ['HOLD', '정밀도 비교 불가'];
     if (dPrec >= -0.02) {
-      if (dWR >= 0.02) return !requireCi || dWR_ci?.[0] > 0 ? ['PROMOTE', '재현율 개선'] : ['HOLD', '95% CI 하한 미달'];
+      if (dPrimary >= 0.02) return passes(signFlipP) ? ['PROMOTE', '재현율 개선'] : ['HOLD', '유의수준 미달'];
       if (atMost(dDurPct, -0.25) || atMost(dUPct, -0.30))
-        return !requireCi || dWR_ci?.[0] >= -0.01 ? ['PROMOTE', '효율 개선'] : ['HOLD', '95% CI 비열등성 미달'];
+        return passes(nonInferiorP) ? ['PROMOTE', '효율 개선'] : ['HOLD', '비열등성 미달'];
     }
     return ['HOLD', '승격 기준 미달'];
   }
-  function verdict(stats, minStrata, requireCi) {
-    const { k, dWR, dPrec, cleanK, dCleanFpr } = stats;
-    if (k < minStrata || !finite(dWR)) return ['HOLD', '표본 부족'];
-    if (requireCi && (cleanK < 1 || !finite(dCleanFpr))) return ['HOLD', '무결함 대조군 표본 부족'];
-    if (dWR <= -0.01 || atMost(dPrec, -0.05)) return ['REJECT', '재현율 또는 정밀도 하락'];
-    if (!finite(dPrec)) return ['HOLD', '정밀도 비교 불가'];
-    return ciVerdict(stats, requireCi);
+  const primaryDelta = j => j.metricUsed === 'strictRecall' ? j.dSR : j.dWR;
+  function verdict(stats, diffs, options) {
+    const { k, cleanK, dCleanFpr, keyKind } = stats, dPrimary = primaryDelta(stats);
+    if (k < options.minN || !finite(dPrimary)) return ['HOLD', '표본 부족'];
+    if (options.requireCleanControl && (cleanK < 1 || !finite(dCleanFpr))) return ['HOLD', '무결함 대조군 표본 부족'];
+    if (cleanK >= 1 && finite(dCleanFpr) && dCleanFpr > 0.05) return ['HOLD', '무결함 대조군 FPR 증가'];
+    return (keyKind === 'natural-partial' ? naturalVerdict : syntheticVerdict)(stats, dPrimary, diffs, options);
+  }
+  // Remove binary rounding noise at inclusive decision thresholds.
+  const round = value => finite(value) ? Number(value.toFixed(12)) : null;
+  const roundedCi = diffs => pairedBootstrapCi(diffs)?.map(round) ?? null;
+  // One configuration's per-paper means, with clean controls kept apart.
+  function armOf(rows) {
+    const slot = r => r.paperSlot, scored = rows.filter(isScored);
+    return { papers: strata(scored, slot), hasStrict: scored.some(r => finite(r.grade.strictRecall)),
+      controls: new Map([...group(rows.filter(isCleanControl), slot)].map(([id, rs]) => [id, cleanSummary(rs)])) };
+  }
+  // One recall metric decides the whole comparison. Weighted recall serves only archives without any strict recall.
+  function compareArms(base, next, keyKind, nonInferiorityMargin) {
+    const { diffs, delta } = paired(base.papers, next.papers), clean = paired(base.controls, next.controls);
+    const metricUsed = base.hasStrict || next.hasStrict ? 'strictRecall' : 'weightedRecall';
+    const primary = diffs(metricUsed), sr = diffs('strictRecall'), wr = diffs('weightedRecall'), prec = diffs('effectivePrecision');
+    const margin = keyKind === 'natural-partial' ? -nonInferiorityMargin : -0.01;
+    return { primary, stats: { keyKind, metricUsed, k: primary.length,
+      dSR: round(mean(sr)), dWR: round(mean(wr)), dPrec: round(mean(prec)),
+      dSR_ci: roundedCi(sr), dWR_ci: roundedCi(wr), dPrec_ci: roundedCi(prec),
+      signFlipP: pairedSignFlipP(primary), nonInferiorP: pairedSignFlipP(primary, { margin }),
+      dDurPct: round(delta('durationSec', true)), dUPct: round(delta('unmatched', true)),
+      cleanK: clean.diffs('flagRate').length, dCleanFpr: round(clean.delta('flagRate')) } };
   }
   const order = (a, b) => b.isQualityFrontier - a.isQualityFrontier ||
     (b.weightedRecall.mean ?? -Infinity) - (a.weightedRecall.mean ?? -Infinity) ||
     (b.effectivePrecision.mean ?? -Infinity) - (a.effectivePrecision.mean ?? -Infinity) ||
     (a.durationSec.median ?? Infinity) - (b.durationSec.median ?? Infinity);
-  // Configurable defaults: three paired papers, unversioned archive rows allowed.
-  function rankAndJudge(configs, runs, championKey, { minStrata = 3, minPapers = null, requireCi = false, requireEngineVersion = false } = {}) {
+  // Configurable defaults: six paired papers (the fewest that can reach alpha), unversioned archive rows allowed.
+  function rankAndJudge(configs, runs, championKey, { minStrata = 6, minPapers = null, alpha = 0.025, requireCi = true,
+    requireCleanControl = false, requireEngineVersion = false, keyKind = null, nonInferiorityMargin = 0.08 } = {}) {
     const leaderboard = annotateFrontiers(configs.filter(c => c.scoredN > 0)).sort(order);
     const versionOK = r => !requireEngineVersion || r.engineVersion?.trim();
     championKey ??= leaderboard.find(versionOK)?.configKey;
-    const groups = group(unique(runs).map(normalizeRun).filter(r => r.paperSlot != null && versionOK(r)), configKeyOf);
-    const slot = r => r.paperSlot, rows = key => groups.get(key) || [];
-    const papers = key => strata(rows(key).filter(isScored), slot);
-    const controls = key => new Map([...group(rows(key).filter(isCleanControl), slot)].map(([id, rs]) => [id, cleanSummary(rs)]));
-    const base = papers(championKey), cleanBase = controls(championKey);
+    const scoped = keyKind ? filterByKeyKind(runs, keyKind) : runs, kinds = new Set(scoped.filter(isScored).map(keyKindOf));
+    const mixed = kinds.size > 1, kind = mixed ? null : keyKind ?? [...kinds][0] ?? null;
+    // Mixed kinds have no common score, so their judgments carry no deltas.
+    const eligible = mixed ? [] : unique(scoped).map(normalizeRun).filter(r => r.paperSlot != null && versionOK(r));
+    const groups = group(eligible, configKeyOf), arm = key => armOf(groups.get(key) || []);
+    const options = { minN: minPapers ?? minStrata, requireCi, requireCleanControl, nonInferiorityMargin,
+      passes: p => !requireCi || p <= alpha };
+    const base = arm(championKey);
     const judgments = leaderboard.map(({ configKey }) => {
       if (configKey === championKey) return { configKey, verdict: 'CHAMPION', reason: '기준선' };
-      const { diffs, delta } = paired(base, papers(configKey));
-      const wr = diffs('weightedRecall'), prec = diffs('effectivePrecision');
-      const clean = paired(cleanBase, controls(configKey));
-      // Remove binary rounding noise at inclusive decision thresholds.
-      const round = value => finite(value) ? Number(value.toFixed(12)) : null;
-      const stats = { k: wr.length, dWR: round(mean(wr)), dPrec: round(mean(prec)),
-        dDurPct: round(delta('durationSec', true)), dUPct: round(delta('unmatched', true)),
-        dWR_ci: pairedBootstrapCi(wr)?.map(round) ?? null, dPrec_ci: pairedBootstrapCi(prec)?.map(round) ?? null,
-        cleanK: clean.strataCount, dCleanFpr: round(clean.delta('flagRate')) };
-      const [decision, reason] = verdict(stats, minPapers ?? minStrata, requireCi);
+      const { primary, stats } = compareArms(base, arm(configKey), kind, nonInferiorityMargin);
+      const [decision, reason] = mixed ? ['HOLD', '정답지 유형 혼합'] : verdict(stats, primary, options);
       return { configKey, ...stats, verdict: decision, reason };
     });
     return { championKey, leaderboard, judgments };
@@ -247,7 +294,9 @@
     if (!champion) return '# BLUE 개선 브리프\n데이터가 없습니다.';
     const frontier = key => leaderboard.filter(c => c[key]).map(c => c.label).join(', ') || '없음';
     const s = weaknesses.signals, v2 = v2SignalTexts(weaknesses), fmt = x => finite(x) ? x.toFixed(3) : '—';
-    const summary = j => j.verdict === 'CHAMPION' ? '' : ' · 논문 ' + j.k + '편 · Δ재현율 ' + fmt(j.dWR) + ' · Δ정밀도 ' + fmt(j.dPrec);
+    const recallName = j => j.metricUsed === 'strictRecall' ? 'Δ엄격 재현율 ' : 'Δ재현율 ';
+    const summary = j => j.verdict === 'CHAMPION' ? '' : ' · 논문 ' + j.k + '편 · ' + recallName(j) + fmt(primaryDelta(j)) +
+      ' · 개선 p ' + j.signFlipP.toFixed(4) + ' · Δ정밀도 ' + fmt(j.dPrec);
     return ['# BLUE 개선 브리프', '기준 설정 · ' + champion.label,
       '- 채점 ' + champion.scoredN + '회 · 가중 재현율 ' + fmt(champion.weightedRecall.mean) +
       ' · 정밀도 ' + fmt(champion.effectivePrecision.mean) + ' · 중앙 소요 시간(초) ' + fmt(champion.durationSec.median),
@@ -266,6 +315,6 @@
     ].filter(Boolean).join('\n').replace(/job_id|paper_hash|prompt_hash|harness_hash|defectId|answerKey|week/gi, '…');
   }
 
-  return Object.freeze({ isCleanControl, isScored, keyKindOf, filterByKeyKind, pairedBootstrapCi, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses, v2SignalTexts,
+  return Object.freeze({ isCleanControl, isScored, keyKindOf, filterByKeyKind, pairedBootstrapCi, pairedSignFlipP, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses, v2SignalTexts,
     pooledMainEffects, rankAndJudge, recommendSingleFactorAb, formatImprovementBrief });
 });

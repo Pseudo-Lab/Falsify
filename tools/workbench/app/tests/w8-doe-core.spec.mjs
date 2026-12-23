@@ -125,6 +125,22 @@ test('computeRunMetrics uses unique finding ids, lets a match win over an exclus
   assert.equal(Doe.computeRunMetrics([], KEY, grading).effectivePrecision, null, 'no findings: precision is missing, not 0');
 });
 
+test('a finding is credited to one defect group; only an empty raw match is a contradiction', () => {
+  const run = (rows, extra = {}) => Doe.computeRunMetrics(['F1', 'F2'].map(id => ({ id })),
+    { defects: rows.map(([defectId, sharedRootGroup]) => ({ defectId, ...(sharedRootGroup ? { sharedRootGroup } : {}) })) },
+    { items: rows.map(([defectId, , verdict, matchedFindingIds]) => ({ defectId, verdict, matchedFindingIds, ...extra })) });
+  const verdicts = m => m.byDefect.map(d => d.verdict);
+  const split = run([['D1', 'G', 'detected', ['F1']], ['D2', 'G', 'detected', ['F2']], ['D3', 'H', 'partial', ['F2']]]);
+  assert.deepEqual([verdicts(split), split.weightedScore, split.contradiction], [['detected', 'detected', 'missed'], 2, false]);
+  const shotgun = run([['D1', '', 'detected', ['F1']], ['D2', '', 'detected', ['F1']], ['D3', ' ', 'detected', ['F1']]]);
+  assert.deepEqual([verdicts(shotgun), shotgun.strictRecall, shotgun.matchedCount, shotgun.U_count], [['detected', 'missed', 'missed'], 1 / 3, 1, 1]);
+  assert.deepEqual(verdicts(run([['D1', 'G', 'detected', ['F1']], ['D2', 'G', 'partial', ['F1']]])), ['detected', 'partial']);
+  const ghost = run([['D1', '', 'detected', ['ghost']]]);
+  assert.deepEqual([verdicts(ghost), ghost.contradiction, ghost.effectivePrecision, ghost.incomplete], [['missed'], true, null, false]);
+  assert.equal(run([['D1', '', 'missed', []]], { invalidMatch: true }).contradiction, true);
+  assert.equal(run([['D1', '', 'missed', []]]).contradiction, false);
+});
+
 test('key kind drops precision and unmatched counts for partial natural keys only', () => {
   const findings = [{ id: 'F1' }, { id: 'F2' }];
   const metrics = keyKind => Doe.computeRunMetrics(findings, { ...KEY, ...(keyKind === undefined ? {} : { keyKind }) }, GRADED.grading);

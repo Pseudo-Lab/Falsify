@@ -38,11 +38,9 @@ def _annotate(finding, result):
     if not result['ok']:
         finding['codeVerification'] = dict(status='error', reason=result['reason'])
         return 'errors'
-    status, tag = ('confirmed', 'VERIFIED') if result['discrepancy'] else ('consistent', 'CONSISTENT')
+    status = 'confirmed' if result['discrepancy'] else 'consistent'
     finding['codeVerification'] = dict(status=status, computed=result['computed'],
                                        reported=result['reported'], note=result['note'])
-    suffix = f" [CODE_{tag}: {result['note']}]"
-    finding['rationale'] = finding.get('rationale', '')[:3000 - len(suffix)] + suffix
     return status
 
 def _check_cancelled(cancelled):

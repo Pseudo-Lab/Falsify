@@ -29,6 +29,20 @@ def reply(*items, status='ok'):
                 usage=dict(tokens=3, estimated=True, other=0.5), request_id='req1', provider_model='m1')
 
 
+METHODS = 'All p-values were Bonferroni-adjusted across six comparisons.'
+
+
+def with_methods(segments, sentence=METHODS, index=2):
+    """Append one refutable Methods sentence to a segment the finding does not neighbour."""
+    return [dict(s, text=s['text'] + ' ' + sentence) if i == index else s for i, s in enumerate(segments)]
+
+
+def refuting(quote=METHODS, reason='The adjustment is stated.', *, fid='f1'):
+    second = reply()
+    second['response']['refutations'] = [dict(id=fid, refuteQuote=quote, reason=reason)]
+    return second
+
+
 VISUAL = dict(visual_images=[b'fig', b'eq'], visual_labels=[dict(page=1, kind='figure'),
                                                           dict(page=4, kind='equation_page')])
 
@@ -93,7 +107,7 @@ class VerificationTests(unittest.TestCase):
         self.assertNotIn('"occurrence"', prompt)
 
     def expected_pass(self, *, applied=True, restored=0, refuted=0, observed='m1'):
-        return dict(attempted=True, applied=applied, pass1Count=1, pass2Count=int(applied) - refuted,
+        return dict(attempted=True, applied=applied, pass1Count=1, pass2Count=int(applied),
                     refutedCount=refuted, zeroDropRestored=restored, crossFamily=False,
                     verifierModelRequested='claude-sonnet-5-5', verifierModelObserved=observed)
 
@@ -131,26 +145,83 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(result['findings'][0]['span'], [start, start + len('body prose')])
         self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
 
-    def test_successful_refutation(self):
-        for quote, reason, valid in [('1', 'x', True), ('Page 2.', 'adjacent', True),
-                                     (DISCUSSION, 'unrelated', False), (' ', 'x', False), (TABLE, ' ', False)]:
-            second = reply()
-            second['response']['refutations'] = [dict(id='f1', refuteQuote=quote, reason=reason)]
-            result = self.review(reply(finding()), second)
-            self.assertEqual(len(result['findings']), int(not valid))
-            self.assertEqual(result['coverage']['verifyPass'],
-                             self.expected_pass(restored=int(not valid), refuted=int(valid)))
+    def test_ungrounded_refutation_restores_candidate(self):
+        twice = 'Holm correction was applied to every outcome.'
+        segments = with_methods(self.data['segments'], 'The analysis used R. ' + METHODS)
+        segments = with_methods(with_methods(segments, twice, 1), twice, 3)
+        self.data = request(segments)
+        for quote, reason in [('1', 'x'), ('the', 'x'), ('e', 'x'), ('The analysis used R.', 'x'), ('Page 2.', 'x'),
+                              (' ', 'x'), (METHODS, ' '), (TABLE, 'self quote'), (TABLE[8:], 'part of self quote'),
+                              (TABLE + ' Page 1. body', 'overlaps self quote'), (twice, 'two places'),
+                              ('Tukey adjustment was applied to all outcomes.', 'absent')]:
+            with self.subTest(quote=quote, reason=reason):
+                result = self.review(reply(finding()), refuting(quote, reason))
+                self.assertEqual(len(result['findings']), 1)
+                self.assertEqual(result['findings'][0]['verdictLabel'], '확인필요')
+                self.assertNotIn('refutation', result['findings'][0])
+                self.assertNotIn('refutedCandidates', result)
+                self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
+
+    def test_evidence_and_reworded_self_quotes_do_not_refute(self):
+        evidence = [dict(segmentId='p4-b1', quote=DISCUSSION, relation='source')]
+        reworded = 'The Table 1 reports accuracy 0.85 across 120 samples.'
+        self.data = request(with_methods(self.data['segments'], reworded))
+        for quote in (DISCUSSION[12:], reworded):
+            result = self.review(reply(dict(finding(), evidence=evidence)), refuting(quote))
+            self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(restored=1))
+
+    def test_grounded_refutation_is_a_proposal_and_never_deletes(self):
+        for sentence in ('Bonferroni correction was applied to all outcomes except mortality.',
+                         'All p-values for blood pressure were Bonferroni-adjusted.',
+                         'Bonferroni correction was not applied to outcomes.',
+                         'All of the p-values were Bonferroni-adjusted across six comparisons.'):
+            for quote in (sentence, sentence.replace(' ', '\n')):
+                with self.subTest(quote=quote):
+                    self.data = request(with_methods(paper(chars=21000), sentence))
+                    result = self.review(reply(finding(verdictLabel='아님')), refuting(f' {quote} ', ' stated '))
+                    text = self.data['segments'][2]['text']
+                    start = text.index(sentence)
+                    refutation = dict(status='auto_refuted_candidate', refuteQuote=quote, refuteSegmentId='p3-b1',
+                                      refuteSpan=[start, start + len(sentence)], reason='stated')
+                    active, = result['findings']
+                    self.assertEqual((active['id'], active['verdictLabel'], active['refutation']),
+                                     ('f1', '확인필요', refutation))
+                    self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
+                    self.assertEqual(result['coverage']['verifyPass'], self.expected_pass(refuted=1))
+                    self.assertEqual(result['coverage']['resultCoverage']['accepted'], 1)
+
+    def test_prompt_requires_stated_adjustment(self):
+        self.review(reply(finding()), reply())
+        prompt = self.engine.infer.call_args.args[0]
+        self.assertIn('only when the delivered paper explicitly states an adjustment', prompt)
+        self.assertIn('never assume an unstated adjustment', prompt)
+
+    def test_code_verification_reattaches_only_to_the_same_claim(self):
+        def check(findings, segments, invoke, **kwargs):
+            findings[0]['codeVerification'] = dict(status='confirmed')
+            return findings, dict(attempted=True, applied=True)
+        first = dict(finding(findingType='D1'), rationale='The p value 0.04 is wrong.')
+        for changes, kept in [({}, True), (dict(rationale='The  p value\n0.04 is wrong.'), True),
+                              (dict(rationale='The N value 0.04 is wrong.'), False), (dict(findingType='D3'), False)]:
+            with self.subTest(changes=changes):
+                result = self.review(reply(copy.deepcopy(first)), reply(dict(copy.deepcopy(first), **changes)),
+                                     code_verify=True, code_verifier=check)
+                self.assertTrue(result['coverage']['verifyPass']['applied'])
+                self.assertEqual('codeVerification' in result['findings'][0], kept)
 
     def test_blind_projection_dynamic_cap_keep_beats_refutation_and_omission_restores(self):
         items = [dict(finding(), id=str(i), verdictLabel='아님', severity='불일치', findingType='D1',
                       uncertainty='private', confidence=1) for i in range(41)]
         second = reply(dict(finding(), id='2'))
-        second['response']['refutations'] = [dict(id=i, refuteQuote=TABLE, reason='source') for i in ('1', '2')]
+        second['response']['refutations'] = [dict(id=i, refuteQuote=METHODS, reason='source') for i in ('1', '2')]
+        self.data = request(with_methods(self.data['segments']))
         result = self.review(reply(*items), second)
-        self.assertEqual([f['id'] for f in result['findings']], ['0'] + [str(i) for i in range(2, 41)])
+        self.assertEqual([f['id'] for f in result['findings']], [str(i) for i in range(41)])
         vp = result['coverage']['verifyPass']
         self.assertEqual((vp['pass1Count'], vp['pass2Count'], vp['refutedCount'], vp['zeroDropRestored']),
-                         (41, 40, 1, 39))
+                         (41, 41, 1, 39))
+        self.assertEqual([f['id'] for f in result['refutedCandidates']], ['1'])
+        self.assertEqual([f['id'] for f in result['findings'] if 'refutation' in f], ['1'])
         prompt, schema = self.engine.infer.call_args.args
         self.assertIn('Evaluate all 41 candidates', prompt)
         self.assertEqual(set(json.loads(prompt.rsplit('Candidates: ', 1)[1])[0]),

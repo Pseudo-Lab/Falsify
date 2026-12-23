@@ -1169,14 +1169,20 @@ def _verify_code(findings, segments, invoke, room, verifier, reason, cancelled, 
     return coverage
 
 
-def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room, coverage, **options):
+def _claim_key(f):
+    return tuple(_norm_ws(f.get(k) or '') for k in ('findingType', 'quote', 'rationale'))
+
+
+def _adjudicate(parts, segments, allow_occ, limits, prompt, schema, invoke, room, coverage, *, refuted_out=None,
+                **options):
     from hosted_runtime.blue_verifier import verify_findings
     def partition(reply, delivered):
         return _final_partition(reply, segments, delivered, allow_occ, limits)
     def key(f):
-        return f['id'], f['segmentId'], tuple(f.get('span') or ())
+        return f['id'], f['segmentId'], tuple(f.get('span') or ()), _claim_key(f)
     meta = {key(f): f['codeVerification'] for f in parts[0] if isinstance(f.get('codeVerification'), dict)}
-    result = verify_findings(parts, partition, prompt, schema, invoke, room, coverage, segments=segments, **options)
+    result = verify_findings(parts, partition, prompt, schema, invoke, room, coverage, segments=segments,
+                             refuted_out=refuted_out, **options)
     for f in result[0]:
         if key(f) in meta:
             f['codeVerification'] = meta[key(f)]
@@ -1188,7 +1194,7 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
                visual_images=None, visual_labels=(), verifier_selection=None, code_verify=False,
                code_verifier=None, on_model_result=None, openai_factory=None, agy_factory=None):
     mode, chunks, required, structured, harness, harness_hash, images, limits = _plan_review(data, two_pass=two_pass, code_verify=code_verify)
-    verify_pass, code_cov = {}, {}
+    verify_pass, code_cov, refuted = {}, {}, []
     hosted = limits['hosted']
     visual_images = visual_images if hosted else None
     code_verify = hosted and code_verify
@@ -1290,7 +1296,8 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
             else:
                 result = _adjudicate(parts, data['segments'], allow_occ, limits, first[0] if single else None,
                                      schema, verify_call, max_prompt - (label_chars if single else 0), verify_pass,
-                                     policy=policy, final=final, cross_family=bool(verifier_selection),
+                                     refuted_out=refuted, policy=policy, final=final,
+                                     cross_family=bool(verifier_selection),
                                      requested=(verifier_selection or selection(harness))['model'])
         required = calls
         progress({'completedCalls': calls, 'requiredCalls': required, 'phase': 'finalizing'})
@@ -1335,11 +1342,13 @@ def run_review(data, progress, cancelled, backend_factory=CodexBackend, claude_f
         coverage = result['coverage']
         coverage['requiredCalls'] = calls
         coverage['codeVerify'] = code_cov or _skipped_code(_skip_reason('abstain', [], calls >= budget))
-    return _review_coverage(result, two_pass, verify_pass, visual_images, visual_labels, sent)
+    return _review_coverage(result, two_pass, verify_pass, refuted, visual_images, visual_labels, sent)
 
 
-def _review_coverage(result, requested, verify_pass, visual_images, visual_labels, sent):
+def _review_coverage(result, requested, verify_pass, refuted, visual_images, visual_labels, sent):
     coverage = result['coverage']
+    if refuted and verify_pass['applied']:
+        result['refutedCandidates'] = list(refuted)
     if requested:
         coverage['verifyPass'] = verify_pass or dict(attempted=False, applied=False, pass1Count=len(result['findings']),
                                                      pass2Count=0, skippedReason=(

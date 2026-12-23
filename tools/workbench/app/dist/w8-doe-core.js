@@ -110,21 +110,135 @@
   function idSet(list, pick) {
     return new Set(list.map(pick).filter(id => typeof id === 'string' && id));
   }
-  function matchedIds(items, F) {
-    const M = new Set();
-    let contradiction = false;
-    for (const item of items) {
-      const ids = (Array.isArray(item.matchedFindingIds) ? item.matchedFindingIds : []).filter(id => F.has(id));
-      ids.forEach(id => M.add(id));
-      if (item.verdict === 'missed' && ids.length) contradiction = true;
-    }
-    return { M, contradiction };
+  /* Finding assignment: hosted_runtime/grade_service.py runs the same algorithm. */
+  const MATCH_WEIGHTS = { detected: 2n, partial: 1n };
+  const defectIdOf = defect => defect.defectId || defect.id;
+  function groupKey(defect) {
+    const root = defect.sharedRootGroup;
+    return typeof root === 'string' && root.trim() ? 'group\n' + root : 'defect\n' + defectIdOf(defect);
   }
-  function defectRows(answerKey, items) {
-    const verdicts = new Map(items.map(item => [item.defectId, item.verdict]));
-    return (answerKey?.defects || []).map(defect => {
-      const defectId = defect.defectId || defect.id;
-      const verdict = Object.hasOwn(SCORES, verdicts.get(defectId)) ? verdicts.get(defectId) : 'missed';
+  // finding id -> Map(group -> bit mask of the defects it supports there), in defect order.
+  function claimLinks(defects, claims) {
+    const links = new Map();
+    defects.forEach((defect, index) => {
+      const group = groupKey(defect);
+      for (const id of claims.get(defectIdOf(defect))?.ids || []) {
+        if (!links.has(id)) links.set(id, new Map());
+        links.get(id).set(group, (links.get(id).get(group) || 0n) | 1n << BigInt(index));
+      }
+    });
+    return links;
+  }
+  // Verdict weight per defect; the low bits prefer earlier defects among equal totals.
+  function defectValues(defects, claims) {
+    const size = defects.length;
+    return defects.map((defect, index) =>
+      (MATCH_WEIGHTS[claims.get(defectIdOf(defect))?.verdict] || 0n) << BigInt(size) | 1n << BigInt(size - 1 - index));
+  }
+  const maskValue = (values, mask) => values.reduce((sum, value, index) => (mask >> BigInt(index) & 1n ? sum + value : sum), 0n);
+  const unionMask = pairs => pairs.reduce((sum, [, mask]) => sum | mask, 0n);
+  // Contested findings split into parts that share no group.
+  function components(contested, links) {
+    let parts = [];
+    const touches = (part, id) => [...links.get(id).keys()].some(group => part.has(group));
+    for (const id of contested) {
+      const linked = parts.filter(part => touches(part, id));
+      parts = [...parts.filter(part => !linked.includes(part)), new Set([...links.get(id).keys(), ...linked.flatMap(part => [...part])])];
+    }
+    return parts.map(part => contested.filter(id => touches(part, id)));
+  }
+  function groupMasks(members, links) {
+    const masks = new Map();
+    for (const id of members) for (const [group, mask] of links.get(id)) masks.set(group, (masks.get(group) || 0n) | mask);
+    return masks;
+  }
+  // One defect per group: augmenting paths, most valuable defect first.
+  function matchSingletons(members, links, values, covered) {
+    const owner = new Map();
+    function augment(group, seen) {
+      for (const id of members) {
+        if (!links.get(id).has(group) || seen.has(id)) continue;
+        seen.add(id);
+        if (!owner.has(id) || augment(owner.get(id), seen)) { owner.set(id, group); return true; }
+      }
+      return false;
+    }
+    const uncovered = [...groupMasks(members, links)].filter(([, mask]) => !(mask & covered))
+      .map(([group, mask]) => [group, maskValue(values, mask)]).sort((a, b) => (a[1] < b[1] ? 1 : -1));
+    for (const [group] of uncovered) augment(group, new Set());
+    return members.map(id => [id, owner.get(id) || links.get(id).keys().next().value]);
+  }
+  function combinations(list, size) {
+    if (!size) return [[]];
+    return list.flatMap((head, i) => combinations(list.slice(i + 1), size - 1).map(rest => [head, ...rest]));
+  }
+  // Exact search over groups with several defects; findings with equal links are assigned together.
+  function searchGroups(members, links, values, covered) {
+    const folded = [...groupBy(members, id => JSON.stringify([...links.get(id)].map(([group, mask]) => [group, String(mask)]))).values()];
+    const signatures = folded.map(ids => [...links.get(ids[0])]);
+    const reach = [0n]; // reach[i]: defects that signatures i, i + 1, ... can still cover
+    for (const signature of [...signatures].reverse()) reach.unshift(reach[0] | unionMask(signature));
+    const memo = new Map();
+    function search(index, uncovered) {
+      const signature = signatures[index];
+      const options = combinations(signature, Math.min(folded[index].length, signature.length)).map(chosen => {
+        const left = uncovered & ~unionMask(chosen);
+        const gain = maskValue(values, uncovered & ~left), rest = left & reach[index + 1];
+        return { chosen, gain, rest, bound: gain + maskValue(values, rest) };
+      }).sort((a, b) => (a.bound === b.bound ? 0 : a.bound < b.bound ? 1 : -1));
+      let top = -1n, pick = [];
+      for (const { chosen, gain, rest, bound } of options) {
+        if (bound <= top) break;
+        const total = gain + best(index + 1, rest).top;
+        if (total > top) { top = total; pick = chosen; }
+      }
+      return { top, pick };
+    }
+    function best(index, uncovered) {
+      if (index === signatures.length) return { top: 0n, pick: [] };
+      const key = index + ':' + uncovered;
+      if (!memo.has(key)) memo.set(key, search(index, uncovered));
+      return memo.get(key);
+    }
+    let uncovered = reach[0] & ~covered;
+    return folded.flatMap((ids, index) => {
+      const { pick } = best(index, uncovered);
+      uncovered &= ~unionMask(pick) & reach[index + 1];
+      return ids.map((id, position) => [id, pick[position % pick.length][0]]);
+    });
+  }
+  // Gives every finding to one defect group so that the covered verdict weight is maximal. claims: defect id ->
+  // positive { verdict, ids }. Returns defect id -> ids kept; an empty list means other groups took its findings.
+  function assignMatches(defects, claims, F) {
+    const links = claimLinks(defects, claims), values = defectValues(defects, claims);
+    const linked = [...F].filter(id => links.has(id));
+    const contested = linked.filter(id => links.get(id).size > 1);
+    const owner = new Map(linked.filter(id => links.get(id).size === 1).map(id => [id, links.get(id).keys().next().value]));
+    const covered = unionMask([...owner].map(([id, group]) => [group, links.get(id).get(group)]));
+    for (const members of components(contested, links)) {
+      const single = [...groupMasks(members, links).values()].every(mask => !(mask & (mask - 1n)));
+      const solve = single ? matchSingletons : searchGroups;
+      for (const [id, group] of solve(members, links, values, covered)) owner.set(id, group);
+    }
+    return new Map(defects.filter(defect => claims.has(defectIdOf(defect))).map(defect =>
+      [defectIdOf(defect), claims.get(defectIdOf(defect)).ids.filter(id => owner.get(id) === groupKey(defect))]));
+  }
+  // Positive { verdict, valid ids } by defect, and whether a raw verdict contradicts its ids.
+  function readClaims(items, F) {
+    const claims = new Map();
+    let contradiction = false;
+    for (const { defectId, verdict, matchedFindingIds, invalidMatch } of items) {
+      const ids = [...new Set(Array.isArray(matchedFindingIds) ? matchedFindingIds : [])].filter(id => F.has(id));
+      const positive = Object.hasOwn(MATCH_WEIGHTS, verdict);
+      if (invalidMatch === true || (positive && !ids.length) || (verdict === 'missed' && ids.length)) contradiction = true;
+      if (positive && ids.length) claims.set(defectId, { verdict, ids });
+    }
+    return { claims, contradiction };
+  }
+  function defectRows(defects, claims, kept) {
+    return defects.map(defect => {
+      const defectId = defectIdOf(defect);
+      const verdict = kept.get(defectId)?.length ? claims.get(defectId).verdict : 'missed';
       return {
         defectId, findingType: defect.findingType || '', difficulty: defect.difficulty ?? null,
         externalLookupRequired: typeof defect.externalLookupRequired === 'boolean' ? defect.externalLookupRequired : null,
@@ -146,7 +260,7 @@
     if (kind === 'natural-partial') return { ...metrics, effectivePrecision: null, U_count: null, keyKind: kind };
     return kind ? { ...metrics, keyKind: kind } : metrics;
   }
-  // F: unique graded finding ids. M: matched ids in F. E: excluded ids in F that no defect matched.
+  // F: unique graded finding ids. M: ids in F that a defect keeps. E: excluded ids in F that no defect matched.
   function computeRunMetrics(gradeFindings, answerKey, grading) {
     const F = idSet(gradeFindings, f => f?.id);
     if (answerKey?.cleanControl === true && answerKey.defects.length === 0) {
@@ -154,10 +268,14 @@
         effectivePrecision: null, U_count: F.size, byDefect: [], incomplete: false, cleanControl: true, cleanFlagCount: F.size };
     }
     const items = Array.isArray(grading?.items) ? grading.items : [];
-    const { M, contradiction } = matchedIds(items, F);
+    const defects = answerKey?.defects || [];
+    const { claims, contradiction } = readClaims(items, F);
+    // A defect that loses its findings to another group is missed, not contradictory.
+    const kept = assignMatches(defects, claims, F);
+    const M = new Set([...kept.values()].flat());
     const E = idSet(grading?.excludedMatches || [], m => m?.findingId);
     for (const id of E) if (!F.has(id) || M.has(id)) E.delete(id);
-    const byDefect = defectRows(answerKey, items);
+    const byDefect = defectRows(defects, claims, kept);
     const graded = new Set(items.filter(i => Object.hasOwn(SCORES, i.verdict)).map(i => i.defectId));
     const precDenom = F.size - E.size;
     return applyKeyKind({

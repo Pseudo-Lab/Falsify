@@ -19,6 +19,7 @@ from paper_evidence import EvidenceStore  # noqa: E402
 from paper_red_detectability import (  # noqa: E402
     CLAIM_SCHEMA,
     DETECTABILITY_SCHEMA,
+    _patched_table_signals,
     simulate_red_detectability,
     trace_claim_propagation,
 )
@@ -205,6 +206,24 @@ class RedDetectabilityTests(unittest.TestCase):
         self.assertIn('D3_and_S1_have_no_layer0_detector', result['notes'])
         _assert_no_forbidden_keys(result)
         self.assertEqual(self.store.source_bytes(self.pid, self.digest), self.raw)
+
+    def test_cells_of_one_table_are_audited_together(self):
+        def cell(row, column, after, name):
+            return {'id': name, 'kind': 'table-cell', 'itemId': self.table['id'], 'row': row, 'column': column, 'after': after}
+
+        def signals(*ops):
+            return _patched_table_signals(self.store, self.pid, list(ops), [])
+
+        consistent = [cell(1, 1, '12', 'a'), cell(1, 2, '18', 'b'), cell(3, 1, '17', 'c'), cell(3, 2, '33', 'd')]
+        self.assertTrue(signals(consistent[0]))
+        self.assertEqual(signals(*consistent), [])
+        # 10 + 20 -> 12 + 18 keeps the row total; only the two column totals drift.
+        drift = signals(*consistent[:2])
+        self.assertEqual([signal['reported']['axis'] for signal in drift], ['column', 'column'])
+        self.assertEqual(signals(*reversed(consistent[:2])), drift)
+        self.assertEqual(signals(*consistent, cell(1, 1, '12', 'same')), [])
+        with self.assertRaisesRegex(ValueError, '^visual_operations_overlap$'):
+            signals(*consistent, cell(1, 1, '13', 'other'))
 
     def test_pre_existing_defect_is_reported_as_baseline_overlap(self):
         raw = _flawed_baseline_pdf()

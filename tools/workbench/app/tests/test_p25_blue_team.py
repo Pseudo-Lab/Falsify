@@ -15,7 +15,7 @@ from hosted_runtime import blue_team as team
 from hosted_runtime.grade_service import can_score_result
 from test_hosted_runtime import BaseRuntimeTest, OWNER, wait_state
 from test_hosted_single_call_blue import STRUCTURED, TABLE
-from test_p7_blue_core import VISUAL, finding, paper, reply, request
+from test_p7_blue_core import VISUAL, finding, paper, refuting, reply, request, with_methods
 
 CLAUDE, GPT, AGY = MODELS = ('claude-sonnet-5-5', 'gpt-5', 'gemini-4-neon')
 ENV = {'HOSTED_AI_MODELS': ','.join(MODELS)}
@@ -185,6 +185,24 @@ class TeamRun(unittest.TestCase):
         completed = [p['completedCalls'] for p in self.progress]
         self.assertEqual(completed, sorted(completed))
         self.assertEqual((completed[-1], cov['calls'], cov['requiredCalls']), (5, 5, 5))
+
+    def test_refutation_is_a_preserved_proposal_only_when_applied(self):
+        # The team verifier receives only the finding's neighbourhood: p2 is delivered, p3 is not.
+        for index, second, applied, grounded in [(1, refuting(fid='t1'), True, True), (2, refuting(fid='t1'), True, False),
+                                                 (1, refuting('1', fid='t1'), True, False),
+                                                 (1, reply(status='refusal'), False, False)]:
+            self.data = request(with_methods(paper(chars=1500), index=index), max_calls=5)
+            self.engine.infer.side_effect = lambda prompt, schema: (
+                copy.deepcopy(second) if role_of(prompt) == 'tail' else reply(copy.deepcopy(ITEM)))
+            result = self.review(backend_factory=self.factory)
+            verify, (active,) = result['coverage']['verifyPass'], result['findings']
+            self.assertEqual((verify['applied'], verify['pass1Count'], verify['pass2Count'], verify['refutedCount']),
+                             (applied, 1, int(applied), int(grounded)))
+            self.assertEqual('refutation' in active, grounded)
+            self.assertEqual('refutedCandidates' in result, grounded)
+            if grounded:
+                self.assertEqual(result['refutedCandidates'], [dict(active, verdictLabel='아님')])
+                self.assertEqual((active['verdictLabel'], active['refutation']['refuteSegmentId']), ('확인필요', 'p2-b1'))
 
     def test_fallback_before_inference_and_strip_visual(self):
         self.data['harness']['adapter']['model'] = AGY

@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import re
+from functools import cache
+from itertools import combinations
 
 from .service import ServiceError
 
@@ -20,6 +22,9 @@ FINDING_FIELDS = ('id', 'page', 'pageIndex', 'locationLabel', 'findingType', 've
                   'quote', 'rationale', 'evidence')
 VERIFY_FIELDS = ('status', 'computed', 'reported', 'note', 'reason')
 VALID_KEY_KINDS = frozenset({'synthetic-complete', 'natural-partial'})
+MATCH_WEIGHTS = {'detected': 2, 'partial': 1}
+# Older archived findings carry the code verifier's verdict here; the judge must not see it.
+LEGACY_CODE_TAGS = re.compile(r'(?:\s*\[CODE_(?:VERIFIED|CONSISTENT):[^\]]*\])+\s*$')
 
 RULES = """당신은 논문 결함 찾기 과제의 채점자입니다. 공식 결함(defects)마다 BLUE 지적(findings)이 그 결함을 찾아냈는지 판정하세요.
 
@@ -86,11 +91,18 @@ def _validate_inputs(answer_key, findings):
     if not _is_dict_list(defects, allow_empty=clean) or not _is_dict_list(findings):
         raise ServiceError('invalid_request', 400)
     _validate_key_kind(answer_key)
-    defect_ids = [item.get('defectId') or item.get('id') for item in defects]
-    if not all(isinstance(d_id, str) and d_id for d_id in defect_ids):
+    defect_ids = [_defect_id(item) for item in defects]
+    if not all(isinstance(d_id, str) and d_id for d_id in defect_ids) or len(set(defect_ids)) != len(defect_ids):
         raise ServiceError('invalid_request', 400)
     excluded = [item for item in answer_key.get('excludedOriginalIssues') or [] if isinstance(item, dict)]
     return defects, defect_ids, excluded
+
+
+def _judge_finding(item):
+    rationale = item.get('rationale')
+    if isinstance(rationale, str):
+        item = {**item, 'rationale': LEGACY_CODE_TAGS.sub('', rationale)}
+    return _pick(item, FINDING_FIELDS)
 
 
 def _build_prompt(defects, defect_ids, excluded, findings):
@@ -98,24 +110,178 @@ def _build_prompt(defects, defect_ids, excluded, findings):
         'defects': [{**_pick(item, DEFECT_FIELDS), 'defectId': d_id}
                     for item, d_id in zip(defects, defect_ids)],
         'excludedOriginalIssues': [_pick(item, EXCLUDED_FIELDS) for item in excluded],
-        'findings': [_pick(item, FINDING_FIELDS) for item in findings],
+        'findings': [_judge_finding(item) for item in findings],
     }
     return RULES + '\n' + json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
-def _format_output(output, defect_ids, findings, excluded):
+# --- finding assignment: w8-doe-core.js runs the same algorithm --------------
+
+def _defect_id(defect):
+    return defect.get('defectId') or defect.get('id')
+
+
+def _group_key(defect):
+    root = defect.get('sharedRootGroup')
+    return ('group', root) if isinstance(root, str) and root.strip() else ('defect', _defect_id(defect))
+
+
+def _claim_links(defects, claims):
+    """finding id -> {group: bit mask of the defects it supports there}, in defect order."""
+    links = {}
+    for index, defect in enumerate(defects):
+        group = _group_key(defect)
+        for f_id in claims.get(_defect_id(defect), (None, ()))[1]:
+            masks = links.setdefault(f_id, {})
+            masks[group] = masks.get(group, 0) | 1 << index
+    return links
+
+
+def _defect_values(defects, claims):
+    """Verdict weight per defect; the low bits prefer earlier defects among equal totals."""
+    size = len(defects)
+    verdicts = [claims.get(_defect_id(defect), (None,))[0] for defect in defects]
+    return [MATCH_WEIGHTS.get(verdict, 0) << size | 1 << (size - 1 - index) for index, verdict in enumerate(verdicts)]
+
+
+def _mask_value(values, mask):
+    return sum(value for index, value in enumerate(values) if mask >> index & 1)
+
+
+def _components(contested, links):
+    """Contested findings split into parts that share no group."""
+    parts = []
+    for f_id in contested:
+        groups, rest = set(links[f_id]), []
+        for part in parts:
+            if groups.isdisjoint(part):
+                rest.append(part)
+            else:
+                groups |= part
+        parts = [*rest, groups]
+    return [[f_id for f_id in contested if not part.isdisjoint(links[f_id])] for part in parts]
+
+
+def _group_masks(members, links):
+    masks = {}
+    for f_id in members:
+        for group, mask in links[f_id].items():
+            masks[group] = masks.get(group, 0) | mask
+    return masks
+
+
+def _match_singletons(members, links, values, covered):
+    """One defect per group: augmenting paths, most valuable defect first."""
+    masks, owner = _group_masks(members, links), {}
+
+    def augment(group, seen):
+        for f_id in members:
+            if group in links[f_id] and f_id not in seen:
+                seen.add(f_id)
+                if f_id not in owner or augment(owner[f_id], seen):
+                    owner[f_id] = group
+                    return True
+        return False
+
+    uncovered = [group for group, mask in masks.items() if not mask & covered]
+    for group in sorted(uncovered, key=lambda g: _mask_value(values, masks[g]), reverse=True):
+        augment(group, set())
+    return {f_id: owner.get(f_id) or next(iter(links[f_id])) for f_id in members}
+
+
+def _search_groups(members, links, values, covered):
+    """Exact search over groups with several defects; findings with equal links are assigned together."""
+    folded = {}
+    for f_id in members:
+        folded.setdefault(tuple(links[f_id].items()), []).append(f_id)
+    signatures = list(folded)
+    reach = [0]  # reach[i]: defects that signatures i, i + 1, ... can still cover
+    for signature in reversed(signatures):
+        reach.insert(0, reach[0] | sum(mask for _, mask in signature))
+
+    @cache
+    def best(index, uncovered):
+        if index == len(signatures):
+            return 0, ()
+        signature, options = signatures[index], []
+        for chosen in combinations(signature, min(len(folded[signature]), len(signature))):
+            left = uncovered & ~sum(mask for _, mask in chosen)
+            gain, rest = _mask_value(values, uncovered & ~left), left & reach[index + 1]
+            options.append((gain + _mask_value(values, rest), gain, rest, chosen))
+        top, pick = -1, ()
+        for bound, gain, rest, chosen in sorted(options, key=lambda option: option[0], reverse=True):
+            if bound <= top:
+                break
+            total = gain + best(index + 1, rest)[0]
+            if total > top:
+                top, pick = total, chosen
+        return top, pick
+
+    owner, uncovered = {}, reach[0] & ~covered
+    for index, signature in enumerate(signatures):
+        chosen = best(index, uncovered)[1]
+        for position, f_id in enumerate(folded[signature]):
+            owner[f_id] = chosen[position % len(chosen)][0]
+        uncovered &= ~sum(mask for _, mask in chosen) & reach[index + 1]
+    return owner
+
+
+def _assign_matches(defects, claims, finding_ids):
+    """Give every finding to one defect group so that the covered verdict weight is maximal.
+
+    claims maps a defect id to its positive (verdict, finding ids). Returns the finding ids each
+    of those defects keeps; an empty list means its findings went to other groups.
+    """
+    links, values = _claim_links(defects, claims), _defect_values(defects, claims)
+    owner = {f_id: next(iter(links[f_id])) for f_id in finding_ids if len(links.get(f_id, ())) == 1}
+    covered = 0
+    for f_id, group in owner.items():
+        covered |= links[f_id][group]
+    contested = [f_id for f_id in finding_ids if len(links.get(f_id, ())) > 1]
+    for members in _components(contested, links):
+        single = all(mask & (mask - 1) == 0 for mask in _group_masks(members, links).values())
+        solve = _match_singletons if single else _search_groups
+        owner.update(solve(members, links, values, covered))
+    groups = {_defect_id(defect): _group_key(defect) for defect in defects}
+    return {d_id: [f_id for f_id in ids if owner[f_id] == groups[d_id]]
+            for d_id, (_, ids) in claims.items() if d_id in groups}
+
+
+def _valid_ids(item, findings):
+    ids = item.get('matchedFindingIds')
+    return list(dict.fromkeys(f_id for f_id in ids if f_id in findings)) if isinstance(ids, list) else []
+
+
+def _read_claims(items, findings):
+    """Positive (verdict, valid ids) by defect, and whether a raw verdict contradicts its ids."""
+    claims, contradiction = {}, False
+    for item in items:
+        verdict, ids = item.get('verdict'), _valid_ids(item, findings)
+        positive = verdict in MATCH_WEIGHTS
+        contradiction |= (item.get('invalidMatch') is True or (positive and not ids)
+                          or (verdict == 'missed' and bool(ids)))
+        if positive and ids:
+            claims[item['defectId']] = (verdict, ids)
+    return claims, contradiction
+
+
+def _format_item(item, valid, kept):
+    row = {'defectId': item['defectId'], 'verdict': item['verdict'], 'matchedFindingIds': valid, 'reason': item['reason']}
+    if item['verdict'] == 'missed':
+        return row
+    row.update(verdict=item['verdict'] if kept else 'missed', matchedFindingIds=kept)
+    return row if valid else {**row, 'invalidMatch': True}
+
+
+def _format_output(output, defects, defect_ids, findings, excluded):
     by_id = {item['defectId']: item for item in output['items']}
     if len(output['items']) != len(defect_ids) or set(by_id) != set(defect_ids):
         raise ServiceError('ai_unavailable', 503)
-    finding_ids = {item.get('id') for item in findings}
+    finding_ids = _finding_ids(findings)
     issue_ids = {item.get('id') for item in excluded}
-    items, matched = [], set()
-    for d_id in defect_ids:
-        item = by_id[d_id]
-        ids = list(dict.fromkeys(f_id for f_id in item['matchedFindingIds'] if f_id in finding_ids))
-        matched.update(ids)
-        items.append({'defectId': d_id, 'verdict': item['verdict'], 'matchedFindingIds': ids,
-                      'reason': item['reason']})
+    kept = _assign_matches(defects, _read_claims(output['items'], finding_ids)[0], finding_ids)
+    matched = set().union(*kept.values())
+    items = [_format_item(by_id[d_id], _valid_ids(by_id[d_id], finding_ids), kept.get(d_id, [])) for d_id in defect_ids]
     excluded_matches = [
         {'findingId': m['findingId'], 'issueId': m['issueId'], 'reason': m['reason']}
         for m in output['excludedMatches']
@@ -157,7 +323,7 @@ def grade_findings(answer_key, findings, *, backend_factory=None, cli_socket=Non
         if code in ('invalid_request', 'schema_limit'):
             raise ServiceError('invalid_request', 400, retryable=False)
         raise ServiceError('ai_unavailable', 503, retryable=True)
-    return _format_output(result['response'], defect_ids, findings, excluded)
+    return _format_output(result['response'], defects, defect_ids, findings, excluded)
 
 
 UUID_RE = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', re.I)
@@ -273,7 +439,8 @@ def _clean_control_metrics(findings):
 
 
 def _finding_ids(findings):
-    return {f['id'] for f in findings if isinstance(f.get('id'), str) and f['id']}
+    """Unique non-empty ids in finding order."""
+    return dict.fromkeys(f['id'] for f in findings if isinstance(f.get('id'), str) and f['id'])
 
 
 def _apply_key_kind(metrics, answer_key):
@@ -285,19 +452,22 @@ def _apply_key_kind(metrics, answer_key):
     return metrics
 
 
+def _excluded_ids(grading, findings):
+    return findings.keys() & {match.get('findingId') for match in grading.get('excludedMatches') or []}
+
+
 def compute_run_metrics(grade_findings, answer_key, grading):
     findings = _finding_ids(grade_findings)
     if answer_key.get('cleanControl') is True and not answer_key.get('defects'):
         return _clean_control_metrics(findings)
-    matched, verdicts, graded, contradiction = set(), {}, set(), False
-    for item in grading.get('items') or []:
-        ids = findings.intersection(item.get('matchedFindingIds') or [])
-        matched.update(ids)
-        contradiction |= item.get('verdict') == 'missed' and bool(ids)
-        verdicts[item['defectId']] = item.get('verdict')
-        if item.get('verdict') in ('detected', 'partial', 'missed'):
-            graded.add(item['defectId'])
-    excluded = findings.intersection(m.get('findingId') for m in grading.get('excludedMatches') or []) - matched
+    items = grading.get('items') or []
+    claims, contradiction = _read_claims(items, findings)
+    # A defect that loses its findings to another group is missed, not contradictory.
+    kept = _assign_matches(answer_key.get('defects') or [], claims, findings)
+    verdicts = {d_id: claims[d_id][0] for d_id, ids in kept.items() if ids}
+    graded = {item['defectId'] for item in items if item.get('verdict') in ('detected', 'partial', 'missed')}
+    matched = set().union(*kept.values())
+    excluded = _excluded_ids(grading, findings) - matched
     denom = len(findings) - len(excluded)
     metrics = dict(**_defect_metrics(answer_key, verdicts, graded), findingCount=len(findings), matchedCount=len(matched),
                    excludedCount=len(excluded), contradiction=contradiction,
@@ -309,7 +479,7 @@ def compute_run_metrics(grade_findings, answer_key, grading):
 def _defect_metrics(answer_key, verdicts, graded):
     keys, groups = [], {}
     for defect in answer_key.get('defects') or []:
-        keys.append(defect.get('defectId') or defect.get('id'))
+        keys.append(_defect_id(defect))
         if kind := clean_str(defect.get('findingType'), 32):
             groups.setdefault(kind, []).append(verdicts.get(keys[-1]))
     by_type = {k: {**{f: r[f] for f in ('detected', 'partial', 'weightedScore')}, 'n': r['T']}

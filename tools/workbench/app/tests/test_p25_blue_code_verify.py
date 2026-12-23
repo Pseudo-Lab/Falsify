@@ -85,7 +85,7 @@ class VerificationTests(unittest.TestCase):
                       'max(abs((point - z*se) - ciLo), abs((point + z*se) - ciHi))', 'reported: 0.0',
                       '0.5*erfc(z/sqrt(2))', '0.5*erfc(-z/sqrt(2))'):
             self.assertIn(token, prompt)
-        for token in ('excluded', 'unrelated', 'verdictLabel', 'findingType', '아님'):
+        for token in ('absTol', 'excluded', 'unrelated', 'verdictLabel', 'findingType', '아님'):
             self.assertNotIn(token, prompt)
 
     def test_prompt_limit_and_empty_fit(self):
@@ -125,13 +125,11 @@ class VerificationTests(unittest.TestCase):
                                      confirmed=1, consistent=1, skipped=1, errors=0))
         a, b, missing = result
         self.assertEqual(missing, finding('missing'))
-        for item, status, reported, tag in ((a, 'confirmed', 4, 'VERIFIED'), (b, 'consistent', 3, 'CONSISTENT')):
+        for item, status, reported in ((a, 'confirmed', 4), (b, 'consistent', 3)):
             annotation = item['codeVerification']
             self.assertEqual(annotation, dict(status=status, computed=3, reported=reported, note=annotation['note']))
-            self.assertTrue(item['rationale'].endswith(f" [CODE_{tag}: {annotation['note']}]"))
             self.assertEqual(item['verdictLabel'], '아님')
-        self.assertEqual(len(a['rationale']), 3000)
-        self.assertTrue(b['rationale'].startswith('claim'))
+        self.assertEqual((a['rationale'], b['rationale']), ('가'*3000, 'claim'))
 
     def test_local_caps_on_candidates_and_checks(self):
         findings = [finding(str(i)) for i in range(9)]
@@ -151,6 +149,11 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(result, [finding('a', codeVerification=annotation)])
         self.assertEqual(stats, dict(attempted=True, applied=False, candidates=1, executed=0,
                                      confirmed=0, consistent=0, skipped=0, errors=1))
+
+    def test_absolute_tolerance_is_validated_but_never_widens(self):
+        invoke = Mock(return_value=dict(checks=[check('a', absTol=-1), check('b', expr='30.8', reported=54, absTol=30)]))
+        (a, b), _ = verify_findings_with_code([finding('a'), finding('b')], [], invoke)
+        self.assertEqual((a['codeVerification']['status'], b['codeVerification']['status']), ('error', 'confirmed'))
 
     def test_adapter_failure(self):
         findings = [finding('a'), finding('b')]

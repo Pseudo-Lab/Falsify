@@ -105,13 +105,31 @@ _MULT_TEST_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_CLAUSE_BREAK_RE = re.compile(r"[.;\n!?]")
+_NEGATED_BEFORE_RE = re.compile(
+    r"\b(?:no|not|without|unadjusted|non-?adjusted|none|neither)\b|미적용|보정\s*없|보정하지\s*않", re.I,
+)
+_NEGATED_AFTER_RE = re.compile(
+    r"\b(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?not\s+(?:been\s+)?"
+    r"(?:applied|performed|used|done|implemented|conducted|made|corrected|adjusted|required|needed)\b"
+    r"|없음|없었|미적용|적용하지|시행하지|않았|않음",
+    re.I,
+)
+_CLAUSE_RADIUS = 75
+
+
+def _negated_cue(text, match):
+    # The left side includes the cue itself, so "non-adjusted p" is read as a negation.
+    left = _CLAUSE_BREAK_RE.split(text[max(0, match.start() - _CLAUSE_RADIUS):match.start()])[-1] + match.group()
+    right = _CLAUSE_BREAK_RE.split(text[match.end():match.end() + _CLAUSE_RADIUS])[0]
+    return bool(_NEGATED_BEFORE_RE.search(left) or _NEGATED_AFTER_RE.search(right))
 
 
 def has_multiple_testing_adjustment(context_text: str) -> bool:
-    """Return True if context_text contains an explicit multiple-testing adjustment cue."""
-    if not isinstance(context_text, str) or not context_text.strip():
+    """Return True if context_text says that a multiple-testing adjustment was made."""
+    if not isinstance(context_text, str):
         return False
-    return bool(_MULT_TEST_RE.search(context_text))
+    return any(not _negated_cue(context_text, match) for match in _MULT_TEST_RE.finditer(context_text))
 
 
 def _default_store():
@@ -607,12 +625,11 @@ def _summand_check(values_and_decs, total_text, page_index, item_id, label, axis
         return None
     if any(v is None for v, _d in values_and_decs):
         return None
-    decs = {d for _v, d in values_and_decs} | {total_dec}
-    if len(decs) > 1 and 0 in decs:
-        return None
+    decs = [d for _v, d in values_and_decs] + [total_dec]
     max_dec = max(decs)
     computed = sum(v for v, _d in values_and_decs)
-    tol = 0.0 if max_dec == 0 else 0.5 * (len(values_and_decs) + 1) * (10.0 ** (-max_dec)) + 1e-9
+    # Half a unit in the last printed place per decimal value; integers are taken as exact.
+    tol = sum(0.5 * 10.0 ** (-d) for d in decs if d > 0) + (1e-9 if max_dec > 0 else 0.0)
     if abs(computed - total_val) <= tol:
         return None
     return _signal(

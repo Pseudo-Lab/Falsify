@@ -122,7 +122,26 @@ class VerifyCandidateTests(unittest.TestCase):
 
     def test_line_breaks_and_typographic_minus_match(self):
         item = candidate(before='slope of -0.3 units')
-        self.assertTrue(self.verify(item, pages=['', 'a slope of\n−0.3 units'])['key'])
+        for text in ('a slope of\n−0.3 units', 'a slope of − 0.3 units'):
+            self.assertTrue(self.verify(item, pages=['', text])['key'], text)
+
+    def test_a_positive_value_is_not_found_in_a_negative_one(self):
+        for text in ('the effect was −0.23 here', 'the effect was − 0.23 here', 'β = - 0.23'):
+            report = self.verify(candidate(before='0.23'), pages=['', text])
+            self.assertEqual(report['rejected'][0]['reason'], 'before_missing', text)
+        self.assertTrue(self.verify(candidate(before='0.23'), pages=['', 'the effect was 0.23 here'])['key'])
+
+    def test_direction_compares_percent_and_fraction_exactly(self):
+        for before, after, word in (('54%', '0.54', ''), ('0.7%', '0.007', ''), ('0.007', '0.7%', ''), ('54%', '45%', '크게'),
+                                    ('0.4', '54%', '작게'), ('1,200', '1,100', '크게'), ('n = 4', '5', '')):
+            self.assertEqual(word in nk._direction(before, after) if word else nk._direction(before, after),
+                             True if word else '', (before, after))
+
+    def test_item_id_and_paper_hash_are_kept_when_given(self):
+        first, second = self.verify(candidate(itemId='tbl-2', paperHash=SHA_A),
+                                    candidate(defectId='E2'))['key']['defects']
+        self.assertEqual((first['itemId'], first['paperHash']), ('tbl-2', SHA_A))
+        self.assertFalse({'itemId', 'paperHash'} & set(second))
 
     def test_detectability_routing(self):
         report = self.verify(candidate(detectability='external'),
@@ -139,16 +158,21 @@ class VerifyCandidateTests(unittest.TestCase):
 
     def test_distance_levels(self):
         prose = {'locationLabel': 'Results'}
-        arithmetic = signal(1, 'x', kind='table_sum_mismatch')
+        quoted = 'Baseline recall was 0.54 on the test set'
+        arithmetic = {**signal(1, 'Total: total=9 vs sum=8', kind='table_sum_mismatch'), 'itemId': 'tbl-2'}
+        table = {'itemId': 'tbl-2'}
         cases = [
-            (prose, [signal(1, 'x')], 'L1', 'single_oracle_hit'),
-            ({}, [arithmetic], 'L2', 'numeric_recomputation_across_rows_columns'),
-            (prose, [signal(1, 'x'), signal(1, 'y')], 'L2', 'multiple_layer0_signals'),
-            ({}, [signal(1, 'x')], 'L3', 'cross_surface_reasoning_required'),
-            ({}, [signal(0, 'elsewhere')], 'L3', 'cross_surface_no_static_signal'),
-            (prose, [signal(2, 'elsewhere')], 'L4', 'no_layer0_signal_fired'),
-            (prose, [signal(0, 'Baseline recall was 0.54 on the test set')], 'L1', 'single_oracle_hit'),
-            ({'findingType': 'D3'}, [signal(1, 'x')], 'L4', 'no_layer0_detector_for_D3'),
+            (prose, [signal(1, quoted)], 'L1', 'single_oracle_hit'),
+            (prose, [signal(None, 'recall was 0.54')], 'L1', 'single_oracle_hit'),
+            (table, [arithmetic], 'L2', 'numeric_recomputation_across_rows_columns'),
+            ({'itemId': 'tbl-3'}, [arithmetic], 'L3', 'cross_surface_no_static_signal'),
+            ({}, [{**arithmetic, 'itemId': ''}], 'L3', 'cross_surface_no_static_signal'),
+            (table, [{**arithmetic, 'pageIndex': 0}], 'L3', 'cross_surface_no_static_signal'),
+            (prose, [signal(1, quoted), signal(1, '0.54')], 'L2', 'multiple_layer0_signals'),
+            ({}, [signal(1, quoted)], 'L3', 'cross_surface_reasoning_required'),
+            (prose, [signal(1, 'unrelated on this page'), signal(1, 'was')], 'L4', 'no_layer0_signal_fired'),
+            (prose, [signal(0, quoted)], 'L4', 'no_layer0_signal_fired'),
+            ({'findingType': 'D3'}, [signal(1, quoted)], 'L4', 'no_layer0_detector_for_D3'),
         ]
         for extra, signals, level, reason in cases:
             with self.subTest(level=level, reason=reason):
@@ -217,9 +241,8 @@ class PairDiffTests(unittest.TestCase):
     def test_shotgun_finding_on_the_corrected_pdf_cancels(self):
         cases = {
             'after': finding('0.45'),
-            'location': finding('Every value here looks off', locationLabel='표 2'),
-            'location in quote': finding('Table 2 Ablation'),
-            'anchor': finding('Baseline recall was'),
+            'sentence': finding('Baseline recall was 0.45 on the test set'),
+            'anchor': finding('recall on the test set'),
         }
         for name, item in cases.items():
             with self.subTest(name):
@@ -227,9 +250,19 @@ class PairDiffTests(unittest.TestCase):
                 self.assertTrue(report['defects'][0]['cancelledOut'])
                 self.assertEqual((report['error_only'], report['both']), (0, 1))
 
-    def test_neighbouring_labels_and_numbers_do_not_match(self):
-        self.assertEqual(self.outcome([self.HIT], [finding('Other', locationLabel='Table 20')]), (True, False))
-        self.assertEqual(self.outcome([self.HIT], [finding('10.45')]), (True, False))
+    def test_labels_short_quotes_and_longer_numbers_match_neither_side(self):
+        for item in (finding('Every value here looks off', locationLabel='Table 2'), finding('Table 2 Ablation'),
+                     finding('was'), finding('Baseline recall was'), finding('10.45'), finding('10.54')):
+            with self.subTest(item['quote']):
+                self.assertEqual(self.outcome([item], [item]), (False, False))
+
+    def test_both_sides_use_the_same_rule(self):
+        item = finding('recall on the test set')
+        self.assertEqual(self.outcome([item], [item]), (True, True))
+        self.assertEqual(self.outcome([finding('it was 0.54')], [finding('it was 0.45')]), (True, True))
+        self.assertEqual(self.outcome([finding('it was 0.45')], [finding('it was 0.54')]), (False, False))
+        no_value = {'defects': [candidate(before='', after='', quote='p = 0.004')]}
+        self.assertEqual(self.outcome([finding('p = 0.004')], [finding('so p = 0.004')], no_value), (True, True))
 
     def test_short_values_match_literally(self):
         key = {'defects': [candidate(before='p = 0.004', after='p = 0.278', quote='')]}
@@ -261,6 +294,33 @@ class PairDiffTests(unittest.TestCase):
         self.assertIsNone(nk.score_pair_diff({'defects': []}, [], [])['wilson95'])
         with self.assertRaisesRegex(ValueError, 'verify-candidates'):
             nk.score_pair_diff({'defects': [{'defectId': 'N1'}]}, [], [])
+
+
+class PairDiffCorpusTests(unittest.TestCase):
+    @staticmethod
+    def report(paper_hash, hits, total):
+        key = {'paper': {'fileHash': paper_hash}, 'defects': [
+            candidate(defectId=f'E{n}', before=f'{n}.54', after=f'{n}.45', quote='') for n in range(1, total + 1)]}
+        return nk.score_pair_diff(key, [finding(f'{n}.54') for n in range(1, hits + 1)], [])
+
+    def test_papers_are_the_resampling_unit(self):
+        reports = [self.report(SHA_A, 4, 4), self.report(SHA_B, 0, 4), self.report(SHA_C, 1, 2)]
+        self.assertEqual([report['paperHash'] for report in reports], [SHA_A, SHA_B, SHA_C])
+        corpus = nk.score_pair_diff_corpus(reports)
+        self.assertEqual((corpus['paperCount'], corpus['total'], corpus['error_only'], corpus['pairDetectedRate']), (3, 10, 5, 0.5))
+        low, high = corpus['paperClusterCi95']
+        self.assertEqual((low, high), (0.0, 1.0))
+        self.assertEqual(nk.score_pair_diff_corpus(reports[::-1]), corpus)
+        wrapped = [{'paperHash': report['paperHash'], 'report': {**report, 'paperHash': None}} for report in reports]
+        self.assertEqual(nk.score_pair_diff_corpus(wrapped), corpus)
+
+    def test_one_paper_has_no_interval_and_a_report_needs_its_paper(self):
+        one = nk.score_pair_diff_corpus([self.report(SHA_A, 1, 2), self.report(SHA_A, 2, 2)])
+        self.assertEqual((one['paperCount'], one['total'], one['paperClusterCi95']), (1, 4, None))
+        self.assertIsNone(nk.score_pair_diff_corpus([])['pairDetectedRate'])
+        with self.assertRaisesRegex(ValueError, 'paperHash'):
+            nk.score_pair_diff_corpus([nk.score_pair_diff(PairDiffTests.KEY, [], [])])
+        self.assertEqual(nk.score_pair_diff({'paperHash': SHA_B, 'defects': []}, [], [])['paperHash'], SHA_B)
 
 
 class CommandLineTests(unittest.TestCase):

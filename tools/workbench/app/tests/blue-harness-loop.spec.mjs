@@ -74,11 +74,11 @@ test('HTTP paginates opaque cursors, deduplicates overlapping pages and emits bl
 
 test('file input prints Markdown and returns regression gate codes including version and sample options', async t => {
   const file = join(await temp(t), 'input.json');
-  const items = Object.keys(scores).flatMap(model => [1, 2, 3].map(i => row(model, i)));
+  const items = Object.keys(scores).flatMap(model => [1, 2, 3, 4, 5, 6].map(i => row(model, i)));
   await writeFile(file, JSON.stringify({ items }));
   for (const [model, expected, code, ...options] of [
     ['better', 'PROMOTE', 0], ['same', 'HOLD', 2], ['worse', 'REJECT', 3],
-    ['better', 'HOLD', 2, '--min-strata', '4'], ['legacy', 'HOLD', 2, '--require-engine-version'],
+    ['better', 'HOLD', 2, '--min-strata', '7'], ['legacy', 'HOLD', 2, '--require-engine-version'],
   ]) {
     const result = await run('--input', file, '--champion', key('baseline'), '--challenger', key(model), ...options);
     assert.equal(result.code, code, result.stderr);
@@ -90,11 +90,12 @@ test('file input prints Markdown and returns regression gate codes including ver
 
 test('split filtering precedes every analysis, CI gating and A/B selection', async t => {
   const dir = await temp(t), input = join(dir, 'runs.json'), map = join(dir, 'map.json');
-  const slots = { z: 'blind', b: 'search', c: 'search', a: 'search', d: 'val' };
+  const slots = { z: 'blind', b: 'search', c: 'search', a: 'search', d: 'val',
+    e: 'search', f: 'search', g: 'search', h: 'search' };
   const controls = ['baseline', 'better'].map(model => ({
     ...row(model, 'c'), grade: { cleanControl: true, cleanFlagCount: 0 },
   }));
-  const items = ['a', 'b'].flatMap(slot => [row('baseline', slot), row('better', slot)]).concat(controls,
+  const items = ['a', 'b', 'e', 'f', 'g', 'h'].flatMap(slot => [row('baseline', slot), row('better', slot)]).concat(controls,
     ['z', 'd', 'unknown'].map(slot => ({ ...row('PRIVATE', slot), observed: { oracleMismatches: 2 } })));
   await writeFile(input, JSON.stringify(items));
   await writeFile(map, JSON.stringify(slots));
@@ -109,8 +110,8 @@ test('split filtering precedes every analysis, CI gating and A/B selection', asy
   assert.deepEqual([report.split, report.splitHash, report.recommendation.factor], ['search', hash, 'model']);
   assert.deepEqual(report.Clean_FPR.map(x => x.flagRate), [0, 0]);
   assert.deepEqual(report.judgments[0].dWR_ci, [.05, .05]);
-  assert.equal(report.weaknesses.signals.verifyPassOffRuns, 4);
-  assert.equal(report.effects[0].comparisons[0].validRunsCount, 4);
+  assert.equal(report.weaknesses.signals.verifyPassOffRuns, 12);
+  assert.equal(report.effects[0].comparisons[0].validRunsCount, 12);
   assert.match(md, new RegExp('search.*' + hash));
   assert.match(md, /95% Bootstrap CI/);
   assert.match(md, /Clean_FPR/);
@@ -119,6 +120,24 @@ test('split filtering precedes every analysis, CI gating and A/B selection', asy
   const missing = await run(...args);
   assert.equal(missing.code, 2);
   assert.match(missing.stdout, /무결함 대조군 표본 부족/);
+  const optional = await run(...args.filter(arg => arg !== '--require-ci'));
+  assert.equal(optional.code, 0, optional.stderr);
+});
+
+test('key kinds are gated separately and the printed interval belongs to the deciding metric', async t => {
+  const file = join(await temp(t), 'input.json');
+  const graded = (model, i, strictRecall, keyKind) => ({ ...row(model, i), archiveId: keyKind + model + i,
+    grade: { ...row(model).grade, keyKind, strictRecall, effectivePrecision: keyKind === 'natural-partial' ? null : .9 } });
+  await writeFile(file, JSON.stringify([1, 2, 3, 4, 5, 6].flatMap(i => [
+    graded('baseline', i, .5, 'synthetic-complete'), graded('better', i, .25, 'synthetic-complete'),
+    graded('baseline', i, .5, 'natural-partial'), graded('better', i, .75, 'natural-partial')])));
+  const args = ['--input', file, '--champion', key('baseline'), '--challenger', key('better')];
+  const synthetic = await run(...args), natural = await run(...args, '--key-kind', 'natural-partial');
+  assert.equal(synthetic.code, 3, synthetic.stderr);
+  assert.match(synthetic.stdout, /Δ엄격 재현율 \[-0\.25, -0\.25\]/);
+  assert.equal(natural.code, 0, natural.stderr);
+  assert.match(natural.stdout, /Δ엄격 재현율 \[0\.25, 0\.25\]/);
+  assert.match(natural.stdout, /PROMOTE · 자연 재현율 개선 \(탐색\) \(k=6\)/);
 });
 
 test('invalid arguments and missing configurations return 1', async t => {
@@ -126,7 +145,7 @@ test('invalid arguments and missing configurations return 1', async t => {
   await writeFile(file, JSON.stringify([row('baseline')]));
   for (const args of [[], ['--input', file, '--url', 'unused'], ['--input', file, '--min-strata', '0'],
     ['--input', file, '--min-papers', '1.2'], ['--input', file, '--min-papers', '0'],
-    ['--input', file, '--split-map', file], ['--input', file, '--split', 'val'],
+    ['--input', file, '--key-kind', 'mixed'], ['--input', file, '--split-map', file], ['--input', file, '--split', 'val'],
     ['--input', file, '--split-map', file, '--split', 'all'],
     ['--input', file, '--champion', 'missing'], ['--input', file, '--challenger', 'missing'],
     ['--input', file, '--champion', key('baseline'), '--challenger', 'missing']]) {

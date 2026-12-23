@@ -59,6 +59,42 @@ class AdjustedPValueGuardTests(unittest.TestCase):
             self.assertTrue(audit.has_multiple_testing_adjustment(cue), msg=cue)
         self.assertFalse(audit.has_multiple_testing_adjustment("Unadjusted two-tailed t-test p = 0.25"))
 
+    def test_negated_adjustment_keeps_the_warning(self):
+        for text in (
+            "No correction for multiple comparisons (Bonferroni) was applied",
+            "Bonferroni correction was not implemented",
+            "without multiple-testing correction",
+            "non-adjusted p = 0.25",
+            "Bonferroni adjustment has not been made; FDR was not used",
+            "다중 비교 보정 없음",
+            "다중 비교 보정을 시행하지 않았다",
+        ):
+            self.assertFalse(audit.has_multiple_testing_adjustment(text), msg=text)
+        for text in (
+            "Tukey was not used; Bonferroni-adjusted p = 0.11",
+            "Groups did not differ. Holm correction was applied",
+            "Bonferroni-adjusted p = 0.11. Age was not adjusted",
+        ):
+            self.assertTrue(audit.has_multiple_testing_adjustment(text), msg=text)
+        cue = "t(28) = 2.50, p = 0.11, "
+        for note, expected in (("Bonferroni correction was not implemented", 1), ("Bonferroni correction applied", 0)):
+            sigs = audit._scan_stat_pvalues(cue + note, 0)
+            self.assertEqual(len([s for s in sigs if s["kind"] == "stat_pvalue_mismatch"]), expected, msg=note)
+
+    def test_sum_tolerance_follows_each_printed_precision(self):
+        def warns(summands, total):
+            return audit._summand_check([audit._parse_plain_number(s) for s in summands], total, 0, "t", "Total", "column") is not None
+
+        for summands, total, expected in (
+            (("1", "2.34"), "99.99", True),
+            (("1.2", "2.34"), "3.58", False),
+            (("1.2", "2.34"), "3.61", True),
+            (("1", "2.34"), "3.34", False),
+            (("10", "20"), "31", True),
+            (("10", "20"), "30", False),
+        ):
+            self.assertEqual(warns(summands, total), expected, msg=(summands, total))
+
     def test_adjusted_p_guard_and_impossible_downward_claim(self):
         doc = pymupdf.open()
         p0 = doc.new_page(width=595, height=842)

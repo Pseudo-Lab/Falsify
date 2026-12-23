@@ -13,6 +13,8 @@ const run = (wr, changes = {}, grade = {}) => ({
   maxCalls: 10, engineVersion: 'v1', durationSec: 100, ...changes,
   grade: { weightedRecall: wr, strictRecall: wr, effectivePrecision: 0.8, unmatched: 100, ...grade },
 });
+const six = value => Array(6).fill(value);
+const challenger = report => report.judgments.find(j => j.verdict !== 'CHAMPION');
 const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-10, String(actual));
 
 const control = (model, paperSlot, cleanFlagCount) => run(1, {
@@ -51,14 +53,19 @@ test('key kinds default to synthetic and filtering keeps controls in both views 
 });
 
 test('a synthetic REJECT and a natural HOLD never combine into a false PROMOTE', () => {
-  const rows = [1, 2, 3].flatMap(paperSlot => [
+  const rows = [1, 2, 3, 4, 5, 6].flatMap(paperSlot => [
     run(.5, { model: 'a', paperSlot }), run(.4, { model: 'b', paperSlot }),
     run(.4, { model: 'a', paperSlot }, natural), run(.8, { model: 'b', paperSlot }, natural)]);
-  const judge = list => A.rankAndJudge(A.aggregateConfigs(list), list, A.configKeyOf(rows[0])).judgments.find(j => j.verdict !== 'CHAMPION');
-  assert.equal(judge(rows).verdict, 'PROMOTE', 'unfiltered rows show the hazard');
+  const judge = (list, opts) => challenger(A.rankAndJudge(A.aggregateConfigs(list), list, A.configKeyOf(rows[0]), opts));
+  const mixed = judge(rows);
+  assert.deepEqual([mixed.verdict, mixed.reason, mixed.keyKind, mixed.dSR], ['HOLD', '정답지 유형 혼합', null, null]);
+  assert.equal(judge(rows, { requireCi: false, minStrata: 1 }).reason, '정답지 유형 혼합');
   const synthetic = judge(A.filterByKeyKind(rows)), partial = judge(A.filterByKeyKind(rows, 'natural-partial'));
-  assert.deepEqual([synthetic.verdict, synthetic.dWR], ['REJECT', -.1]);
-  assert.deepEqual([partial.verdict, partial.dWR, partial.dPrec, partial.reason], ['HOLD', .4, null, '정밀도 비교 불가']);
+  assert.deepEqual([synthetic.verdict, synthetic.dWR, synthetic.keyKind], ['REJECT', -.1, 'synthetic-complete']);
+  assert.deepEqual([partial.verdict, partial.dWR, partial.dPrec, partial.reason, partial.keyKind],
+    ['PROMOTE', .4, null, '자연 재현율 개선 (탐색)', 'natural-partial']);
+  assert.deepEqual(judge(rows, { keyKind: 'synthetic-complete' }), synthetic);
+  assert.deepEqual(judge(rows, { keyKind: 'natural-partial' }), partial);
 });
 
 test('bootstrap is reproducible and requires two paper deltas', () => {
@@ -71,32 +78,118 @@ test('bootstrap is reproducible and requires two paper deltas', () => {
 });
 
 function strict(values, { controls = [control('a', 7, 0), control('b', 7, 0)], precision = .8,
-  durationSec = 100, minPapers = 3 } = {}) {
+  durationSec = 100, minPapers = 6 } = {}) {
   const rows = values.flatMap((wr, paperSlot) => [run(.5, { model: 'a', paperSlot }),
     ...[wr].flat().map(x => run(x, { model: 'b', paperSlot, durationSec }, { effectivePrecision: precision }))]).concat(controls);
-  const report = A.rankAndJudge(A.aggregateConfigs(rows), rows, A.configKeyOf(rows[0]), { requireCi: true, minPapers });
-  return report.judgments.find(j => j.verdict !== 'CHAMPION');
+  return challenger(A.rankAndJudge(A.aggregateConfigs(rows), rows, A.configKeyOf(rows[0]), { requireCleanControl: true, minPapers }));
 }
 
 test('strict decisions prioritize shared clean samples, rejection, precision and paired flag rate', () => {
   const controls = [control('a', 7, 0), control('b', 7, 1), control('b', 7, 0),
     control('a', 8, 0), control('b', 8, 0), control('b', 9, 3)];
   assert.equal(strict([.1], { controls: [] }).reason, '표본 부족');
-  assert.equal(strict([.1, .1, .1], { controls: controls.slice(1, 3) }).reason, '무결함 대조군 표본 부족');
-  assert.equal(strict([.1, .1, .1], { controls }).verdict, 'REJECT');
-  assert.equal(strict([.6, .6, .6], { controls, precision: null }).reason, '정밀도 비교 불가');
-  const j = strict([.6, .6, .6], { controls });
+  assert.equal(strict(six(.1), { controls: controls.slice(1, 3) }).reason, '무결함 대조군 표본 부족');
+  assert.equal(strict(six(.1)).verdict, 'REJECT');
+  assert.equal(strict(six(.6), { precision: null }).reason, '정밀도 비교 불가');
+  const j = strict(six(.6), { controls });
   assert.deepEqual([j.cleanK, j.dCleanFpr, j.reason], [2, .25, '무결함 대조군 FPR 증가']);
 });
 
-test('strict bootstrap averages repeats first and gates recall before efficiency', () => {
-  const j = strict([[.2, 1], .6], { minPapers: 2, precision: .85 });
-  assert.deepEqual([j.verdict, j.k, j.dWR_ci, j.dPrec_ci], ['PROMOTE', 2, [.1, .1], [.05, .05]]);
-  assert.equal(strict([.6], { minPapers: 1 }).reason, '95% CI 하한 미달');
+test('strict decisions average repeats first and gate recall before efficiency', () => {
+  const j = strict([[.2, 1], ...six(.6).slice(1)], { precision: .85 });
+  assert.deepEqual([j.verdict, j.k, j.dSR_ci, j.dWR_ci, j.dPrec_ci], ['PROMOTE', 6, [.1, .1], [.1, .1], [.05, .05]]);
+  assert.deepEqual([j.metricUsed, j.signFlipP, j.nonInferiorP], ['strictRecall', 1 / 64, 1 / 64]);
+  assert.equal(strict([.6], { minPapers: 1 }).reason, '유의수준 미달');
   const fast = { durationSec: 70 };
-  assert.equal(strict([.4, .6, .6], fast).reason, '95% CI 하한 미달');
-  assert.equal(strict([.4, .5, .6], fast).reason, '95% CI 비열등성 미달');
-  assert.equal(strict([.49, .5, .51], fast).verdict, 'PROMOTE');
+  assert.equal(strict([.3, .7, .6, .6, .6, .4], fast).reason, '유의수준 미달');
+  assert.equal(strict([.4, .5, .6, .4, .5, .6], fast).reason, '비열등성 미달');
+  assert.deepEqual([strict([.495, .5, .505, .495, .5, .505], fast)].map(x => [x.verdict, x.reason]), [['PROMOTE', '효율 개선']]);
+});
+
+test('sign-flip test is exact through 14 pairs, seeded beyond, and drops differences equal to the margin', () => {
+  assert.equal(A.pairedSignFlipP([]), 1);
+  assert.equal(A.pairedSignFlipP([.1, .1], { margin: .1 }), 1);
+  assert.equal(A.pairedSignFlipP(six(.1)), 1 / 64);
+  assert.equal(A.pairedSignFlipP([.1, .1, .1, 0]), 1 / 8);
+  assert.equal(A.pairedSignFlipP([3, -1, 2]), 2 / 8);
+  assert.equal(A.pairedSignFlipP(six(0), { margin: -.01 }), 1 / 64);
+  assert.equal(A.pairedSignFlipP(Array(14).fill(.1)), 2 ** -14);
+  const long = Array.from({ length: 20 }, (_, i) => i % 3 ? .1 : -.1);
+  assert.equal(A.pairedSignFlipP(long), A.pairedSignFlipP(long));
+  assert.notEqual(A.pairedSignFlipP(long), A.pairedSignFlipP(long, { seed: 7 }));
+  assert.equal(A.pairedSignFlipP(Array(40).fill(.1), { resamples: 99 }), 1 / 100);
+});
+
+// One champion row and one challenger row per paper; each entry gives the challenger's grade changes.
+function compare(grades, opts, base = {}) {
+  const rows = grades.flatMap((grade, paperSlot) => [run(.5, { paperSlot }, base), run(.5, { paperSlot, model: 'b' }, grade)]);
+  return challenger(A.rankAndJudge(A.aggregateConfigs(rows), rows, A.configKeyOf(rows[0]), opts));
+}
+
+test('a symmetric null is promoted in at most 3 percent of 4,000 trials with default options', () => {
+  let state = 12345;
+  const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 4294967296;
+  const normal = () => Math.sqrt(-2 * Math.log(1 - random())) * Math.cos(2 * Math.PI * random());
+  let promoted = 0;
+  for (let trial = 0; trial < 4000; trial++) {
+    const recall = Array.from({ length: 10 }, () => .5 + .18 * normal());
+    promoted += compare(recall.map(r => ({ strictRecall: r, weightedRecall: r }))).verdict === 'PROMOTE';
+  }
+  assert.ok(promoted > 0 && promoted / 4000 <= .03, String(promoted / 4000));
+});
+
+test('one recall metric decides each comparison and strict and weighted papers are never pooled', () => {
+  const both = { strictRecall: .9, weightedRecall: .9 }, weightedOnly = { strictRecall: null, weightedRecall: .9 };
+  const mixed = compare([both, both, both, weightedOnly, weightedOnly, weightedOnly]);
+  assert.deepEqual([mixed.metricUsed, mixed.k, mixed.verdict, mixed.reason, mixed.signFlipP], ['strictRecall', 3, 'HOLD', '표본 부족', 1 / 8]);
+  assert.deepEqual([mixed.dSR, mixed.dWR], [.4, .4]);
+  const oneArm = compare(six(weightedOnly));
+  assert.deepEqual([oneArm.metricUsed, oneArm.k, oneArm.verdict], ['strictRecall', 0, 'HOLD']);
+  const legacy = compare(six(weightedOnly), {}, { strictRecall: null });
+  assert.deepEqual([legacy.metricUsed, legacy.k, legacy.dSR, legacy.dSR_ci, legacy.verdict], ['weightedRecall', 6, null, null, 'PROMOTE']);
+  const partialCredit = compare(six({ strictRecall: .5, weightedRecall: .65 }));
+  assert.deepEqual([partialCredit.dSR, partialCredit.dWR, partialCredit.verdict], [0, .15, 'HOLD']);
+});
+
+test('natural-partial verdicts separate superiority, non-inferiority and regression at a 0.08 margin', () => {
+  const natural6 = (recall, opts) => {
+    const j = compare(six({ ...natural, strictRecall: recall, weightedRecall: recall }), opts, natural);
+    return [j.verdict, j.reason];
+  };
+  assert.deepEqual(natural6(.6), ['PROMOTE', '자연 재현율 개선 (탐색)']);
+  assert.deepEqual(natural6(.5), ['HOLD', '자연 비열등성 통과 (정밀도 미정의)']);
+  assert.deepEqual(natural6(.38), ['REJECT', '자연 재현율 하락']);
+  assert.deepEqual(natural6(.42), ['HOLD', '승격 기준 미달']);
+  assert.deepEqual(natural6(.38, { nonInferiorityMargin: .2 }), ['HOLD', '자연 비열등성 통과 (정밀도 미정의)']);
+});
+
+test('a precision drop without a confidence interval never rejects under the default gate', () => {
+  const drop = [{ effectivePrecision: .5 }, ...six({ effectivePrecision: null }).slice(1)];
+  const j = compare(drop);
+  assert.deepEqual([j.dPrec, j.dPrec_ci, j.verdict], [-.3, null, 'HOLD']);
+  assert.equal(compare(drop, { requireCi: false }).verdict, 'REJECT');
+});
+
+test('contradictory grades leave analytics and unrecorded clean flags are not counted as zero', () => {
+  const contradiction = run(1, {}, { contradiction: true });
+  assert.deepEqual([A.isScored(contradiction), A.keyKindOf(contradiction)], [false, null]);
+  assert.equal(A.isScored(run(1, {}, { contradiction: false })), true);
+  assert.equal(compare(six({ strictRecall: .9, weightedRecall: .9, contradiction: true })), undefined);
+  const missing = strict(six(.6), { controls: [control('a', 7, 0), control('b', 7, undefined)] });
+  assert.deepEqual([missing.cleanK, missing.dCleanFpr, missing.reason], [0, null, '무결함 대조군 표본 부족']);
+  const rows = [run(.5, { model: 'a' }), control('a', 7, undefined)];
+  assert.deepEqual(A.aggregateConfigs(rows)[0].cleanControl, { n: 0, flaggedRuns: 0, flagRate: null, meanFlags: null });
+});
+
+test('the brief reports the deciding recall metric with its p-value', () => {
+  const brief = (challengerGrade, base) => {
+    const rows = six(0).flatMap((_, paperSlot) => [run(.5, { paperSlot }, base), run(.5, { paperSlot, model: 'b' }, challengerGrade)]);
+    const report = A.rankAndJudge(A.aggregateConfigs(rows), rows, A.configKeyOf(rows[0]));
+    const weaknesses = A.analyzeWeaknesses(rows);
+    return A.formatImprovementBrief({ ...report, effects: [], weaknesses, recommendation: A.recommendSingleFactorAb(report.leaderboard[0], [], weaknesses) });
+  };
+  assert.match(brief({ strictRecall: .6, weightedRecall: .9 }), /논문 6편 · Δ엄격 재현율 0\.100 · 개선 p 0\.0156 · Δ정밀도 0\.000/);
+  assert.match(brief({ strictRecall: null, weightedRecall: .9 }, { strictRecall: null }), /논문 6편 · Δ재현율 0\.400 · 개선 p 0\.0156/);
 });
 
 test('frozen UMD API exposes the same ten configuration axes in both environments', async () => {
@@ -167,7 +260,7 @@ test('pooled effects average repeats first and refuse confounded strata', () => 
   near(c.deltaUnmatched, -12.5);
 });
 
-function judge(wr, precision, changes = {}, grade = {}, opts = {}, count = 3) {
+function judge(wr, precision, changes = {}, grade = {}, opts = {}, count = 6) {
   const rows = Array.from({ length: count }, (_, paperSlot) => [
     run(.5, { paperSlot }), run(wr, { paperSlot, model: 'b', ...changes }, { effectivePrecision: precision, ...grade }),
   ]).flat();
@@ -190,8 +283,10 @@ test('rejection precedes speed gains and missing precision blocks promotion', ()
 
 test('only finite recall pairs count, and minimum strata and version filtering are configurable', () => {
   assert.equal(judge(null, .9).k, 0);
-  assert.equal(judge(.9, .9, {}, {}, {}, 2).verdict, 'HOLD');
-  assert.equal(judge(.9, .9, {}, {}, { minStrata: 2 }, 2).verdict, 'PROMOTE');
+  assert.equal(judge(.9, .9, {}, {}, {}, 5).reason, '표본 부족');
+  assert.equal(judge(.9, .9, {}, {}, { minStrata: 5 }, 5).reason, '유의수준 미달');
+  assert.equal(judge(.9, .9, {}, {}, { minStrata: 5, alpha: .05 }, 5).verdict, 'PROMOTE');
+  assert.equal(judge(.9, .9, {}, {}, { minStrata: 2, requireCi: false }, 2).verdict, 'PROMOTE');
   assert.equal(judge(.9, .9, { engineVersion: '' }).verdict, 'PROMOTE');
   assert.equal(judge(.9, .9, { engineVersion: '' }, {}, { requireEngineVersion: true }).k, 0);
   const rows = [run(.9, { engineVersion: '' }), run(.5)];

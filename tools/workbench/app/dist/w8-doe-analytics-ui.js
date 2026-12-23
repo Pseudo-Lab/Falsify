@@ -10,11 +10,13 @@
   const num = x => finite(x) ? String(+x.toFixed(2)) : '—';
   const pct = x => finite(x) ? (100 * x).toFixed(1) + '%' : '—';
   const delta = x => finite(x) ? (x > 0 ? '+' : '') + pct(x) + 'p' : '—';
+  const pValue = x => finite(x) ? x.toFixed(4) : '—';
   const secs = x => finite(x) ? num(x) + '초' : '—';
   const gradingHint = '채점 완료 이력이 쌓이면 산점도와 1차 파레토 전선이 표시됩니다. 배치 DOE에서 Confluence 연결 후 자동 채점하거나 기존 완료 실행의 [재채점]을 눌러 주세요.';
 
   const VERDICT_TEXT = { CHAMPION: '기준 (CHAMPION)', PROMOTE: '승격 (PROMOTE)', HOLD: '보류 (HOLD)', REJECT: '제외 (REJECT)' };
   const verdictText = v => VERDICT_TEXT[v] || v;
+  const devNote = '탐색·개발(Dev) 비교용 · 엄격 재현율(strictRecall) 쌍체 부호뒤집기 검정(최소 6편) — 정식 승격은 봉인 금고에서 확정해요.';
   // Entries on the same pixel fan out on a circle whose center is first pulled inside the axes.
   function spreadOverlaps(entries) {
     const groups = new Map(), keyOf = e => Math.round(e.x) + ':' + Math.round(e.y);
@@ -216,7 +218,8 @@
       const j = report.judgments.find(row => row.configKey === c.configKey);
       inspector.replaceChildren(el('strong', {}, c.label), el('div', {}, metrics(c)),
         el('div', {}, '논문 ' + c.paperCount + '편 · 엄격 재현율 ' + pct(c.strictRecall.mean) + ' · 미매칭 ' + num(c.unmatched.mean)
-          + ' · 파레토 ' + flags(c) + ' · ' + verdictText(j.verdict) + ' (' + j.reason + ')'),
+          + ' · 파레토 ' + flags(c) + ' · ' + verdictText(j.verdict) + ' (' + j.reason + ')'
+          + (finite(j.dSR) ? ' · Δ엄격 재현율 ' + delta(j.dSR) : '') + (finite(j.signFlipP) ? ' · 개선 p ' + pValue(j.signFlipP) : '')),
         el('small', {}, '실선은 1차 파레토 전선, 점선 테두리는 기준 설정입니다. 점을 선택해 설정별 지표를 확인하세요.'));
     }
 
@@ -240,10 +243,10 @@
         choose.setAttribute('aria-label', c.label + ' 기준 선택');
         choose.disabled = c === champion;
         return [c.label, flags(c), c.scoredN + '/' + c.n, pct(c.weightedRecall.mean), pct(c.effectivePrecision.mean),
-          secs(c.durationSec.median), j.k, delta(j.dWR), delta(j.dPrec), badge, choose];
+          secs(c.durationSec.median), j.k, delta(j.dWR), delta(j.dSR), pValue(j.signFlipP), delta(j.dPrec), badge, choose];
       });
-      board.replaceChildren(table('Champion vs Challenger 리더보드',
-        ['설정', '파레토', '채점/전체', '가중재현율', '정밀도', '중앙 소요', '비교 k', 'Δ재현율', 'Δ정밀도', '판정', '기준'], rows));
+      board.replaceChildren(el('p', { className: 'w8-doe-note' }, devNote), table('Champion vs Challenger 리더보드',
+        ['설정', '파레토', '채점/전체', '가중재현율', '정밀도', '중앙 소요', '비교 k', 'Δ가중재현율', 'Δ엄격재현율', '개선 p', 'Δ정밀도', '판정', '기준'], rows));
     }
     function diagnostics() {
       const s = weaknesses.signals;
@@ -276,7 +279,7 @@
     function rank(key) {
       const graded = configs.filter(c => c.scoredN);
       const current = graded.find(c => c.configKey === key);
-      report = graded.length ? analytics.rankAndJudge(graded, activeRuns, current?.configKey) : { leaderboard: [] };
+      report = graded.length ? analytics.rankAndJudge(graded, activeRuns, current?.configKey, { keyKind }) : { leaderboard: [] };
       champion = selected = report.leaderboard.find(c => c.configKey === report.championKey);
       apply.disabled = copy.disabled = !champion;
       message.textContent = champion ? '추천 변경 요인 · ' + recommend().factor : '';
@@ -284,7 +287,7 @@
     }
     function historyRow(r) {
       const grade = analytics.isScored(r) ? r.grade : null;
-      const recall = analytics.isCleanControl(r) ? '무결함 대조 (지적 ' + (r.grade.cleanFlagCount ?? 0) + ')' : pct(grade?.weightedRecall);
+      const recall = analytics.isCleanControl(r) ? '무결함 대조 (지적 ' + (finite(r.grade.cleanFlagCount) ? r.grade.cleanFlagCount : '미기록') + ')' : pct(grade?.weightedRecall);
       const options = [r.twoPassReq && '2P', r.useVisualReq && 'V', r.externalOracleReq && 'O', r.teamUpReq && 'T', r.codeVerifyReq && 'C'].filter(Boolean);
       const total = r.usage ? (r.usage.inputTokens || 0) + (r.usage.outputTokens || 0) : null;
       return [r.completedAt, r.paperSlot, r.model, r.promptLabel, options.join(' · ') || '—', r.findingCount,

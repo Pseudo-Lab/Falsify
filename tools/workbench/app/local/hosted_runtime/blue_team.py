@@ -171,7 +171,8 @@ def _parallel(roles, acc, options):
     return results
 
 
-def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverage, code_verify, code_verifier):
+def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverage, code_verify, code_verifier,
+          refuted_out=None):
     limits = blue.review_limits.for_data(data)
     segments, room = data['segments'], limits['blue_max_prompt']
     verify = coverage['verifyPass'] = dict(attempted=False, applied=False, pass1Count=len(parts[0]), pass2Count=0)
@@ -216,7 +217,8 @@ def _tail(data, parts, picks, selection, acc, budget, factories, visual, coverag
     policy, _ = blue._blue_policy(data['harness'], blue.paper_context(data))
     return blue._adjudicate(parts, segments, occ, limits, None, blue.result_schema(limits, occ),
                             partial(invoke, model, effort), room, verify, policy=policy,
-                            final=blue._blue_final_instruction(limits), requested=model, cross_family=cross)
+                            final=blue._blue_final_instruction(limits), requested=model, cross_family=cross,
+                            refuted_out=refuted_out)
 
 
 def _combine(data, results, picks, acc, tail):
@@ -230,7 +232,8 @@ def _combine(data, results, picks, acc, tail):
     coverage = dict(complete=not failed, batchStatuses=statuses)
     if 'visual_citation' in results and 'visual' in results['visual_citation']['coverage']:
         coverage['visual'] = results['visual_citation']['coverage']['visual']
-    findings, rejected, unresolved = tail(parts, coverage=coverage)
+    refuted = []
+    findings, rejected, unresolved = tail(parts, coverage=coverage, refuted_out=refuted)
     status, model_status, _ = blue._hosted_batch_outcome(statuses, findings, rejected, unresolved, not failed)
     if failed and model_status != 'refusal':
         model_status = 'abstain'
@@ -244,9 +247,12 @@ def _combine(data, results, picks, acc, tail):
     provider = dict(id=harness.selection(h)['provider'], models=sorted(acc.models), requestId=acc.request_id)
     acc.required = acc.calls
     acc.report('finalizing')
-    return dict(schema=blue.VERSION, revision=data['revision'], sourceHash=data['sourceHash'], status=status,
-                findings=findings, usage=acc.usage, provider=provider, coverage=coverage, isolation=blue.ISOLATION,
-                harness=h, harnessHash=digest, model=harness.model_label(h), **harness.record(h))
+    result = dict(schema=blue.VERSION, revision=data['revision'], sourceHash=data['sourceHash'], status=status,
+                  findings=findings, usage=acc.usage, provider=provider, coverage=coverage, isolation=blue.ISOLATION,
+                  harness=h, harnessHash=digest, model=harness.model_label(h), **harness.record(h))
+    if refuted and coverage['verifyPass']['applied']:
+        result['refutedCandidates'] = list(refuted)
+    return result
 
 
 def run_team_review(data, progress, cancelled, *, available_models, efforts, cli_socket=None, backend_factory=None,

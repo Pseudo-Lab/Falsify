@@ -82,21 +82,78 @@ class ReplayTests(unittest.TestCase):
                  ('max(abs(exp(log(est) - z*se) - ciLo), abs(exp(log(est) + z*se) - ciHi))',
                   2 * math.exp(-.5), 2 * math.exp(.5))]
         for formula, lo, hi in cases:
-            for a, b in ((0, 0), (.01, 0), (0, -.01)):
+            for a, b in ((0, 0), (.1, 0), (0, -.1)):
                 variables = dict(point=2, est=2, z=2, se=.25, ciLo=lo+a, ciHi=hi+b)
                 self.assertEqual(expr(formula, 0.0, varsJson=json.dumps(variables))['discrepancy'], bool(a or b))
+        for lo, wrong in (('1.5000', False), ('1.5100', True)):  # the stated precision of se decides what is detectable
+            raw = '{"point":2,"z":2,"se":%s,"ciLo":' + lo + ',"ciHi":2.5000}'
+            self.assertEqual(expr(cases[0][0], 0.0, varsJson=raw % '0.2500')['discrepancy'], wrong)
+            self.assertFalse(expr(cases[0][0], 0.0, varsJson=raw % '0.25')['discrepancy'])
 
-    def test_expr_precision_defaults_and_absolute_tolerance(self):
-        self.assertFalse(expr('1.0050000009', 1, reportedDecimals=None, absTol=None)['discrepancy'])
+    def test_expr_precision_defaults_and_ignored_absolute_tolerance(self):
+        self.assertFalse(expr('1.005', 1, reportedDecimals=None, absTol=None)['discrepancy'])
+        self.assertTrue(expr('1.0050000009', 1, reportedDecimals=None, absTol=None)['discrepancy'])
         self.assertTrue(expr('1.005000002', 1)['discrepancy'])
         self.assertFalse(expr('1.5', 1, reportedDecimals=0)['discrepancy'])
-        self.assertFalse(expr('1.25', 1, absTol=.25)['discrepancy'])
+        self.assertTrue(expr('1.25', 1, absTol=.25)['discrepancy'])
+        self.assertTrue(expr('30.8', 54, absTol=30)['discrepancy'])
+        self.assertEqual(expr('1', 1, absTol=-1)['error'], 'invalid_spec')
+
+    def test_inputs_carry_their_stated_precision(self):
+        for formula, raw, reported, wrong in [
+                ('a/b', '{"a":1.2,"b":0.7}', 1.68, False), ('a/b', '{"a":1.2000,"b":0.7000}', 1.68, True),
+                ('0.3+0.3+0.3', None, .99, False), ('0.3+0.3+0.3', '{}', 1.06, True),
+                ('0.5*x', '{"x":10}', 5.5, True), ('a-b', '{"a":1.5,"b":1.2}', .4, False)]:
+            with self.subTest(formula=formula, raw=raw):
+                self.assertEqual(expr(formula, reported, varsJson=raw)['discrepancy'], wrong)
+        self.assertTrue(expr('x*3', 31, varsJson='{"x":10}')['discrepancy'])
+        self.assertFalse(expr('x*3', 30.1, varsJson='{"x":10}', inputDecimals=1)['discrepancy'])
+
+    def test_exact_integers_never_pass_through_floats(self):
+        big = 2**53
+        self.assertTrue(expr('2**53+1', big, reportedDecimals=0)['discrepancy'])
+        self.assertFalse(expr('2**53+1', big + 1, reportedDecimals=0)['discrepancy'])
+        spec = dict(op='sum', values=[big, 1], inputDecimals=0)
+        self.assertTrue(run_numeric_check(dict(spec, reported=big))['discrepancy'])
+        self.assertFalse(run_numeric_check(dict(spec, reported=big + 1))['discrepancy'])
+        counts = list(range(10, 30))
+        for reported, wrong in ((390, False), (399, True), (390.0, False), (399.0, True)):
+            result = run_numeric_check(dict(op='sum', values=counts, reported=reported))
+            self.assertEqual(result['discrepancy'], wrong)
+
+    def test_interval_bounds_contain_every_corner(self):
+        raw = '{"x":-0.1,"y":2.5,"z":0.5}'
+        corners = [dict(x=x, y=y, z=z) for x in (-.15, -.1, -.05) for y in (2.45, 2.5, 2.55) for z in (.45, .5, .55)]
+        for formula in ('x+y-z', '-x*y/z', '+x', 'abs(x)', 'min(x,y)', 'max(x,z)', 'sqrt(y)', 'log(y)', 'log10(y)',
+                        'log2(z)', 'exp(x)', 'erf(x)', 'erfc(x)', 'floor(y)', 'ceil(y)', 'round(y)', 'round(y,1)',
+                        'x**0', 'x**2', 'x**3', 'y**-2', 'x**-1', 'floor(y)//2', 'y*sin(1)', '(x+z)*2**.5'):
+            with self.subTest(formula=formula):
+                lo, hi = expr(formula, varsJson=raw)['computedRange']
+                for corner in corners:
+                    value = eval_safe_expr(formula, corner)
+                    self.assertTrue(lo <= value <= hi, (lo, value, hi))
+        lo, hi = expr('x**2', varsJson='{"x":0.0}')['computedRange']
+        self.assertTrue(-1e-300 < lo <= 0 and .0025 <= hi < .00251)
+        self.assertEqual(expr('abs(x)', varsJson='{"x":0.0}')['computedRange'][0], math.nextafter(0, -1))
+
+    def test_uncertain_inputs_reject_unsound_operations(self):
+        for formula in ('sin(x)', 'cos(x)', 'tan(x)', 'x//2', 'x%2', 'lgamma(x)', 'log(x,2)', 'x**.5', 'x**2.0', '2**x'):
+            result = expr(formula, varsJson='{"x":3.5}')
+            self.assertEqual((result['error'], result['reason']), ('invalid_spec', 'unsupported_interval_op'), formula)
+            self.assertTrue(expr(formula, varsJson='{"x":3}')['ok'], formula)
+        for formula, x, error in (('1/x', '0.0', 'math_domain'), ('x**-2', '0.0', 'math_domain'),
+                                  ('sqrt(x)', '0.0', 'math_domain'), ('1/x', '0.04', None), ('x**-2', '-0.1', None),
+                                  ('sqrt(x)', '0.1', None), ('log(x)', '0.1', None)):
+            self.assertEqual(expr(formula, varsJson='{"x":%s}' % x).get('error'), error, (formula, x))
+        self.assertEqual(expr('x', varsJson='{"x":1e-99999999999999999999}')['error'], 'invalid_spec')
 
     def test_sum_propagates_rounding(self):
         spec = dict(op='sum', values=[.33]*3, reported=1.01)
         self.assertFalse(run_numeric_check(spec)['discrepancy'])
         self.assertTrue(run_numeric_check(dict(spec, inputDecimals=3))['discrepancy'])
-        self.assertFalse(run_numeric_check(dict(spec, inputDecimals=3, absTol=.03))['discrepancy'])
+        self.assertTrue(run_numeric_check(dict(spec, inputDecimals=3, absTol=.03))['discrepancy'])
+        self.assertFalse(run_numeric_check(dict(op='sum', values=[1.2, 2.34], reported=3.58))['discrepancy'])
+        self.assertTrue(run_numeric_check(dict(op='sum', values=[1.2, 2.34], reported=3.61))['discrepancy'])
         self.assertTrue(run_numeric_check(dict(spec, reported=1.011))['discrepancy'])
         self.assertEqual(run_numeric_check(dict(spec, values=[1e16, 1, -1e16]))['computed'], 1)
         self.assertTrue(run_numeric_check(dict(spec, values=[1]*200))['ok'])
