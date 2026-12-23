@@ -173,6 +173,7 @@ function createHistoryHarness({
   };
 
   let isConn = connected;
+  let gen = 1;
   const calls = {
     historyList: [],
     historyDetail: [],
@@ -185,6 +186,7 @@ function createHistoryHarness({
 
   const team = {
     isConnected: () => isConn,
+    connectionGeneration: () => gen,
     historyList: async (source, opts) => {
       calls.historyList.push({ source, opts });
       return historyList(source, opts);
@@ -257,6 +259,12 @@ function createHistoryHarness({
     doc,
     calls,
     setConnected(v) { isConn = v; },
+    // Sign-in change as w8-team.js reports it: the connection number moves first, then the event.
+    emitTeamAuth(status) {
+      gen += 1;
+      isConn = status === 'connected';
+      doc.dispatchEvent(new CustomEvent('falsify:w8-team-auth', { detail: { status, connectionGen: gen } }));
+    },
     setPanelHidden(v) { nodes['w8-library-panel'].hidden = v; },
     emitSyncState(stateName) {
       nodes['w8-sync'].dataset.syncState = stateName;
@@ -807,5 +815,85 @@ test('page-2 retry preserves page 1, Markdown preview caches and stays inert, an
   badPdfBtn.click();
   await until(() => h.nodes['w8-history-detail'].findAll(n => n.className.includes('w8-library-notice')).length === 1, 'pdf error notice shown');
   assert.equal(h.calls.openFile.length, 0);
+  h.history.destroy();
+});
+
+test('gaining the Jira scope keeps the open Confluence page and its one-click Jira send', async () => {
+  let h = null;
+  let granted = false;
+  const page = { id: 'p-1', title: 'T', url: SITE + '/wiki/pages/p-1', updatedAt: '', kind: 'page' };
+  const signIn = async () => { h.emitTeamAuth('connected'); return { connected: true }; };
+  h = createHistoryHarness({
+    historyList: async () => ({ items: [page], nextCursor: null }),
+    historyDetail: async () => ({ ...page, text: 'body', links: [], attachments: [], nextAttachmentCursor: null }),
+    historyJiraLink: async body => {
+      if (!granted) throw makeErr('jira_scope_required', 403, 'scope required');
+      return { issueKey: body.issueKey, issueUrl: SITE + '/browse/' + body.issueKey };
+    },
+    connectHistory: signIn,
+    connect: async () => { granted = true; return signIn(); },
+  });
+  const confluence = () => h.history.state().sources.confluence;
+  h.nodes['w8-history-tab-confluence'].click();
+  await until(() => confluence().items.length === 1, 'confluence loaded');
+  await h.history.openItem('confluence', 'p-1');
+
+  await h.history.connectJira();
+  assert.equal(h.calls.connectHistory.length, 1);
+  h.emitSyncState('synced');
+  assert.equal(confluence().detail?.id, 'p-1');
+
+  const pattern = { key: 'type:numeric', label: 'L', summary: 'S', revisionSha256: '' };
+  const result = await h.history.sendJiraLink('p-1', { issueKey: 'FLS-18', pattern });
+  assert.equal(result?.issueKey, 'FLS-18');
+  assert.equal(h.calls.connect.length, 1);
+  assert.equal(h.calls.historyJiraLink.length, 2);
+  h.emitSyncState('connected');
+  assert.equal(confluence().detail?.id, 'p-1');
+  assert.equal(h.history.state().activeSource, 'confluence');
+  assert.equal(h.calls.historyList.filter(c => c.source === 'confluence').length, 1, 'no reload');
+  h.history.destroy();
+});
+
+test('an account switch elsewhere replaces the open list, and a sign-out or expiry clears it', async () => {
+  let account = 'a';
+  const page = () => ({ id: account + '-1', title: 'Page ' + account, url: SITE + '/wiki/pages/' + account, updatedAt: '', kind: 'page' });
+  const h = createHistoryHarness({
+    historyList: async () => ({ items: [page()], nextCursor: null }),
+    historyDetail: async () => ({ ...page(), text: 'body', links: [], attachments: [], nextAttachmentCursor: null }),
+  });
+  const confluence = () => h.history.state().sources.confluence;
+  const openFirst = async () => {
+    await until(() => confluence().items[0]?.id === account + '-1', 'list of account ' + account);
+    await h.history.openItem('confluence', account + '-1');
+    assert.equal(h.nodes['w8-history-detail'].hidden, false);
+  };
+  const assertCleared = () => {
+    assert.equal(confluence().items.length, 0);
+    assert.equal(confluence().detail, null);
+    assert.equal(h.nodes['w8-history-list'].children.length, 0);
+    assert.equal(h.nodes['w8-history-detail'].hidden, true);
+  };
+  h.nodes['w8-history-tab-confluence'].click();
+  await openFirst();
+
+  account = 'b';
+  h.emitTeamAuth('connected');
+  assertCleared();
+  await until(() => h.nodes['w8-history-list'].children.length === 1, 'new account list is on screen');
+  assert.equal(h.history.state().activeSource, 'confluence');
+  await openFirst();
+
+  h.emitTeamAuth('disconnected');
+  assertCleared();
+  assert.equal(h.history.state().authExpired, false);
+
+  h.emitTeamAuth('connected');
+  h.nodes['w8-history-tab-confluence'].click();
+  await openFirst();
+  h.emitTeamAuth('expired');
+  h.emitSyncState('disconnected');
+  assertCleared();
+  assert.match(h.nodes['w8-history-status'].textContent, /만료/, 'the sync bar with no paper open keeps the expiry notice');
   h.history.destroy();
 });

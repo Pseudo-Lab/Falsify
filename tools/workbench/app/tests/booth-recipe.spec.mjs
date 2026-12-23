@@ -548,8 +548,8 @@ function wbRecipe(overrides = {}) {
   return good({paperId: LOCAL_ID, source: 'my-ai', ...overrides});
 }
 
-test('recipe results and a chosen find hit survive republication but never follow a different paper', async () => {
-  const nodes = [], listeners = {};
+function fakeEditDocument() {
+  const nodes = [], listeners = {}, events = [];
   function node(tag) {
     const n = {
       tag, children: [], on: {}, hidden: false,
@@ -557,6 +557,7 @@ test('recipe results and a chosen find hit survive republication but never follo
       setAttribute(key, value) { this[key] = value; },
       append(...kids) { this.children.push(...kids); },
       addEventListener(type, fn) { this.on[type] = fn; },
+      querySelector() { return null; },
       remove() {},
     };
     nodes.push(n);
@@ -568,7 +569,13 @@ test('recipe results and a chosen find hit survive republication but never follo
     documentElement: {dataset: {w8Workbench: '', boothStep: 'edit'}},
     getElementById: byId, createElement: node, createTextNode: text => ({text}),
     addEventListener(type, fn) { listeners[type] = fn; },
+    dispatchEvent(event) { events.push(event); },
   };
+  return {nodes, listeners, events, byId, document};
+}
+
+test('recipe results and a chosen find hit survive republication but never follow a different paper', async () => {
+  const {nodes, listeners, byId, document} = fakeEditDocument();
   const src = {fileHash: 'a'.repeat(64), file: {}, pages: PAGES};
   const workspace = {getSource: () => src};
   const {recipe, edits} = load({document, addEventListener() {}, FalsifyPaperWorkspace: workspace});
@@ -666,4 +673,25 @@ test('workbench apply places a multi-line find as one edit covering both lines',
   assert.equal(stored.newText, '0.07 GPT Score');
   assert.match(stored.originalText, /^0\.70\s+GPT Score$/);
   assert.deepEqual(stored.rects.map(r => r.y), [0.15, 0.20], 'one rect on each line');
+});
+
+test('settling a fix row by hand dispatches falsify:recipe-fix with the updated counts and its edit', async () => {
+  const {nodes, events, document} = fakeEditDocument();
+  const workspace = {getSource: () => ({fileHash: 'a'.repeat(64), file: {}, pages: PAGES})};
+  const {recipe, edits} = load({document, CustomEvent, addEventListener() {}, FalsifyPaperWorkspace: workspace});
+  const outcome = await recipe.apply(wbRecipe({edits: [
+    {find: 'agrees best', replace: 'agrees least'}, {find: 'not in the paper', replace: 'x'},
+  ]}));
+  assert.deepEqual([outcome.applied.length, outcome.unresolved.length], [0, 2]);
+  await new Promise(resolve => setTimeout(resolve, 20)); // a prefilled row lists its hits on a timer
+  const rowHits = nodes.filter(n => n.className === 'booth-find-hits')[1];
+  assert.equal(events.filter(e => e.type === 'falsify:recipe-fix').length, 0);
+  rowHits.children[0].on.click();
+
+  const fixes = events.filter(e => e.type === 'falsify:recipe-fix');
+  assert.equal(fixes.length, 1);
+  const {applied, unresolved, edit, result} = fixes[0].detail;
+  assert.deepEqual([applied, unresolved], [1, 1]);
+  assert.equal(edit, outcome.unresolved[0].edit, 'the very edit object 내 AI got back from apply()');
+  assert.equal(result.id, edits.list()[0].id);
 });

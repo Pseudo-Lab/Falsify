@@ -510,7 +510,7 @@
       storage.setItem(SESSION_KEY, JSON.stringify({ session: token, expiresAt, ...(savedAuthBase ? { authBase: savedAuthBase } : {}) }));
       state.session = { token, expiresAt };
       if (savedAuthBase) state.authBase = savedAuthBase;
-      if (newConnection) bumpConnectionGen();
+      if (newConnection) { bumpConnectionGen(); emitAuthEvent('connected'); }
       return true;
     }
 
@@ -532,12 +532,30 @@
       }
     }
 
-    function clearCachedSession() {
+    function clearCachedSession(reason = 'expired') {
       state.session = null;
       state.authBase = '';
       try { storage?.removeItem(SESSION_KEY); storage?.removeItem(CACHE_KEY); } catch {}
       bumpConnectionGen();
+      emitAuthEvent(reason);
     }
+
+    function emitAuthEvent(status) {
+      const EventCtor = win?.CustomEvent || (typeof CustomEvent === 'function' ? CustomEvent : null);
+      if (!EventCtor || typeof doc?.dispatchEvent !== 'function') return;
+      try { doc.dispatchEvent(new EventCtor('falsify:w8-team-auth', { detail: { status, connectionGen: state.connectionGen } })); } catch {}
+    }
+
+    // Another tab signed out or in: drop this tab's copy of the old session and tell the page.
+    function handleStorageEvent(event) {
+      if (![SESSION_KEY, CONNECTION_GEN_KEY, null].includes(event?.key)) return;
+      const prevGen = state.connectionGen;
+      const prevConnected = Boolean(state.session);
+      syncSharedConnection();
+      if (state.connectionGen === prevGen && Boolean(state.session) === prevConnected) return;
+      emitAuthEvent(isConnected() ? 'connected' : 'disconnected');
+    }
+    if (typeof win?.addEventListener === 'function') win.addEventListener('storage', handleStorageEvent);
 
     function isConnected() {
       syncSharedConnection();
@@ -960,7 +978,7 @@
     function disconnect() {
       state.stamp++;
       if (state.pending) { closePopup(state.pending.popup); clearPending(); }
-      clearCachedSession();
+      clearCachedSession('disconnected');
     }
 
     async function refreshOrUpgrade(stamp, autoConnect, forceReconnect, onStatus) {

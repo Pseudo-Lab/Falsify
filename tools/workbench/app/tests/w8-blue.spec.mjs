@@ -2925,3 +2925,166 @@ test('single BLUE displays anonymous server queue load and hides silently when u
   assert.equal(hErr.host.querySelector('#w8-blue-server-queue').hidden, true);
   hErr.handle.destroy();
 });
+
+const capsOr = respond => rec => rec.path === '/v1/ai/capabilities' ? { status: 200, body: CAPS } : respond(rec);
+function pendingJobStorage(){
+  const schema = W8Blue.PENDING_STORE_KEY;
+  return makeStorage({ [schema]: JSON.stringify({ schema,
+    jobs: [{ id: 'pending', jobId: 'checking', fileHash: PDF_V1_SHA, apiBase: 'https://api.falsify.test' }] }) });
+}
+
+test('hosted abstain and refusal show their own stamp, rejection reason and status line', async () => {
+  const cases = [
+    { status: 'abstain', findings: [], item: { code: 'model_abstain', message: '본문을 읽을 수 없음' },
+      word: '판정 유보', latin: 'ABSTAIN', title: '검수 유보 · 판정 보류', reason: '본문을 읽을 수 없음', line: '내장 BLUE 유보(abstain) · 자동 기록됨' },
+    { status: 'abstain', findings: FIVE_FINDINGS.slice(0, 1), item: { code: 'model_abstain' },
+      word: '판정 유보', latin: 'ABSTAIN', title: '검수 유보 · 지적 1건', reason: 'model_abstain', line: '내장 BLUE 유보(abstain) · 자동 기록됨' },
+    { status: 'refusal', findings: [], item: { code: 'model_refusal' },
+      word: '검수 거절', latin: 'REFUSAL', title: '검수 거절 · 모델 응답 거절', reason: 'model_refusal', line: '내장 BLUE 거절(refusal) · 자동 기록됨' }
+  ];
+  for(const c of cases){
+    const h = createHarness({ ls: pendingJobStorage(), routes: capsOr(() => ({ status: 200, body: { job: { id: 'checking', role: 'blue', state: 'completed',
+      result: { status: c.status, findings: c.findings, coverage: { resultCoverage: { rejectedItems: [{ code: '' }, c.item] } } } } } })) });
+    await h.handle.ready;
+    const text = id => h.host.querySelector('#w8-blue-' + id).textContent;
+    assert.equal(h.host.find(n => hasClass(n, 'booth-stamp')).textContent, c.word + c.latin);
+    assert.equal(text('verdict-title'), c.title);
+    assert.ok(text('verdict-sub').split(' · ').includes(c.reason), text('verdict-sub'));
+    assert.equal(text('hosted-status'), c.line);
+    h.handle.destroy();
+  }
+});
+
+test('external abstain and refusal import with zero findings, and a later import error clears the old status', async () => {
+  const h = createHarness({ config: { hostedAi: { enabled: false } } });
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-external-' + id);
+  const stored = () => JSON.parse(h.ls.getItem(W8Blue.RUNS_STORE_KEY) || '{"runs":[]}').runs;
+  async function importText(raw){
+    const before = stored().length;
+    q('answer').value = raw;
+    q('import').click();
+    await waitFor(() => stored().length === before + 1, raw);
+    await tick(0);
+  }
+  for(const [payload, status, line] of [
+    [{ status: 'abstain', findings: [] }, 'abstain', '기록됨 · 판정 유보(abstain)'],
+    [{ status: 'refusal', findings: [] }, 'refusal', '기록됨 · 검수 거절(refusal)'],
+    [{ status: 'abstain' }, 'abstain', '기록됨 · 판정 유보(abstain)']
+  ]){
+    await importText(JSON.stringify(payload));
+    assert.equal(stored().at(-1).status, status);
+    assert.equal(stored().at(-1).findings.length, 0);
+    assert.equal(q('status').textContent, line);
+    assert.equal(q('error').hidden, true);
+  }
+  const failures = [
+    () => { q('answer').value = ' '; q('import').click(); },
+    () => { q('answer').value = JSON.stringify({ status: 'failed', findings: [] }); q('import').click(); },
+    () => { q('file').files = [{ text: async () => { throw new Error('disk'); } }]; q('file').dispatchEvent(new Event('change')); }
+  ];
+  for(const fail of failures){
+    await importText(JSON.stringify({ status: 'ok', findings: [] }));
+    assert.equal(q('status').textContent, '기록됨 · 지적 0건');
+    fail();
+    await waitFor(() => !q('error').hidden, 'import error shown');
+    assert.equal(q('status').textContent, '');
+  }
+});
+
+test('importing one external response twice keeps both runs but only distinct responses form consensus', async () => {
+  const h = createHarness({ config: { hostedAi: { enabled: false } } });
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-external-' + id);
+  const badges = () => h.host.querySelector('#w8-blue-findings-list').findAll(n => hasClass(n, 'consensus')).map(n => n.textContent);
+  const response = rationale => JSON.stringify({ findings: [{ ...FIVE_FINDINGS[0], rationale }] }, null, 2);
+  async function importText(raw, count){
+    q('answer').value = raw;
+    q('import').click();
+    await waitFor(() => h.handle.runs().length === count, 'run ' + count + ' saved');
+    await tick(0);
+  }
+  await importText(response('첫 응답'), 1);
+  assert.equal(h.handle.runs()[0].findings[0].pageIndex, 0);
+  await importText(response('첫 응답').replaceAll('\n', '\r\n') + '\n', 2);
+  assert.deepEqual(badges(), []);
+  await importText(response('다른 응답'), 3);
+  assert.deepEqual(badges(), Array(3).fill('합의 (2개 실행)'));
+});
+
+test('editing a saved prompt pre-fills its name, overwrites in place and never carries that name to another prompt', async () => {
+  const { h, q } = await blueOptionsHarness();
+  const saved = () => JSON.parse(h.ls.getItem(PROMPT_VERSIONS_KEY));
+  for(const name of ['A', 'B']){
+    typeInto(q('prompt-text'), 'BODY_' + name);
+    q('prompt-name').value = name;
+    q('prompt-save').click();
+  }
+  const [a, b] = saved();
+  change(q('prompt-select'), 'saved:' + a.id);
+  assert.equal(q('prompt-name').value, '');
+  typeInto(q('prompt-text'), 'BODY_A2');
+  assert.equal(q('prompt-name').value, 'A');
+  q('prompt-save').click();
+  assert.deepEqual(saved(), [{ ...a, text: 'BODY_A2' }, b]);
+  assert.equal(q('prompt-select').value, 'saved:' + a.id);
+  assert.equal(q('prompt-name').value, '');
+  assert.equal(q('prompt-feedback').textContent, '「A」 프롬프트를 덮어써 저장했습니다.');
+
+  typeInto(q('prompt-text'), 'ABANDONED');
+  change(q('prompt-select'), 'saved:' + b.id);
+  assert.equal(q('prompt-name').value, '');
+  typeInto(q('prompt-text'), 'BODY_B2');
+  assert.equal(q('prompt-name').value, 'B');
+  q('prompt-save').click();
+  assert.deepEqual(saved().map(v => v.text), ['BODY_A2', 'BODY_B2']);
+});
+
+test('team-up and code verification phases read in Korean on the status line and ticket', async () => {
+  for(const [phase, label, step] of [
+    ['reread', '심층 재독 중', '원문을 다시 읽으며 놓친 부분을 찾는 중'],
+    ['team_up', '팀업 분업 검수 중', '역할을 나눠 논문을 함께 검수하는 중'],
+    ['code_verify', '수치 재계산 검증 중', '지적한 수치를 다시 계산해 확인하는 중']
+  ]){
+    const h = createHarness({ ls: pendingJobStorage(), routes: capsOr(() => ({ status: 200,
+      body: { job: { id: 'checking', role: 'blue', state: 'running', progress: { phase } } } })) });
+    await h.handle.ready;
+    assert.equal(h.host.querySelector('#w8-blue-hosted-status').textContent, '내장 BLUE 검수 중 · ' + label);
+    assert.equal(h.host.querySelector('#w8-blue-ticket-state').textContent, label);
+    assert.ok(h.host.querySelector('#w8-blue-ticket-section').textContent.includes(step));
+    h.handle.destroy();
+  }
+});
+
+test('six failed polls stop the clock and ask for a refresh, which resumes the ticket', async () => {
+  let online = true, clockTicks = 0;
+  const h = createHarness({ ls: pendingJobStorage(),
+    setTimeout: (fn, ms) => setTimeout(() => { if(ms === 1000) clockTicks++; fn(); }, Math.min(ms, 5)),
+    routes: capsOr(() => online ? { status: 200, body: { job: { id: 'checking', role: 'blue', state: 'running', progress: {} } } } : 'network-error') });
+  h.sandbox.requestAnimationFrame = () => {};
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-' + id);
+  await waitFor(() => clockTicks > 0, 'clock runs while polling');
+  online = false;
+  await waitFor(() => /6번 연속 실패/.test(q('hosted-error').textContent), 'polling gave up');
+  assert.equal(q('ticket-state').textContent, '상태 확인 중단 · 새로고침 필요');
+  assert.ok(q('ticket-section').textContent.includes('「상태 새로고침」을 눌러 작업 상태를 다시 확인하세요'));
+  assert.equal(q('hosted-status').textContent, '');
+  const stoppedAt = clockTicks;
+  await tick(60);
+  assert.equal(clockTicks, stoppedAt);
+  online = true;
+  q('hosted-refresh').click();
+  await waitFor(() => q('ticket-state').textContent === 'AI가 논문을 읽는 중' && clockTicks > stoppedAt, 'refresh resumes the ticket and clock');
+  h.handle.destroy();
+});
+
+test('opening a paper after capabilities arrive keeps the ready status', async () => {
+  const h = createHarness({ artifact: null, routes: capsOr(() => ({ status: 404 })) });
+  await h.handle.ready;
+  const status = () => h.host.querySelector('#w8-blue-hosted-status').textContent;
+  assert.equal(status(), '내장 BLUE 준비됨');
+  h.setArtifact({ file: makePdfFile(), sha256: PDF_V1_SHA });
+  await h.handle.refresh();
+  assert.equal(status(), '내장 BLUE 준비됨');
+});

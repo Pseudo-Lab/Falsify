@@ -1107,15 +1107,27 @@
       if (!err || err.code !== 'superseded') emitChange('error', {error: err ? err.message : ''});
     }
 
+    function activeSnapshot() {
+      return ready && activeHash && activeFile ? {fileHash: activeHash, file: activeFile} : null;
+    }
+
+    /* A PDF that cannot be opened must not cost the user the paper and edits they had open. */
+    async function restoreAfterFailedOpen(prev, err, mySeq) {
+      if (!prev || err?.code === 'superseded' || mySeq !== openSeq || disposed) return;
+      try { await resume({fileHash: prev.fileHash, file: prev.file}); } catch {}
+    }
+
     async function open(fileLike, options) {
       options = options || {};
       const {loadFile, fileHash, name} = await validateOpenInput(fileLike);
       if (options.restoreSaved && readDraftRecord(fileHash)) return resume({fileHash, file: loadFile});
+      const prev = activeSnapshot();
       const mySeq = beginOpenState(loadFile, fileHash, name, options);
       try {
         await waitForWorkspaceReady(loadFile, fileHash, mySeq);
       } catch (err) {
         clearFailedOpen(mySeq, err);
+        await restoreAfterFailedOpen(prev, err, mySeq);
         throw err;
       }
       if (mySeq !== openSeq || disposed) throw makeError('superseded');

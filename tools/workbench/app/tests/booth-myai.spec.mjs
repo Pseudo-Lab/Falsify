@@ -428,3 +428,76 @@ test('workbench rule sentences name the workbench ceilings; the event sentences 
   assert.deepEqual(sentence([{code: 'too_long', field: 'reason'}], ctx), ['reason이 500자를 넘거나 올바르지 않아요.']);
   assert.deepEqual(sentence([{code: 'too_large', field: ''}], ctx), ['답이 8KB를 넘어요. 수정을 줄여 주세요.']);
 });
+
+/* Just enough DOM to mount the panel. */
+function fakePanel() {
+  const listeners = new Map();
+  const reviewTab = {disabled: false};
+  const doc = {
+    documentElement: {dataset: {w8Workbench: ''}},
+    getElementById: id => (id === 'w8-review-tab' ? reviewTab : null),
+    createTextNode: text => ({textContent: text}),
+    createElement: tag => node(tag),
+    addEventListener(type, fn) { listeners.set(type, (listeners.get(type) || new Set()).add(fn)); },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatchEvent(event) { for (const fn of [...(listeners.get(event.type) || [])]) fn(event); },
+  };
+  function node(tag) {
+    return {
+      tag, ownerDocument: doc, children: [], on: {}, hidden: false, value: '', classList: {toggle() {}},
+      get firstChild() { return this.children[0] || null; },
+      get textContent() { return this.children.map(kid => kid.textContent).join('\n'); },
+      set textContent(value) { this.children = value ? [doc.createTextNode(value)] : []; },
+      appendChild(kid) { this.children.push(kid); return kid; },
+      removeChild(kid) { this.children.splice(this.children.indexOf(kid), 1); },
+      setAttribute(key, value) { this[key] = value; },
+      removeAttribute(key) { delete this[key]; },
+      addEventListener(type, fn) { this.on[type] = fn; },
+      focus() {},
+      querySelector(sel) { return find(this, sel.slice(1)); },
+    };
+  }
+  function find(from, id) {
+    for (const kid of from.children || []) {
+      const hit = kid.id === id ? kid : find(kid, id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const container = node('div');
+  return {doc, container, byId: id => find(container, id), count: type => listeners.get(type)?.size || 0};
+}
+
+test('settling the last row by hand updates the result card, offers BLUE, and unmounting drops the listener', async () => {
+  const {doc, container, byId, count} = fakePanel();
+  let unresolved;
+  globalThis.FalsifyBoothRecipe = {
+    paperInfo: () => ({paperId: '2309.15217', pages: 0}),
+    async apply(recipe) { unresolved = recipe.edits.map(edit => ({edit, reason: 'ambiguous'})); return {applied: [], unresolved}; },
+  };
+  try {
+    const panel = M.mount(container);
+    const card = byId('booth-myai-result');
+    byId('booth-myai-answer').value = JSON.stringify({...good, edits: good.edits.slice(0, 1)});
+    byId('booth-myai-apply').on.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(card.textContent, /^0곳 적용 · 1곳은 직접 골라 주세요/);
+    assert.equal(byId('w8-myai-go-blue'), null);
+
+    const fix = edit => doc.dispatchEvent(new CustomEvent('falsify:recipe-fix', {detail: {applied: 1, unresolved: 0, edit, result: {ok: true, id: 'e1'}}}));
+    fix({find: 'someone else', replace: 'x'});
+    assert.match(card.textContent, /^0곳 적용/, 'an edit that is not on this card changes nothing');
+    fix(unresolved[0].edit);
+    assert.match(card.textContent, /^1곳 적용했어요/);
+    assert.equal(byId('w8-myai-go-blue').textContent, 'BLUE 검수로 이동');
+    fix(unresolved[0].edit);
+    assert.match(card.textContent, /^1곳 적용했어요/, 'the same row is counted once');
+
+    panel.destroy();
+    assert.equal(count('falsify:recipe-fix'), 0);
+    M.mount(container);
+    assert.equal(count('falsify:recipe-fix'), 1, 'a remount listens once');
+    M.mount(container).destroy();
+    assert.equal(count('falsify:recipe-fix'), 0);
+  } finally { delete globalThis.FalsifyBoothRecipe; }
+});

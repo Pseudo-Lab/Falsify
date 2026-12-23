@@ -187,6 +187,7 @@ function createLibraryHarness({
   };
 
   let isConn = connected;
+  let gen = 1;
   const calls = {
     connect: 0,
     listPapers: [],
@@ -203,6 +204,7 @@ function createLibraryHarness({
 
   const team = {
     isConnected: () => isConn,
+    connectionGeneration: () => gen,
     listPapers: async args => {
       calls.listPapers.push(args);
       return listPapers(args);
@@ -293,6 +295,12 @@ function createLibraryHarness({
     doc,
     calls,
     setConnected(v) { isConn = v; },
+    // Sign-in change as w8-team.js reports it: the connection number moves first, then the event.
+    emitTeamAuth(status) {
+      gen += 1;
+      isConn = status === 'connected';
+      doc.dispatchEvent(new CustomEvent('falsify:w8-team-auth', { detail: { status, connectionGen: gen } }));
+    },
     setPaperState(next) { Object.assign(paperState, next); },
     disconnectClick() {
       isConn = false;
@@ -1043,5 +1051,49 @@ test('attachments sort by [W<N>] week number, then week-less PDFs in server orde
   h.nodes['w8-library-att-more'].click();
   await until(() => h.library.state().attachments.items.length === 7, 'attachments page 2 listed');
   assert.deepEqual(titles(), ['[W3] first.pdf', '[W4] late page.pdf', '[W6] middle.pdf', '[W10] s41598-025-00400-z (1).pdf', 'Ragas_2309.15217.pdf', 'Extra.pdf', 'Appendix.pdf']);
+  h.library.destroy();
+});
+
+test('an account switch elsewhere reloads the open library, and a sign-out or expiry clears it', async () => {
+  let account = 'a';
+  const h = createLibraryHarness({
+    connected: true,
+    listPapers: async () => ({ items: [{ pageId: 'p-' + account, pageUrl: SITE + '/wiki/spaces/Falsify/pages/1', title: account + '.pdf', sourceSha256: SHA_A }], nextCursor: null }),
+    listPaperAttachments: async () => ({ items: [{ attachmentId: account === 'a' ? 'att1' : 'att2', pageId: '9', title: account + '-att.pdf', pageUrl: SITE + '/wiki/spaces/Falsify/pages/9' }], nextCursor: null }),
+  });
+  const titles = () => ['w8-library-list', 'w8-library-att-list'].flatMap(id => h.nodes[id].findAll(n => n.className === 'w8-library-title').map(n => n.textContent));
+  const shows = async () => {
+    await until(() => titles().length === 2, 'both lists shown for account ' + account);
+    assert.deepEqual(titles(), [account + '.pdf', account + '-att.pdf']);
+  };
+  h.nodes['w8-library-toggle'].click();
+  await shows();
+
+  account = 'b';
+  h.emitTeamAuth('connected');
+  assert.deepEqual(titles(), [], 'previous account rows are gone at once');
+  await shows();
+  assert.equal(h.calls.listPapers.length, 2);
+
+  h.emitTeamAuth('disconnected');
+  assert.deepEqual(titles(), []);
+  assert.equal(h.library.state().items.length, 0);
+  assert.doesNotMatch(h.nodes['w8-library-status'].textContent, /만료/);
+
+  h.emitTeamAuth('connected');
+  await shows();
+  h.emitTeamAuth('expired');
+  assert.deepEqual(titles(), []);
+  assert.match(h.nodes['w8-library-status'].textContent, /만료/);
+
+  // A closed library drops the old rows and waits to be opened.
+  h.emitTeamAuth('connected');
+  await shows();
+  h.nodes['w8-library-toggle'].click();
+  const before = h.calls.listPapers.length;
+  h.emitTeamAuth('connected');
+  await flushMicrotasks();
+  assert.equal(h.library.state().items.length, 0);
+  assert.equal(h.calls.listPapers.length, before);
   h.library.destroy();
 });

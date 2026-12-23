@@ -25,6 +25,7 @@
     'imported-unverified': '외부 AI',
     'local-codex': '로컬 BLUE',
   });
+  const AUTH_EXPIRED_COPY = 'Confluence 연결이 만료됐어요. 다시 연결하면 이어서 자동 기록돼요.';
   const SYNC_ERROR_COPY = {
     not_configured: 'Confluence 자동 동기화 서버가 아직 설정되지 않았어요.',
     permission_denied: '이 Atlassian 계정에 Falsify Confluence 쓰기 권한이 없어요.',
@@ -456,6 +457,7 @@
       lastSyncedSignature: strVal(entry.lastSyncedSignature),
       pendingSignature: strVal(entry.pendingSignature),
       dirty: entry.dirty === true,
+      connectionGen: Number.isInteger(entry.connectionGen) ? entry.connectionGen : null,
       updatedAt: strVal(entry.updatedAt) || updatedAtFallback,
     };
   }
@@ -476,6 +478,7 @@
     let readonlyHistory = false;
     let restored = false;
     let connecting = false;
+    let suppressTeamAuth = false;
     let noticeOverride = '';
     let editTimer = null;
     let retryTimer = null;
@@ -508,6 +511,10 @@
       return !!(team && typeof team.isConnected === 'function' && team.isConnected());
     }
 
+    function currentConnectionGen() {
+      return typeof team?.connectionGeneration === 'function' ? team.connectionGeneration() : null;
+    }
+
     function readStore() {
       if (typeof storage?.getItem !== 'function') return {};
       try {
@@ -529,6 +536,11 @@
       const entry = readStore()[sha];
       if (!isPlain(entry) || entry.sourceSha256 !== sha) return null;
       if (apiBase && entry.apiBase && entry.apiBase !== apiBase) return null;
+      const curGen = currentConnectionGen();
+      if (curGen !== null && entry.connectionGen !== curGen) {
+        // Saved on an earlier connection, maybe another account: keep only that edits are unsynced.
+        return normalizeRecord(sha, { sourceSha256: sha, apiBase: entry.apiBase, dirty: entry.dirty === true, connectionGen: curGen }, locationHref, entry.updatedAt);
+      }
       return normalizeRecord(sha, entry, locationHref, '');
     }
 
@@ -536,7 +548,7 @@
       const sha = normalizeSha(entry?.sourceSha256);
       if (!sha) return;
       const map = readStore();
-      map[sha] = normalizeRecord(sha, entry, locationHref, nowIso());
+      map[sha] = normalizeRecord(sha, Object.assign({}, entry, { connectionGen: currentConnectionGen() }), locationHref, nowIso());
       writeStore(map);
     }
 
@@ -688,7 +700,7 @@
       if (isAuthFailure(err)) {
         docState.authExpired = true;
         docState.failed = false;
-        docState.message = 'Confluence 연결이 만료됐어요. 다시 연결하면 이어서 자동 기록돼요.';
+        docState.message = AUTH_EXPIRED_COPY;
       } else {
         docState.failed = true;
         docState.message = syncErrorMessage(err);
@@ -914,6 +926,7 @@
     async function connect() {
       if (destroyed || connecting || typeof team?.connect !== 'function') return null;
       connecting = true;
+      suppressTeamAuth = true;
       noticeOverride = '';
       if (active) Object.assign(active, { failed: false, authExpired: false, message: '' });
       paint();
@@ -935,17 +948,39 @@
         if (active) active.message = '';
         paint();
         return null;
+      } finally {
+        suppressTeamAuth = false;
       }
     }
 
     function disconnect() {
       if (destroyed || typeof team?.disconnect !== 'function') return;
       clearTimers();
-      team.disconnect();
+      suppressTeamAuth = true;
+      try { team.disconnect(); } finally { suppressTeamAuth = false; }
       if (active) Object.assign(active, { syncing: false, failed: false, authExpired: false, message: '' });
       noticeOverride = '이 브라우저의 Confluence 연결을 끊었어요.';
       paint();
       emitSyncEvent({ status: 'disconnected' });
+    }
+
+    // Sign-in changes this module did not start: another panel's 401, sign-out or login, or another tab.
+    function handleTeamAuth(status) {
+      if (destroyed || suppressTeamAuth) return;
+      if (status === 'expired') {
+        clearTimers();
+        if (active) Object.assign(active, { authExpired: true, syncing: false, failed: false, message: AUTH_EXPIRED_COPY });
+        else noticeOverride = 'Confluence 연결이 만료됐어요. 다시 연결해 주세요.';
+      } else if (status === 'disconnected') {
+        clearTimers();
+        if (active) Object.assign(active, { syncing: false, failed: false, authExpired: false, message: '' });
+        noticeOverride = '이 브라우저의 Confluence 연결이 끊어졌어요.';
+      } else if (status === 'connected') {
+        if (active) Object.assign(active, { authExpired: false, failed: false, message: '' });
+        noticeOverride = '';
+      } else return;
+      paint();
+      emitSyncEvent({ status });
     }
 
     function retry() {
@@ -983,6 +1018,7 @@
     listen(nodes.disconnect, 'click', () => { disconnect(); });
     listen(doc, 'falsify:w8-runs-change', event => { void handleRunsChange(event?.detail); });
     listen(doc, 'falsify:w8-pdf-link', event => { handlePdfLink(event?.detail); });
+    listen(doc, 'falsify:w8-team-auth', event => { handleTeamAuth(event?.detail?.status); });
     listen(win, 'online', () => {
       if (!destroyed && active?.failed && isConnected()) {
         active.retryCount = 0;

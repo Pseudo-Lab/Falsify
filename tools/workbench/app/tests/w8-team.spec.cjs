@@ -959,3 +959,61 @@ for (const phase of ['first 401', 'refresh 401', 'refresh 200', 'retry 401']) {
     assert.equal((await api.restoreSession()).token, 'T2');
   });
 }
+
+// The synthetic page has no CustomEvent; these tests add one to watch the sign-in events.
+function watchAuth(t) {
+  const seen = [];
+  t.win.CustomEvent = CustomEvent;
+  t.document.dispatchEvent = event => { seen.push([event.type, event.detail.status, event.detail.connectionGen]); return true; };
+  return seen;
+}
+const authEvent = (t, status) => ['falsify:w8-team-auth', status, t.api.connectionGeneration()];
+
+test('sign-in events report a login, a 401 and a disconnect, but not token rotation', async () => {
+  let reply = null;
+  const t = setup({ routes: (m, p, init, defaults) => (reply && p.startsWith('/v1/w8/papers') ? reply() : defaults(m, p, init)) });
+  const seen = watchAuth(t);
+  await t.api.connect();
+  assert.deepEqual(seen.splice(0), [authEvent(t, 'connected')]);
+
+  reply = () => ({ status: 200, body: { items: [] }, headers: { 'x-falsify-confluence-session': 'rotated-session-synthetic' } });
+  await t.api.listPapers();
+  await t.api.refreshSession();
+  assert.equal(JSON.parse(t.store.get(SESSION_KEY)).session, 'rotated-session-synthetic');
+  assert.deepEqual(seen, [], 'rotation keeps the same connection');
+
+  reply = () => ({ status: 401, body: { error: { code: 'unauthorized' } } });
+  await assert.rejects(t.api.listPapers(), e => e.status === 401);
+  assert.equal(t.api.isConnected(), false);
+  assert.deepEqual(seen.splice(0), [authEvent(t, 'expired')]);
+
+  await t.api.connect();
+  seen.length = 0;
+  t.api.disconnect();
+  assert.deepEqual(seen.splice(0), [authEvent(t, 'disconnected')]);
+
+  t.store.set(SESSION_KEY, JSON.stringify({ session: SEALED_TOKEN, expiresAt: '2020-01-01T00:00:00Z' }));
+  assert.equal(await t.api.restoreSession(), null);
+  assert.deepEqual(seen, [authEvent(t, 'expired')], 'a saved session past its expiry is reported');
+});
+
+test('a storage event reports another tab signing out or switching account once', async () => {
+  const t = await sharedTabs();
+  const seen = watchAuth(t);
+  const storage = key => t.win.dispatchEvent(Object.assign(new Event('storage'), { key }));
+
+  await t.other.refreshSession();
+  storage(SESSION_KEY);
+  assert.deepEqual(seen, [], 'rotation in the other tab is not a sign-in change');
+
+  t.other.disconnect();
+  storage(LEDGER_KEY);
+  assert.deepEqual(seen, [], 'unrelated keys are ignored');
+  storage(SESSION_KEY);
+  storage('falsify.w8-connection-gen.v1');
+  assert.deepEqual(seen.splice(0), [authEvent(t, 'disconnected')]);
+
+  await t.other.connect();
+  storage(null);
+  assert.deepEqual(seen, [authEvent(t, 'disconnected')], 'this tab does not hold the new account session');
+});

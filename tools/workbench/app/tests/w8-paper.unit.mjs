@@ -1096,3 +1096,32 @@ test('workspace export passes applied, warning-only and unverified-citation-link
     }
   }
 });
+
+test('a corrupt %PDF- file rejects and gives back the paper and edits that were open', async () => {
+  const env = createFakeEnv();
+  const opened = await env.adapter.open(new File([fixturePdfBytes], 'mine.pdf', {type: 'application/pdf'}));
+  env.boothEdits.add({pageIndex: 0, rects: [{x: 0.1, y: 0.1, w: 0.1, h: 0.02}], originalText: '0.85', newText: '0.19', source: 'tap'});
+  await env.adapter.flushDraft();
+  const before = env.adapter.state();
+  assert.equal(before.editCount, 1);
+
+  const corrupt = new File(['%PDF-1.7\nnot a real document'], 'broken.pdf', {type: 'application/pdf'});
+  await assert.rejects(env.adapter.open(corrupt, {restoreSaved: true}), err => /^pdf_(corrupt|unreadable)$/.test(err.code));
+  const after = env.adapter.state();
+  assert.equal(after.ready, true);
+  assert.equal(after.loading, false);
+  assert.equal(after.fileHash, opened.fileHash);
+  assert.equal(after.name, 'mine.pdf');
+  assert.equal(after.editCount, 1);
+  assert.equal(after.revision, before.revision);
+  assert.equal(after.edits[0].newText, '0.19');
+  env.adapter.dispose();
+});
+
+test('a corrupt file with no paper open rejects and leaves nothing open', async () => {
+  const env = createFakeEnv();
+  await assert.rejects(env.adapter.open(new File(['%PDF-1.7\nbroken'], 'broken.pdf', {type: 'application/pdf'})), err => err.code === 'pdf_corrupt');
+  assert.equal(env.adapter.state().ready, false);
+  assert.equal(env.adapter.state().fileHash, null);
+  env.adapter.dispose();
+});

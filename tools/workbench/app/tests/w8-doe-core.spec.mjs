@@ -1197,3 +1197,64 @@ test('retryFailed drops stale uploads after expiry or invalid_request, guards co
   await p.clock.advance(2000);
   assert.equal(p.runner.getRuns()[0].state, 'completed');
 });
+
+test('an active batch reloads unsent runs as interrupted, keeps accepted jobs and retries only the unsent ones', async () => {
+  const handlers = { submit: (call, calls, defaults) => (h.of('submit').length === 3 ? new Promise(() => {}) : defaults.submit(call)),
+    poll: call => ({ job: { id: call.path.split('/')[4], state: 'running' } }) };
+  const h = harness({ runs: plan({ repeats: 5, prompts: [PROMPT_2] }), handlers });
+  await h.start();
+  assert.deepEqual(h.runner.getRuns().map(r => r.state), ['running', 'running', 'submitting', 'pending', 'pending']);
+  const saved = h.store.get(Doe.STORAGE_KEY);
+  assert.equal(JSON.parse(saved).runs.length, 5);
+  for (const secret of ['SECRET', 'upload-1', 'w8doe-', 'paperLabel', 'idempotencyKey', 'requestHash', 'uploadId', 'promptText']) {
+    assert.equal(saved.includes(secret), false, secret + ' was saved');
+  }
+
+  const reload = harness({ storage: h.store });
+  const runs = reload.runner.resumePersisted();
+  assert.deepEqual(runs.map(r => [r.state, r.error]), [['running', ''], ['running', ''],
+    ['interrupted', 'reloaded'], ['interrupted', 'reloaded'], ['interrupted', 'reloaded']]);
+  assert.deepEqual([runs[2].paperLabel, runs[2].promptText, runs[2].privatePrompt], ['P1', '', false]);
+  await reload.clock.advance(2000);
+  assert.equal(reload.of('submit').length, 0, 'nothing is sent without its prompt');
+  assert.deepEqual(runs.slice(0, 2).map(r => r.state), ['completed', 'completed']);
+  for (const run of runs.slice(2)) run.promptText = 'again';
+  reload.runner.retryFailed();
+  await reload.flush();
+  assert.equal(reload.of('submit').length, 3);
+});
+
+test('a cancelled run without a job stays cancelled after a reload', async () => {
+  const h = harness({ runs: plan({ repeats: 5 }) });
+  await h.start();
+  h.runner.cancelAll();
+  await h.flush();
+  assert.deepEqual(harness({ storage: h.store }).runner.resumePersisted().slice(3).map(r => [r.state, r.error]),
+    [['cancelled', ''], ['cancelled', '']]);
+});
+
+test('inspectPersisted reports a batch from another connection that resumePersisted still refuses', async () => {
+  const h = harness({ runs: plan({ repeats: 2 }) });
+  await h.start();
+  const saved = h.store.get(Doe.STORAGE_KEY);
+  const storage = { getItem: k => h.store.get(k) ?? null };
+  const scope = { apiBase: 'https://api.example.test', authMode: 'atl', connectionGen: 1 };
+  assert.equal(Doe.inspectPersisted(storage, scope), null, 'the same scope resumes instead');
+  for (const moved of [{ connectionGen: 2 }, { authMode: 'public' }]) {
+    assert.deepEqual(Doe.inspectPersisted(storage, { ...scope, ...moved }), { count: 2, authMode: 'atl' });
+    assert.equal(harness({ storage: h.store }).runner.resumePersisted(storage, { ...scope, ...moved }), null);
+  }
+  assert.equal(Doe.inspectPersisted(storage, { ...scope, apiBase: 'https://other.example.test', connectionGen: 2 }), null);
+  for (const raw of [null, '{broken', JSON.stringify({ ...JSON.parse(saved), runs: [] }), JSON.stringify({ ...JSON.parse(saved), version: 2 })]) {
+    assert.equal(Doe.inspectPersisted({ getItem: () => raw }, { ...scope, connectionGen: 2 }), null);
+  }
+  assert.equal(h.store.get(Doe.STORAGE_KEY), saved);
+});
+
+test('exportBatchJson takes createdAt, falls back to exportedAt and keeps skipped notes', () => {
+  const summary = Doe.summarizeBatch([]);
+  const meta = value => { const { createdAt, skippedNotes } = JSON.parse(Doe.exportBatchJson([], summary, value)); return [createdAt, skippedNotes]; };
+  assert.deepEqual(meta({ createdAt: 'C', exportedAt: 'E', skippedNotes: ['note'] }), ['C', ['note']]);
+  assert.deepEqual(meta({ exportedAt: 'E', skippedNotes: 'note' }), ['E', []]);
+  assert.deepEqual(meta(undefined), ['', []]);
+});

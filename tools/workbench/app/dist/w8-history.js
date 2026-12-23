@@ -1054,6 +1054,8 @@
       externalBusy: false,
       openingFileKey: '',
       sessionGen: 0,
+      lastConnectionGen: null,
+      selfConnecting: false,
       jiraConnectGen: 0,
       openPdfGen: 0,
       destroyed: false,
@@ -1084,6 +1086,12 @@
       const status = event?.detail?.status;
       if (status === 'disconnected') actions.clear({ authExpired: false });
       else if (status === 'expired') actions.clear({ authExpired: true });
+    });
+    addTrackedListener(listeners, d.doc, 'falsify:w8-team-auth', event => {
+      const status = event?.detail?.status;
+      if (status === 'disconnected') actions.clear({ authExpired: false });
+      else if (status === 'expired') actions.clear({ authExpired: true });
+      else if (status === 'connected') actions.handleSyncStateChange('connected');
     });
   }
 
@@ -1163,6 +1171,16 @@
 
     function isConnected() {
       return Boolean(typeof d.team?.isConnected === 'function' && d.team.isConnected());
+    }
+
+    function currentConnectionGen() {
+      return typeof d.team?.connectionGeneration === 'function' ? d.team.connectionGeneration() : null;
+    }
+
+    // Gaining the Jira scope starts a new connection for the same user, so what is open stays open.
+    async function selfConnect(connectFn) {
+      st.selfConnecting = true;
+      try { return await connectFn(); } finally { st.selfConnecting = false; }
     }
 
     function currentSyncBase() {
@@ -1325,6 +1343,7 @@
     async function loadSource(source, { reset = true } = {}) {
       if (st.destroyed || !isValidSource(source)) return;
       if (!isConnected()) { clear({ authExpired: st.authExpired }); return; }
+      st.lastConnectionGen = currentConnectionGen();
       const src = st.sources[source];
       const syncBase = currentSyncBase();
       if (!syncBase || typeof d.team?.historyList !== 'function') { markListUnconfigured(src); return; }
@@ -1604,7 +1623,7 @@
         }
         if (src.jiraLinkNeedsScope) {
           // One click: ask for the Jira write scope, then send the same comment.
-          await d.team.connect({ base: syncBase });
+          await selfConnect(() => d.team.connect({ base: syncBase }));
           if (stale()) return null;
           src.jiraLinkNeedsScope = false;
           result = await send();
@@ -1658,7 +1677,7 @@
       st.sources.jira.errorMessage = '';
       paint();
       try {
-        const res = await d.team.connectHistory({ base: syncBase });
+        const res = await selfConnect(() => d.team.connectHistory({ base: syncBase }));
         if (isStaleJiraConnect(sGen, cGen)) return null;
         st.jiraConnecting = false;
         if (!isConnected()) { clear({ authExpired: true }); return null; }
@@ -1671,11 +1690,24 @@
       }
     }
 
+    function reloadForConnection(gen) {
+      const prev = st.activeSource;
+      clear({ authExpired: false });
+      st.lastConnectionGen = gen;
+      if (!prev || !isConnected()) return;
+      st.activeSource = prev;
+      void loadSource(prev, { reset: true });
+    }
+
     function handleSyncStateChange(stateName) {
       if (st.destroyed) return;
-      if (stateName === 'disconnected') { clear({ authExpired: false }); return; }
+      // With no paper open the sync bar reads 'disconnected' after an expiry too; keep the expiry notice.
+      if (stateName === 'disconnected') { clear({ authExpired: st.authExpired }); return; }
       if (stateName === 'expired') { clear({ authExpired: true }); return; }
       if ((stateName === 'connected' || stateName === 'synced') && isConnected()) {
+        const gen = currentConnectionGen();
+        if (st.selfConnecting) st.lastConnectionGen = gen;
+        else if (gen !== null && st.lastConnectionGen !== null && gen !== st.lastConnectionGen) { reloadForConnection(gen); return; }
         st.authExpired = false;
         paint();
       }
@@ -1725,6 +1757,7 @@
       loadMoreActive: () => loadMore(),
       connectJira,
       clear,
+      handleSyncStateChange,
     }, listeners);
     paint();
 

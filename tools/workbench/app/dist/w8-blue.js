@@ -61,7 +61,18 @@
     failed: '실패',
     interrupted: '중단됨(부분 결과)'
   };
-  const PHASE_LABELS = { reviewing: '1차 원문 검토 중', reread: '심층 재독 중', verifying: '2차 자체 검증 중' };
+  const PHASE_LABELS = { reviewing: '1차 원문 검토 중', reread: '심층 재독 중', verifying: '2차 자체 검증 중',
+    team_up: '팀업 분업 검수 중', code_verify: '수치 재계산 검증 중' };
+  const PHASE_STEPS = {
+    reread: '원문을 다시 읽으며 놓친 부분을 찾는 중', verifying: '1차 지적을 원문과 다시 대조하는 중',
+    team_up: '역할을 나눠 논문을 함께 검수하는 중', code_verify: '지적한 수치를 다시 계산해 확인하는 중'
+  };
+  const UNDECIDED_RUNS = {
+    abstain: { stamp: { kind: 'void', word: '판정 유보', latin: 'ABSTAIN', wide: true }, lead: '검수 유보 · ', strong: '판정 보류',
+      hosted: '내장 BLUE 유보(abstain) · 자동 기록됨', external: '판정 유보(abstain)' },
+    refusal: { stamp: { kind: 'fail', word: '검수 거절', latin: 'REFUSAL', wide: true }, lead: '검수 거절 · ', strong: '모델 응답 거절',
+      hosted: '내장 BLUE 거절(refusal) · 자동 기록됨', external: '검수 거절(refusal)' }
+  };
   const GEMINI_BLUE_EFFORT = 'high';
   const GEMINI_FLEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
   const ALLOWED_PROVIDERS = new Set(['agy-cli', 'anthropic', 'openai']);
@@ -262,7 +273,21 @@
     if(excluded) counts.push('제외 ' + excluded + '건');
     return counts.length ? counts : ['지적 ' + findings.length + '건'];
   }
+  function rejectionReason(run){
+    const items = run.coverage?.resultCoverage?.rejectedItems;
+    return Array.isArray(items) ? items.map(x => cleanStr(x?.message || x?.code)).find(Boolean) : '';
+  }
+  function summarizeUndecidedTicket(run, metaParts){
+    const { stamp, lead, strong } = UNDECIDED_RUNS[run.status];
+    const count = run.findings.length;
+    return {
+      state: 'completed', stamp, lead,
+      strong: run.status === 'abstain' && count ? '지적 ' + count + '건' : strong,
+      sub: (count ? formatFindingCounts(run.findings) : []).concat(rejectionReason(run) || [], metaParts).join(' · ')
+    };
+  }
   function summarizeUngradedTicket(run, metaParts){
+    if(UNDECIDED_RUNS[run.status]) return summarizeUndecidedTicket(run, metaParts);
     const partial = Boolean(run.partial || run.status === 'interrupted');
     const stamp = partial
       ? { kind: 'void', word: '부분 완료', latin: 'PARTIAL', wide: true }
@@ -613,10 +638,19 @@
   function isExplicitZeroFindingResponse(raw){
     const obj = parseJsonBlock(raw);
     if(!isObj(obj)) return false;
-    if(obj.error || (obj.status && obj.status !== 'ok')) return false;
+    const known = obj.status === 'ok' || Boolean(UNDECIDED_RUNS[obj.status]);
+    if(obj.error || (obj.status && !known)) return false;
     const list = obj.findings ?? obj.verdicts ?? obj.items;
     if(Array.isArray(list) && list.length === 0) return true;
-    return obj.status === 'ok' && list === undefined;
+    return known && list === undefined;
+  }
+  // The same pasted response imported twice is one opinion, so consensus counts it once.
+  function externalRawKey(model, condition, raw){
+    let hash = 2166136261;
+    for(const ch of [model, condition, raw.trim()].join('\n').replace(/\r\n?/g, '\n')){
+      hash = Math.imul(hash ^ ch.codePointAt(0), 16777619) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
   }
   // The published-key grading input: rejected and '맞음' findings drop out, '확인필요'/unresolved stay.
   // Shared by the single-run grade button and the batch DOE runner so both grade the same projection.
@@ -904,6 +938,7 @@
       teamPromptLoadGen: 0,
       teamPromptLoading: false,
       savedPrompts: [],
+      prefilledPromptName: '',
       externalModel: '',
       externalStatus: '',
       externalError: '',
@@ -1220,6 +1255,9 @@
       st.promptText = nodes.promptText.value;
       const isPrivateSource = st.promptSource === 'team-file' || st.promptSource.startsWith('team-prompt:');
       if(!isPrivateSource && st.promptSource !== 'custom'){
+        if(st.promptSource.startsWith('saved:') && !nodes.promptName.value.trim()){
+          nodes.promptName.value = st.prefilledPromptName = st.promptLabel;
+        }
         st.promptSource = 'custom';
         st.promptLabel = CUSTOM_PROMPT_LABEL;
         renderPromptOptions();
@@ -1236,13 +1274,16 @@
         nodes.promptName.focus();
         return;
       }
-      const id = makeId('prompt', d.cryptoApi);
-      const saved = writeJson(d.ls, PROMPT_VERSIONS_KEY, loadSavedPrompts().concat({ id, name, text: st.promptText, format: st.promptFormat }));
+      const list = loadSavedPrompts();
+      const existing = list.find(v => v.name === name);
+      const entry = existing || { id: makeId('prompt', d.cryptoApi), name };
+      Object.assign(entry, { text: st.promptText, format: st.promptFormat });
+      const saved = writeJson(d.ls, PROMPT_VERSIONS_KEY, existing ? list : list.concat(entry));
       if(!saved.ok){ nodes.promptFeedback.textContent = saved.error; return; }
       st.savedPrompts = loadSavedPrompts();
       nodes.promptName.value = '';
-      applyPromptSelection('saved:' + id);
-      nodes.promptFeedback.textContent = '「' + name + '」 프롬프트를 저장했습니다.';
+      applyPromptSelection('saved:' + entry.id);
+      nodes.promptFeedback.textContent = '「' + name + '」 프롬프트를 ' + (existing ? '덮어써 ' : '') + '저장했습니다.';
     }
     function deleteSavedPrompt(){
       const id = st.promptSource.slice('saved:'.length);
@@ -1391,6 +1432,10 @@
       return true;
     }
 
+    function readyHostedStatus(){
+      if(!st.capabilities.modelJobs || !st.capabilities.blueJobs) return '내장 BLUE 실행이 제한되어 있습니다.';
+      return (openMode() || st.session) ? '내장 BLUE 준비됨' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
+    }
     function applyCapabilitiesSuccess(caps){
       st.capabilities = caps;
       st.hostedGate = 'ready';
@@ -1400,8 +1445,7 @@
       fillHostedSelects();
       nodes.hostedMaxCalls.max = caps.maxCallsPerJob;
       nodes.hostedBudgetLabel.textContent = '최대 호출 수 (1–' + caps.maxCallsPerJob + ')';
-      if(!caps.modelJobs || !caps.blueJobs) st.hostedStatus = '내장 BLUE 실행이 제한되어 있습니다.';
-      else st.hostedStatus = (openMode() || st.session) ? '내장 BLUE 준비됨' : '로그인하면 내장 BLUE를 실행할 수 있습니다.';
+      st.hostedStatus = readyHostedStatus();
       void refreshServerQueue();
       scheduleQueueRefresh();
     }
@@ -1696,9 +1740,9 @@
         if(st.filterRunId !== 'all') st.filterRunId = saved.id;
         nodes.ticketSection?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         const count = saved.findings.length;
-        st.hostedStatus = job.state === 'interrupted'
+        st.hostedStatus = UNDECIDED_RUNS[saved.status]?.hosted || (job.state === 'interrupted'
           ? '중단된 부분 결과를 기록했습니다 · 지적 ' + count + '건'
-          : '내장 BLUE 완료 · 지적 ' + count + '건 자동 기록됨';
+          : '내장 BLUE 완료 · 지적 ' + count + '건 자동 기록됨');
       }
     }
     function handlePollError(error, jobId, pendingMeta){
@@ -1710,7 +1754,8 @@
         if(pendingMeta) dropPending(pendingMeta.id, jobId);
         st.hostedError = '서버에서 해당 작업을 찾지 못했습니다.';
       }else if(st.pollFailures >= MAX_POLL_FAILURES){
-        stopPoll();
+        stopPoll(); stopClock();
+        st.hostedStatus = '';
         st.hostedError = '작업 상태 요청이 ' + MAX_POLL_FAILURES + '번 연속 실패했습니다. 「상태 새로고침」을 누르세요.';
       }else if(st.activeJob && !TERMINAL_STATES.includes(st.activeJob.state)){
         schedulePoll(jobId, pendingMeta || st.activePending);
@@ -1992,6 +2037,8 @@
       const nowIso = new Date(d.nowFn()).toISOString();
       const zero = !batch.items.length && isExplicitZeroFindingResponse(meta.raw);
       const parsed = parseJsonBlock(meta.raw);
+      const model = cleanModel(meta.modelInput || batch.model);
+      const condition = cleanStr(meta.conditionInput || batch.condition, 160);
       return {
         id: makeId('ext', d.cryptoApi),
         fileHash: art.sha256,
@@ -1999,8 +2046,9 @@
         fileName: art.name,
         detector: DETECTOR_EXTERNAL,
         sourceKind: 'external',
-        model: cleanModel(meta.modelInput || batch.model),
-        condition: cleanStr(meta.conditionInput || batch.condition, 160),
+        rawKey: externalRawKey(model, condition, meta.raw),
+        model,
+        condition,
         promptLabel: st.promptLabel,
         privatePrompt: st.privatePrompt,
         partial: batch.partial === true || parsed?.partial === true || parsed?.coverage?.complete === false,
@@ -2016,10 +2064,10 @@
     function externalSummaryLine(saved, batch){
       const unmatched = saved.findings.filter(f => f.pageIndex === null).length;
       const diag = (batch.diagnostics || []).map(x => x.message).filter(Boolean).join(' ');
-      const base = saved.findings.length === 0
-        ? '기록됨 · 지적 0건'
-        : '기록됨 · 지적 ' + saved.findings.length + '건' + (unmatched ? ' (위치 미지정 ' + unmatched + '건)' : '');
-      return diag ? base + ' · ' + diag : base;
+      const undecided = UNDECIDED_RUNS[saved.status]?.external;
+      const count = undecided && !saved.findings.length ? ''
+        : '지적 ' + saved.findings.length + '건' + (unmatched ? ' (위치 미지정 ' + unmatched + '건)' : '');
+      return ['기록됨', undecided, count, diag].filter(Boolean).join(' · ');
     }
     function focusImportedResult(){
       const scrollEl = nodes.ticketSection && !nodes.ticketSection.hidden ? nodes.ticket : nodes.resultsSummary;
@@ -2031,13 +2079,19 @@
         try{ focusEl.focus({ preventScroll: true }); }catch{ try{ focusEl.focus(); }catch{} }
       }
     }
+    function failExternalImport(message){
+      st.externalError = message;
+      st.externalStatus = '';
+      render();
+      return null;
+    }
     async function importExternalText(rawText, opts = {}){
       const paperGen = st.paperGen;
       const raw = typeof rawText === 'string' ? rawText : '';
-      if(!raw.trim()){ st.externalError = 'AI 응답을 붙여넣거나 파일을 선택하세요.'; render(); return null; }
+      if(!raw.trim()) return failExternalImport('AI 응답을 붙여넣거나 파일을 선택하세요.');
       const art = await resolveArtifact();
       if(!isCurrentPaper(paperGen, art?.sha256)) return null;
-      if(!art){ st.externalError = '검수할 PDF를 먼저 열어 주세요.'; render(); return null; }
+      if(!art) return failExternalImport('검수할 PDF를 먼저 열어 주세요.');
       st.artifact = art;
       st.artifactStale = false;
       const modelInput = cleanModel(opts.model !== undefined ? opts.model : st.externalModel);
@@ -2046,7 +2100,7 @@
       if(!isCurrentPaper(paperGen, art.sha256)) return null;
       const batch = parseExternalBatch(raw, art, segInfo, modelInput, conditionInput);
       const invalid = validateExternalBatch(batch, raw);
-      if(invalid){ st.externalError = invalid; render(); return null; }
+      if(invalid) return failExternalImport(invalid);
       try{
         const saved = upsertW8Run(buildExternalRecord(art, batch, segInfo, { raw, modelInput, conditionInput }));
         st.lastTerminalState = '';
@@ -2060,9 +2114,7 @@
         focusImportedResult();
         return saved;
       }catch(e){
-        st.externalError = e?.message || '저장하지 못했습니다.';
-        render();
-        return null;
+        return failExternalImport(e?.message || '저장하지 못했습니다.');
       }
     }
 
@@ -2307,7 +2359,11 @@
 
     function buildPromptDetails(){
       nodes.promptSelect = createEl(d.doc, 'select', { id: 'w8-blue-prompt-select', 'aria-label': '검수 지시문 선택' });
-      nodes.promptSelect.addEventListener('change', () => applyPromptSelection(nodes.promptSelect.value));
+      nodes.promptSelect.addEventListener('change', () => {
+        // Drop an untouched auto-filled name, or saving the next prompt would overwrite the previous one.
+        if(nodes.promptName.value === st.prefilledPromptName) nodes.promptName.value = '';
+        applyPromptSelection(nodes.promptSelect.value);
+      });
       nodes.conditionInput = createEl(d.doc, 'input', { id: 'w8-blue-condition', type: 'text', maxLength: 160, placeholder: '예: P0, W8-v6', 'aria-label': '실행 조건' });
       nodes.conditionInput.addEventListener('input', () => { st.condition = nodes.conditionInput.value; savePromptDraft(); });
       nodes.teamPromptFile = createEl(d.doc, 'input', { id: 'w8-blue-team-prompt-file', type: 'file', accept: '.txt,.md,.json,text/plain,text/markdown,application/json', 'aria-label': '프롬프트 파일 불러오기' });
@@ -2464,14 +2520,12 @@
       try{
         const text = await readFileText(f);
         if(expectedHash && st.artifact?.sha256 !== expectedHash){
-          st.externalError = '파일을 읽는 동안 PDF가 바뀌어 가져오지 않았습니다.';
-          render();
+          failExternalImport('파일을 읽는 동안 PDF가 바뀌어 가져오지 않았습니다.');
           return;
         }
         await importExternalText(text);
       }catch(e){
-        st.externalError = '응답 파일을 읽지 못했습니다: ' + (e?.message || '오류');
-        render();
+        failExternalImport('응답 파일을 읽지 못했습니다: ' + (e?.message || '오류'));
       }
     }
     function buildTicketCell(label, id, className){
@@ -2922,11 +2976,12 @@
     function computeConsensusMap(runs){
       const voters = new Map();
       for(const run of runs){
+        const voter = run.rawKey ? 'ext:' + run.rawKey : run.id;
         for(const f of run.findings){
           const key = consensusKey(f);
           if(!key) continue;
           if(!voters.has(key)) voters.set(key, new Set());
-          voters.get(key).add(run.id);
+          voters.get(key).add(voter);
         }
       }
       return voters;
@@ -3154,10 +3209,13 @@
       if(lead) nodes.verdictTitle.append(lead);
       nodes.verdictTitle.append(createEl(d.doc, 'b', { textContent: strong }));
     }
+    function pollStopped(){ return st.busy !== 'submit' && st.pollFailures >= MAX_POLL_FAILURES; }
     function checkingTicketCopy(activeJob, queued){
+      if(pollStopped()) return { state: '상태 확인 중단 · 새로고침 필요', step: '「상태 새로고침」을 눌러 작업 상태를 다시 확인하세요' };
       if(st.busy === 'submit') return { state: st.hostedStatus || 'PDF 업로드 확인 중…', step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
       if(queued) return { state: 'AI 검증 차례를 기다리는 중', step: '차례가 오면 AI가 앞뒤 문장과 표를 대조해요' };
-      if(activeJob?.progress?.phase === 'verifying') return { state: '2차 자체 검증 중', step: '1차 지적을 원문과 다시 대조하는 중' };
+      const phase = activeJob?.progress?.phase;
+      if(PHASE_STEPS[phase]) return { state: PHASE_LABELS[phase], step: PHASE_STEPS[phase] };
       return { state: activeJob ? 'AI가 논문을 읽는 중' : (st.hostedStatus || 'AI 검증을 준비하는 중'), step: 'AI가 앞뒤 문장과 표를 대조하는 중' };
     }
     function checkingModelName(activeJob, pending){
@@ -3197,13 +3255,14 @@
       nodes.ticketStubCode.textContent = meta.stubCode;
       nodes.ticketStubDate.textContent = formatDateDot(d.nowFn());
       nodes.ticketWait.hidden = false;
-      nodes.ticketWait.setAttribute('data-poll', st.pollFailures >= MAX_POLL_FAILURES ? 'stopped' : 'live');
+      nodes.ticketWait.setAttribute('data-poll', pollStopped() ? 'stopped' : 'live');
       nodes.ticketResult.hidden = true;
       nodes.ticketSteps.hidden = false;
       nodes.verdictBox.hidden = true;
       nodes.ticketState.textContent = copy.state;
       nodes.ticketStepCheck.textContent = copy.step;
-      startClock(checkingStartMs(activeJob, pending));
+      if(pollStopped()) stopClock();
+      else startClock(checkingStartMs(activeJob, pending));
       drawTicketBarcode(meta.barcode);
     }
     function failureTicketCopy(cancelled){
@@ -3545,7 +3604,8 @@
       st.busy = ''; st.busyToken = 0;
       stopPoll(); stopClock(); st.jobStartedAt = 0;
       st.activeJob = null; st.activePending = null; st.pollFailures = 0;
-      st.hostedStatus = ''; st.hostedError = '';
+      st.hostedStatus = st.hostedGate === 'ready' && st.capabilities ? readyHostedStatus() : '';
+      st.hostedError = '';
     }
     async function refresh(){
       if(st.destroyed) return currentProjectedRuns();

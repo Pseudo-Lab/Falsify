@@ -341,7 +341,8 @@
   function exportBatchJson(runs, summary, meta) {
     const s = summary;
     return JSON.stringify({
-      schema: 'falsify.w8.doe-export.v1', createdAt: meta?.createdAt || '', skippedNotes: meta?.skippedNotes || [],
+      schema: 'falsify.w8.doe-export.v1', createdAt: meta?.createdAt || meta?.exportedAt || '',
+      skippedNotes: Array.isArray(meta?.skippedNotes) ? meta.skippedNotes : [],
       runs: runs.map(r => ({ ...runRow(r), observedFindingCount: r.observed?.findingCount ?? null })),
       summary: {
         counts: s.counts, mainEffects: s.mainEffects, byType: s.byType, byDifficulty: s.byDifficulty, byExternal: s.byExternal,
@@ -362,6 +363,22 @@
     // Answer-key defect ids stay on the device that graded them only while the page is open.
     out.metrics = run.metrics && { ...run.metrics, byDefect: run.metrics.byDefect.map(({ defectId, ...rest }) => rest) };
     return out;
+  }
+  // Unsent runs lose their PDF and prompt with the page, so they come back as retryable instead of pending.
+  function restoreRun(r) {
+    const run = { ...runDefaults(), teamUp: false, codeVerify: false, ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false };
+    if (!r.jobId && ['pending', 'submitting'].includes(r.state)) Object.assign(run, { state: 'interrupted', error: 'reloaded' });
+    return run;
+  }
+  function readPersisted(storage) {
+    try { return JSON.parse(storage.getItem(STORAGE_KEY) || 'null'); } catch { return null; }
+  }
+  // Read-only: a saved batch of this server that resumePersisted() refuses because the connection differs.
+  function inspectPersisted(storage, scope) {
+    const saved = readPersisted(storage);
+    const found = saved?.version === 1 && saved.apiBase === scope.apiBase && Array.isArray(saved.runs) && saved.runs.length > 0;
+    const moved = found && (saved.authMode !== scope.authMode || saved.connectionGen !== scope.connectionGen);
+    return moved ? { count: saved.runs.length, authMode: saved.authMode } : null;
   }
   function observedOptions({ teamUp, codeVerify }) {
     return { teamUpApplied: teamUp?.applied ?? null, teamUpHeterogeneous: teamUp?.heterogeneous ?? null,
@@ -416,7 +433,7 @@
     function changed() { if (st.destroyed) return; persist(); notify(); }
     function persist() {
       if (!d.storage) return;
-      const runs = st.runs.filter(r => r.jobId || ['failed', 'interrupted'].includes(r.state)).map(persistable);
+      const runs = st.runs.map(persistable);
       try {
         d.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, apiBase: d.apiBase, authMode: d.authMode,
           autoGrade: st.autoGrade, teamBatchGen: st.teamBatchGen,
@@ -791,15 +808,14 @@
         return true;
       },
       resumePersisted(storage = d.storage, scope = { apiBase: d.apiBase, authMode: d.authMode, connectionGen: d.getConnectionGen() }) {
-        let saved = null;
-        try { saved = JSON.parse(storage.getItem(STORAGE_KEY) || 'null'); } catch { saved = null; }
+        const saved = readPersisted(storage);
         const same = saved?.version === 1 && saved.apiBase === scope.apiBase && saved.authMode === scope.authMode
           && saved.connectionGen === scope.connectionGen;
         if (!same) return null;
         st.autoGrade = typeof saved.autoGrade === 'boolean' ? saved.autoGrade : true;
         st.teamBatchGen = restoredTeamGen(saved);
         Object.assign(st, { batchId: saved.batchId, createdAt: saved.createdAt, startGen: scope.connectionGen });
-        st.runs = saved.runs.map(r => ({ ...runDefaults(), teamUp: false, codeVerify: false, ...r, paperLabel: paperTag(r.paperIndex), promptText: '', privatePrompt: false }));
+        st.runs = saved.runs.map(restoreRun);
         for (const run of st.runs) if (run.state === 'completed' && ['queued', 'grading'].includes(run.gradeState)) void poll(run);
         kickPolls();
         changed();
@@ -847,6 +863,6 @@
 
   return Object.freeze({
     STORAGE_KEY, expandMatrix, computeRunMetrics, summarizeBatch, exportRunsCsv, exportSummaryCsv, exportBatchJson,
-    createBatchRunner, exportFindingsCsv,
+    createBatchRunner, exportFindingsCsv, inspectPersisted,
   });
 });

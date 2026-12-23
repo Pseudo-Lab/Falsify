@@ -1059,3 +1059,142 @@ test('delayed Drive link availability event refreshes synced paper with sourceDr
     h.cleanup();
   }
 });
+
+const putsOf = h => h.calls.filter(c => c.path === '/v1/w8/paper-sync');
+
+test('switching account hides the previous account page and records the paper again for the new account', async () => {
+  const NEW_TOKEN = 'sealed-second-account-0123456789';
+  let token = SEALED_TOKEN;
+  const h = createHarness({
+    autoPopup: () => token,
+    routes(method, reqPath, init, fullUrl, fallback) {
+      if (reqPath !== '/v1/w8/paper-sync') return fallback(method, reqPath, init, fullUrl);
+      const pageId = init.headers.authorization === 'Bearer ' + NEW_TOKEN ? '902' : '901';
+      return { status: 200, body: { pageId, pageUrl: SITE + '/wiki/spaces/Falsify/pages/' + pageId } };
+    },
+  });
+  const open = (sha, opened) => {
+    h.paper.setPaper({ ready: true, sourceSha256: sha, name: 'P.pdf', hasEdits: false });
+    h.sync.show({ sourceSha256: sha, title: 'P.pdf', opened });
+  };
+  try {
+    await h.sync.ready;
+    await h.sync.connect();
+    open(SHA_A, true);
+    await until(() => h.sync.state().pageId === '901', 'recorded for the first account');
+
+    token = NEW_TOKEN;
+    await h.team.connect({ base: PREVIEW_BASE, paperLibrary: true });
+    assert.equal(h.nodes['w8-sync-link'].hidden, true, 'first account page is no longer linked');
+    assert.equal(h.sync.state().pageUrl, '');
+    assert.equal(h.sync.record(SHA_A).lastSyncedSignature, '');
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'connected');
+
+    open(SHA_B, false);
+    open(SHA_A, true);
+    await until(() => h.sync.state().pageId === '902', 'recorded for the new account');
+    assert.deepEqual(putsOf(h).map(c => c.headers.authorization), ['Bearer ' + SEALED_TOKEN, 'Bearer ' + NEW_TOKEN]);
+    assert.match(h.nodes['w8-sync-link'].href, /902$/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('edits left unsynced by a 401 are sent after the same account reconnects', async () => {
+  let expired = false;
+  const h = createHarness({
+    routes(method, reqPath, init, fullUrl, fallback) {
+      if (expired && /paper-sync|auth\/refresh/.test(reqPath)) return { status: 401, body: { error: { code: 'session_expired' } } };
+      return fallback(method, reqPath, init, fullUrl);
+    },
+  });
+  const edits = [{ ready: true, sourceSha256: SHA_A, name: 'A.pdf', hasEdits: true, artifact: { sha256: REV_A } }, { sha256: REV_A, sourceSha256: SHA_A, editCount: 1 }];
+  let carried;
+  try {
+    await h.sync.ready;
+    await h.sync.connect();
+    h.paper.setPaper({ ready: true, sourceSha256: SHA_A, name: 'A.pdf', hasEdits: false });
+    h.sync.show({ sourceSha256: SHA_A, title: 'A.pdf', opened: true });
+    await until(() => h.sync.state().pageId, 'first sync');
+    expired = true;
+    h.paper.setPaper(...edits);
+    h.sync.edited();
+    await until(() => h.sync.state().authExpired && !h.sync.state().syncing, 'edit hit the 401');
+    assert.equal(h.sync.record(SHA_A).dirty, true);
+    assert.equal(h.sync.record(SHA_A).pageUrl, '');
+    carried = Object.fromEntries(h.store.entries());
+  } finally {
+    h.cleanup();
+  }
+
+  // Reload with the paper restored, not freshly opened: only the saved dirty mark can trigger the PUT.
+  const back = createHarness({ preSeedStore: carried });
+  try {
+    await back.sync.ready;
+    back.paper.setPaper(...edits);
+    back.sync.show({ sourceSha256: SHA_A, title: 'A.pdf', opened: false });
+    assert.equal(putsOf(back).length, 0);
+    back.nodes['w8-sync-connect'].click();
+    await until(() => putsOf(back).length === 1 && back.sync.state().pageId, 'pending edit sent');
+    assert.equal(putsOf(back)[0].body.revisionSha256, REV_A);
+    assert.equal(back.sync.record(SHA_A).dirty, false);
+  } finally {
+    back.cleanup();
+  }
+});
+
+test('a 401 or sign-out from another panel updates the sync bar, and its own buttons report once', async () => {
+  let expired = false;
+  const h = createHarness({
+    routes(method, reqPath, init, fullUrl, fallback) {
+      if (expired && /\/papers|auth\/refresh/.test(reqPath)) return { status: 401, body: { error: { code: 'session_expired' } } };
+      return fallback(method, reqPath, init, fullUrl);
+    },
+  });
+  const seen = [];
+  h.doc.addEventListener('falsify:w8-paper-sync', event => { if (!event.detail.sourceSha256) seen.push(event.detail.status); });
+  const status = () => h.nodes['w8-sync-status'].textContent;
+  try {
+    await h.sync.ready;
+    await h.sync.connect();
+    assert.deepEqual(seen.splice(0), ['connected']);
+
+    // No paper open.
+    expired = true;
+    await assert.rejects(h.team.listPapers({ base: PREVIEW_BASE }), e => e.status === 401);
+    assert.match(status(), /만료/);
+    assert.equal(h.nodes['w8-sync-connect'].hidden, false);
+    assert.deepEqual(seen.splice(0), ['expired']);
+
+    // An open, synced paper.
+    expired = false;
+    await h.sync.connect();
+    h.paper.setPaper({ ready: true, sourceSha256: SHA_A, name: 'A.pdf', hasEdits: false });
+    h.sync.show({ sourceSha256: SHA_A, title: 'A.pdf', opened: true });
+    await until(() => h.sync.state().pageId, 'synced');
+    seen.length = 0;
+    expired = true;
+    await assert.rejects(h.team.listPapers({ base: PREVIEW_BASE }), e => e.status === 401);
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'expired');
+    assert.match(status(), /만료/);
+    assert.equal(h.nodes['w8-sync-connect'].hidden, false);
+    assert.equal(h.nodes['w8-sync-link'].hidden, true);
+    assert.deepEqual(seen.splice(0), ['expired']);
+
+    // A login elsewhere clears the notice; a sign-out elsewhere shows it.
+    expired = false;
+    await h.team.connect({ base: PREVIEW_BASE, paperLibrary: true });
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'connected');
+    h.team.disconnect();
+    assert.equal(h.nodes['w8-sync'].dataset.syncState, 'disconnected');
+    assert.match(status(), /끊어졌어요/);
+    assert.deepEqual(seen.splice(0), ['connected', 'disconnected']);
+
+    await h.sync.connect();
+    h.sync.disconnect();
+    assert.deepEqual(seen, ['connected', 'disconnected']);
+    assert.match(status(), /끊었어요/);
+  } finally {
+    h.cleanup();
+  }
+});

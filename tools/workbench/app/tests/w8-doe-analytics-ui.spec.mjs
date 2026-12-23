@@ -258,3 +258,15 @@ test('only public archive metrics, safe DOM, CSS classes and SVG geometry', () =
   for (const name of ['champion', 'promote', 'hold', 'reject']) assert.ok(css.includes('.w8-an-badge-' + name));
   assert.match(css, /@media \(max-width: 640px\)[\s\S]*\.w8-an-plots/);
 });
+
+test('leaderboard baseline buttons carry no empty id and name their configuration', async () => {
+  const t = view(() => page(sample()));
+  await t.load();
+  const choose = t.get('leaderboard').all('button').filter(n => n.textContent === '기준 선택');
+  assert.ok(choose.length > 1);
+  assert.ok(t.host.all('button').every(n => n.id !== ''));
+  assert.ok(choose.every(n => !('id' in n)));
+  assert.deepEqual(choose.map(n => n.attrs['aria-label']),
+    t.get('leaderboard').all('tbody')[0].children.map(row => row.children[0].textContent + ' 기준 선택'));
+  assert.equal(new Set(choose.map(n => n.attrs['aria-label'])).size, choose.length);
+});

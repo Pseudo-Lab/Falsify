@@ -1148,6 +1148,14 @@
       const count=doc.getElementById('booth-recipe-count');
       if(count) count.textContent=s.unresolved?s.applied+'곳 적용 · '+s.unresolved+'곳은 직접 골라 주세요':s.applied+'곳 적용했어요';
     }
+    /* 내 AI keeps its own result card; it follows the rows the user settles by hand. */
+    function announceFix(edit, result){
+      const EventCtor=doc.defaultView?.CustomEvent||root.CustomEvent;
+      if(typeof EventCtor!=='function'||typeof doc.dispatchEvent!=='function') return;
+      doc.dispatchEvent(new EventCtor('falsify:recipe-fix',{detail:{
+        applied:ui.summary?.applied??0,unresolved:ui.summary?.unresolved??0,edit,result
+      }}));
+    }
     function fixRow(item, entry){
       const holder={};
       const {editSource,assistMeta}=recipeSourceMeta(entry.recipe);
@@ -1160,6 +1168,7 @@
           if(ui.summary){ui.summary.applied+=1;ui.summary.unresolved-=1;}
           paintCount();
           fix.hidden=!fix.querySelector('.booth-find');
+          announceFix(item.edit,result);
         }
       });
       return holder.view.form;

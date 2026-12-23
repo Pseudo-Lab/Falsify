@@ -500,12 +500,17 @@
       attachments: createSourceState(),
       itemNotices: new Map(),
       sessionGen: 0,
+      lastConnectionGen: null,
       openGen: 0,
       destroyed: false,
     };
 
     function isConnected() {
       return Boolean(typeof d.team?.isConnected === 'function' && d.team.isConnected());
+    }
+
+    function currentConnectionGen() {
+      return typeof d.team?.connectionGeneration === 'function' ? d.team.connectionGeneration() : null;
     }
 
     function currentSyncBase() {
@@ -667,6 +672,7 @@
     async function loadSource(sourceKey, { reset = true } = {}) {
       if (st.destroyed) return;
       if (!isConnected()) { clear({ authExpired: st.authExpired }); return; }
+      st.lastConnectionGen = currentConnectionGen();
       const src = st[sourceKey];
       const syncBase = currentSyncBase();
       const listFn = teamListMethod(sourceKey);
@@ -953,9 +959,15 @@
 
     function handleSyncStateChange(stateName) {
       if (st.destroyed) return;
-      if (stateName === 'disconnected') { clear({ authExpired: false }); return; }
+      // With no paper open the sync bar reads 'disconnected' after an expiry too; keep the expiry notice.
+      if (stateName === 'disconnected') { clear({ authExpired: st.authExpired }); return; }
       if (stateName === 'expired') { clear({ authExpired: true }); return; }
       if ((stateName === 'connected' || stateName === 'synced') && isConnected()) {
+        const gen = currentConnectionGen();
+        if (gen !== null && st.lastConnectionGen !== null && gen !== st.lastConnectionGen) {
+          clear({ authExpired: false });
+          st.lastConnectionGen = gen;
+        }
         st.authExpired = false;
         if (st.expanded && needsInitialLoad()) void loadAll({ reset: true });
         else paint();
@@ -981,6 +993,11 @@
     listen(d.doc, 'falsify:w8-paper-sync', event => {
       if (event?.detail?.status === 'disconnected') clear({ authExpired: false });
       else if (event?.detail?.status === 'expired') clear({ authExpired: true });
+    });
+    listen(d.doc, 'falsify:w8-team-auth', event => {
+      if (event?.detail?.status === 'disconnected') clear({ authExpired: false });
+      else if (event?.detail?.status === 'expired') clear({ authExpired: true });
+      else if (event?.detail?.status === 'connected') handleSyncStateChange('connected');
     });
 
     if (nodes.syncRoot && typeof d.ObserverCtor === 'function') {

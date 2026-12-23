@@ -23,7 +23,9 @@
       return node;
     }
     function button(key, text, click) {
-      const node = el('button', { type: 'button', className: 'booth-btn line slim', id: key ? id(key) : '' }, text);
+      const props = { type: 'button', className: 'booth-btn line slim' };
+      if (key) props.id = id(key);
+      const node = el('button', props, text);
       node.addEventListener('click', click);
       return node;
     }
@@ -187,6 +189,7 @@
         const j = report.judgments[i];
         const badge = el('span', { className: 'w8-doe-badge w8-an-badge-' + j.verdict.toLowerCase(), title: j.reason }, j.verdict);
         const choose = button('', '기준 선택', () => rank(c.configKey));
+        choose.setAttribute('aria-label', c.label + ' 기준 선택');
         choose.disabled = c === champion;
         return [c.label, flags(c), c.scoredN + '/' + c.n, pct(c.weightedRecall.mean), pct(c.effectivePrecision.mean),
           secs(c.durationSec.median), j.k, delta(j.dWR), delta(j.dPrec), badge, choose];

@@ -644,6 +644,9 @@
     const unresolved=Array.isArray(res?.unresolved)?res.unresolved:[];
     return {applied,unresolved,line:countLine(applied,unresolved.length)};
   }
+  function resultSnapshot(res){
+    return {applied:[...(res?.applied||[])],unresolved:[...(res?.unresolved||[])]};
+  }
   function isWorkbenchDoc(doc){
     return doc?.documentElement?.dataset?.w8Workbench!==undefined&&!!doc?.getElementById?.('w8-review-tab');
   }
@@ -734,7 +737,7 @@
     else{link.removeAttribute('href');link.hidden=true;}
   }
   function createController(doc,v){
-    const s={lang:pageLang(),prompt:'',copyTimer:0,paperId:'',epoch:0,appliedCount:0,appliedHash:'',appliedAnswer:null,reviewWaitCleanup:null};
+    const s={lang:pageLang(),prompt:'',copyTimer:0,paperId:'',epoch:0,appliedCount:0,appliedHash:'',appliedAnswer:null,lastResult:null,reviewWaitCleanup:null};
     function syncLangChips(){
       for(const [button,on] of [[v.langKo,s.lang==='ko'],[v.langEn,s.lang==='en']]){button.classList.toggle('on',on);button.setAttribute('aria-pressed',String(on));}
     }
@@ -749,6 +752,7 @@
       s.appliedCount=0;
       s.appliedHash='';
       s.appliedAnswer=null;
+      s.lastResult=null;
       clear(v.result);
       v.result.hidden=true;
     }
@@ -875,6 +879,7 @@
       s.appliedCount=0;
       s.appliedHash=str(meta?.fileHash);
       s.appliedAnswer=null;
+      s.lastResult=null;
       v.apply.disabled=true;
       v.result.hidden=false;
       v.result.textContent='적용하는 중…';
@@ -886,6 +891,7 @@
         s.appliedCount=appliedCount;
         s.appliedHash=str(paperInfo(R).fileHash||meta?.fileHash);
         s.appliedAnswer=rawAnswer;
+        s.lastResult=resultSnapshot(res);
         const wb=isWorkbenchDoc(doc);
         const liveCount=wb?liveWorkbenchEditCount(s.appliedHash):null;
         const canGoBlue=wb&&appliedCount>0&&(liveCount===null||liveCount>0);
@@ -893,6 +899,19 @@
         renderDiagnostics(doc,v.diags,keptAfterApply(diags));
       }catch(error){if(live()) fail('적용하지 못했어요. '+(str(error?.message)||'잠시 후 다시 눌러 주세요.'));}
       finally{v.apply.disabled=false;}
+    }
+    /* A row the user settled by hand (booth-recipe.js) moves from "left" to "applied" on this card. */
+    function onRecipeFix(event){
+      const detail=event?.detail;
+      if(v.result.hidden||!s.lastResult||!detail?.edit) return;
+      const {applied,unresolved}=s.lastResult;
+      const same=unresolved.findIndex(item=>item.edit===detail.edit);
+      const at=same>=0?same:unresolved.findIndex(item=>item.edit?.find===detail.edit.find&&item.edit?.replace===detail.edit.replace);
+      if(at<0) return;
+      unresolved.splice(at,1);
+      applied.push({edit:detail.edit,...detail.result});
+      s.appliedCount=applied.length;
+      renderResult(doc,v.result,s.lastResult,isWorkbenchDoc(doc)?{canGoBlue:canOpenBlueReview(),onGoBlue:goToBlueReview}:null);
     }
     async function onApply(){
       const R=recipeApi();
@@ -939,6 +958,7 @@
       doc.addEventListener('falsify:document-clear',onClear);
       doc.addEventListener('falsify:paper-workspace-source',onIndex);
       doc.addEventListener('falsify:booth-lang-change',onLang);
+      doc.addEventListener('falsify:recipe-fix',onRecipeFix);
     }
     return {refresh,setLang,dispose(){
       stopReviewWait();
@@ -951,6 +971,7 @@
         doc.removeEventListener('falsify:document-clear',onClear);
         doc.removeEventListener('falsify:paper-workspace-source',onIndex);
         doc.removeEventListener('falsify:booth-lang-change',onLang);
+        doc.removeEventListener('falsify:recipe-fix',onRecipeFix);
       }
     }};
   }

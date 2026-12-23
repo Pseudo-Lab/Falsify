@@ -1359,3 +1359,243 @@ test('reloaded local PDF shows retry guidance and re-enables retry once the matc
   assert.equal(submitted[0].prompt, 'BLUE P0 BODY');
   view.destroy();
 });
+
+const TEAM_STALE = 'Confluence 연결이 바뀌어 이전 팀 배치는 이어서 실행할 수 없어요.';
+const savedRun = (seq, over) => ({ runKey: 'r' + seq, batchId: 'b', seq, paperIndex: 0, paperHash: sha(PDF_A), cellKey: 'c1', model: CAPS.models[0],
+  effort: 'high', promptId: 'p0', promptLabel: 'P0', repeatIndex: seq, state: 'failed', jobId: 'job-' + seq, gradeState: 'none', error: 'timeout', metrics: null, ...over });
+
+// The real engine restoring a saved batch into a freshly loaded page.
+async function reloadedView(runs, { connected = false, saved = {}, attachments = [] } = {}) {
+  const core = require('../dist/w8-doe-core.js');
+  const doc = makeDoc(), host = doc.createElement('section'), storage = makeStorage();
+  const { team, calls } = makeTeam({ connected, attachments });
+  storage.setItem(core.STORAGE_KEY, JSON.stringify({ version: 1, apiBase: AI, authMode: connected ? 'atl' : 'public', autoGrade: false,
+    teamBatchGen: null, connectionGen: team.gen, batchId: 'b', createdAt: '2026-12-23T00:00:00.000Z', runs, ...saved }));
+  const submitted = [];
+  team.aiRequest = async (_, path, opts) => {
+    if (path === '/v1/ai/capabilities') return { ...CAPS, models: [CAPS.models[0]] };
+    if (path === '/v1/ai/uploads') return { upload: { id: 'up', sha256: sha(opts.body) } };
+    if (path === '/v1/ai/jobs') { submitted.push(opts.body); return { job: { id: 'new' + submitted.length, state: 'completed', result: { findings: [] } } }; }
+    return { job: { state: 'completed' } };
+  };
+  const view = mount(host, { doc, team, core, storage, prompts: PROMPTS, crypto: globalThis.crypto, paperSync: PaperSync,
+    blue: { normalizeHostedFindings: x => x, projectGradeFindings: x => x }, grading: { canScore: () => true }, config: { hostedAi: { apiBase: AI } } });
+  mounted.push(view);
+  await view.ready;
+  const byId = id => host.all().find(node => node.id === id);
+  const button = text => host.all().find(node => node.tagName === 'BUTTON' && node.textContent === text);
+  return { view, host, doc, team, calls, core, storage, submitted, byId, button, retry: byId('w8-doe-retry'), rows: byId('w8-doe-rows'),
+    status: byId('w8-doe-queue-status'), alert: byId('w8-doe-alert') };
+}
+const repick = (t, bytes, name) => {
+  t.byId('w8-doe-files').files = [new File([bytes], name)];
+  t.byId('w8-doe-files').dispatchEvent(new Event('change'));
+};
+
+test('a new user:1 prompt never stands in for the lost prompt of a reloaded user:1 run', async () => {
+  const t = await reloadedView([savedRun(1, { promptId: 'user:1' })]);
+  t.byId('w8-doe-add-prompt').click();
+  const area = t.host.all().find(node => node.tagName === 'TEXTAREA');
+  area.value = 'DIFFERENT PROMPT';
+  area.dispatchEvent(new Event('input'));
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.equal(t.retry.disabled, true);
+  assert.match(t.status.textContent, /사용자 프롬프트 원문이 비워져/);
+  t.retry.click();
+  await settle();
+  assert.equal(t.submitted.length, 0);
+});
+
+test('typing a prompt repaints the queue without replacing the textarea', async () => {
+  const t = await mountView();
+  t.byId('w8-doe-add-prompt').click();
+  const area = () => t.host.all().find(node => node.tagName === 'TEXTAREA');
+  const before = area(), summarize = t.core.summarizeBatch;
+  let paints = 0;
+  t.core.summarizeBatch = runs => { paints++; return summarize(runs); };
+  before.value = 'x';
+  before.dispatchEvent(new Event('input'));
+  assert.equal(paints, 1);
+  assert.equal(area(), before);
+});
+
+test('reloaded unsent runs name the missing PDF, reject a different one and retry with the original', async () => {
+  const t = await reloadedView([savedRun(1, { state: 'pending', jobId: '', error: '' })]);
+  const tag = 'P1 (' + sha(PDF_A).slice(0, 8) + ')';
+  assert.ok(t.rows.textContent.includes(tag));
+  assert.match(t.rows.textContent, /중단 · 새로고침으로 중단됨/);
+  assert.ok(t.status.textContent.includes(tag));
+  assert.match(t.status.textContent, /같은 PDF를 다시 선택하면/);
+  repick(t, PDF_B, 'wrong.pdf');
+  await until(() => t.status.textContent.includes('해시가 달라요'), 'mismatch reported');
+  assert.equal(t.retry.disabled, true);
+  repick(t, PDF_A, 'original.pdf');
+  await until(() => t.status.textContent === '', 'match clears the message');
+  assert.equal(t.retry.disabled, false);
+  assert.match(t.rows.textContent, /original\.pdf/);
+  assert.doesNotMatch(t.storage.getItem(t.core.STORAGE_KEY), /original\.pdf|BLUE P0 BODY/);
+  t.retry.click();
+  await until(() => t.submitted.length === 1, 'unsent run submitted');
+  assert.equal(t.submitted[0].prompt, 'BLUE P0 BODY');
+});
+
+test('a reloaded team paper shows its attachment title once the list loads', async () => {
+  const t = await reloadedView([savedRun(1, { paperAttachmentId: 'a1' })], { connected: true, attachments: ONE_ATT });
+  assert.doesNotMatch(t.rows.textContent, /one\.pdf/);
+  t.view.show();
+  await until(() => t.rows.textContent.includes('one.pdf'), 'title resolved');
+});
+
+test('a batch saved on another connection is announced until a new batch replaces it', async () => {
+  const t = await reloadedView([savedRun(1), savedRun(2)], { saved: { authMode: 'atl' } });
+  assert.equal(t.view.state().runs, 0);
+  assert.equal(t.alert.textContent, '이전 Confluence 연결에서 실행한 배치(2건)는 연결 변경으로 복원하지 않았어요. 새 실험을 시작하면 이전 기록이 교체됩니다.');
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.match(t.alert.textContent, /복원하지 않았어요/);
+  t.byId('w8-doe-start').click();
+  assert.equal(t.alert.textContent, '');
+});
+
+test('an unrelated storage write keeps the draft and open detail; a cross-tab disconnect shows the stale alert', async () => {
+  const t = await restoredView(() => detailJob());
+  t.button('결과 (1)').click();
+  await until(() => t.rows.textContent.includes('TEAM_QUOTE'), 'detail opened');
+  t.byId('w8-doe-add-prompt').click();
+  const area = () => t.byId('w8-doe-panel-run').all().find(node => node.tagName === 'TEXTAREA');
+  const draft = area();
+  t.events.dispatchEvent(new Event('storage'));
+  assert.equal(area(), draft);
+  assert.match(t.rows.textContent, /TEAM_QUOTE/);
+  assert.equal(t.byId('w8-doe-alert').textContent, '');
+  t.team.connected = false;
+  t.events.dispatchEvent(new Event('storage'));
+  assert.equal(t.byId('w8-doe-alert').textContent, TEAM_STALE + ' 현재 연결로 새 실험을 시작해 주세요.');
+  assert.equal(t.byId('w8-doe-reconnect').hidden, false);
+  assert.doesNotMatch(t.rows.textContent, /TEAM_QUOTE/);
+});
+
+test('the team auth event refreshes the queue until the view is destroyed', async () => {
+  const t = await mountView();
+  const auth = status => t.doc.dispatchEvent(new CustomEvent('falsify:w8-team-auth', { detail: { status } }));
+  t.rec.runners[0].getTeamBatchGen = () => 3;
+  t.team.connected = false;
+  auth('disconnected');
+  assert.ok(t.byId('w8-doe-alert').textContent.startsWith(TEAM_STALE));
+  assert.equal(t.byId('w8-doe-reconnect').hidden, false);
+  await settle();
+  t.view.destroy();
+  const calls = t.calls.aiRequest.length;
+  t.team.gen++;
+  auth('connected');
+  await settle();
+  assert.equal(t.calls.aiRequest.length, calls);
+});
+
+test('a connection change while retry reloads its data explains the stale team batch', async () => {
+  for (const fail of [false, true]) {
+    const t = await reloadedView([savedRun(1, { paperHash: sha(PDF_TEAM), paperAttachmentId: 'a1' })], { connected: true, saved: { teamBatchGen: 3 } });
+    const pending = Promise.withResolvers();
+    t.team.getPaperAttachment = () => pending.promise;
+    t.retry.click();
+    assert.match(t.status.textContent, /다시 불러오는 중/);
+    t.team.gen++;
+    if (fail) pending.reject(new Error('Atlassian 연결을 취소했습니다.'));
+    else pending.resolve(new Blob([PDF_TEAM]));
+    await until(() => t.status.textContent === TEAM_STALE, 'stale batch explained');
+    assert.equal(t.submitted.length, 0);
+  }
+});
+
+test('the automatic retry hint does not overwrite an expired result message', async () => {
+  const t = await reloadedView([savedRun(1), savedRun(2, { state: 'completed', error: '' })]);
+  assert.match(t.status.textContent, /같은 PDF를 다시 선택하면/);
+  for (const label of ['결과 불러오기', '지적 CSV (15열)']) {
+    t.button(label).click();
+    await until(() => t.status.textContent.includes('만료'), label);
+    repick(t, enc('not a pdf'), 'note.txt');
+    await settle();
+    assert.equal(t.status.textContent, '결과 보관 기간이 만료됐어요.', 'later repaints keep it');
+  }
+});
+
+for (const [name, list, id, moreText] of [['PDF', 'listPaperAttachments', 'w8-doe-att-list', '더 보기'], ['prompt', 'listBluePrompts', 'w8-doe-team-prompts', '팀 프롬프트 더 보기']]) {
+  test('a double click on more team ' + name + 's loads one page, drops duplicates and never blocks a reset', async () => {
+    const t = await mountView(), cursors = [];
+    const item = attachmentId => ({ attachmentId, title: attachmentId, label: attachmentId });
+    let pending = Promise.withResolvers();
+    t.team[list] = ({ cursor } = {}) => { cursors.push(cursor); return cursor ? pending.promise : Promise.resolve({ items: [item('a1')], nextCursor: 'c1' }); };
+    const more = t.button(moreText);
+    t.view.show();
+    await until(() => t.inputIn(id).length === 1 && !more.disabled, 'first page');
+    more.dispatchEvent(new Event('click'));
+    more.dispatchEvent(new Event('click'));
+    assert.deepEqual(cursors, [undefined, 'c1']);
+    assert.equal(more.disabled, true);
+    pending.resolve({ items: [item('a1'), item('a2')], nextCursor: 'c2' });
+    await until(() => !more.disabled, 'second page');
+    assert.equal(t.inputIn(id).length, 2);
+
+    pending = Promise.withResolvers();
+    more.click();
+    sync(t, 'connected');
+    await until(() => cursors.length === 4 && !more.disabled, 'reset during a pending page');
+    pending.resolve({ items: [item('late')], nextCursor: 'c9' });
+    await settle();
+    assert.doesNotMatch(t.byId(id).textContent, /late/);
+    assert.equal(t.inputIn(id).length, 1);
+  });
+}
+
+test('an empty selected prompt gets its own start message', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  toggle(t.host.all().find(node => node.tagName === 'LABEL' && node.textContent.startsWith('기본 BLUE')).children[0], false);
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, '논문, 모델, 프롬프트를 하나 이상 골라 주세요.');
+  t.byId('w8-doe-add-prompt').click();
+  t.byId('w8-doe-start').click();
+  assert.equal(t.byId('w8-doe-queue-status').textContent, '선택한 프롬프트 내용이 비어 있어요. 내용을 입력하거나 기본 프롬프트를 골라 주세요.');
+  assert.equal(t.rec.runners.length, 1);
+});
+
+test('analytics reload once after new completions, also for equal one-run batches and on reopening the view', async () => {
+  const t = await analyticsView([]);
+  const analytics = t.byId('w8-doe-tab-analytics'), run = t.byId('w8-doe-tab-run');
+  const archive = () => t.requests.filter(([, path]) => path.startsWith('/v1/ai/archive')).length;
+  const complete = gradeState => t.rec.runners.at(-1).emit({ runs: [{ runKey: 'k', state: 'completed', gradeState }] });
+  const reopen = () => { run.click(); analytics.click(); };
+  analytics.click();
+  reopen();
+  analytics.click();
+  await settle();
+  assert.equal(archive(), 1, 'idle switches use the cache');
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  for (const expected of [2, 3]) {
+    t.byId('w8-doe-start').click();
+    complete('none');
+    reopen();
+    reopen();
+    await settle();
+    assert.equal(archive(), expected);
+  }
+  complete('graded');
+  t.view.show();
+  t.view.show();
+  await settle();
+  assert.equal(archive(), 4, 'grading refreshes the open tab when the view is shown again');
+});
+
+test('the JSON export carries the batch start time, skipped notes and auth mode', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  t.byId('w8-doe-start').click();
+  const started = Date.now();
+  await settle();
+  let meta;
+  t.core.exportBatchJson = (runs, summary, value) => { meta = value; return '{}'; };
+  t.byId('w8-doe-export-json').click();
+  assert.ok(Date.parse(meta.createdAt) <= started && Date.parse(meta.exportedAt) > started);
+  assert.deepEqual([meta.skippedNotes, meta.authMode], [['gemini-4-neon: 시각 첨부 미지원'], 'public']);
+  assert.match(t.host.textContent, /옵션\(2P\/V\/O\/T\/C\)/);
+  assert.match(t.host.textContent, /T=팀업 분업 · C=수치 검증/);
+});

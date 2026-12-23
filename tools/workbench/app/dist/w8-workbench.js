@@ -2,6 +2,7 @@
 (function () {
   'use strict';
   const byId = id => document.getElementById(id);
+  const OPENING_TEXT = '다른 논문을 여는 중이에요. 잠시 후 다시 선택해 주세요.';
 
   function mountArchive(paper) {
     const links = window.FalsifyW8PaperLinks;
@@ -19,10 +20,13 @@
       if (active !== doc) return;
       const original = links.url(doc.hash);
       const revision = doc.revision && links.url(doc.revision);
+      const hasAnyLink = Boolean(original || revision);
       setAnchor('w8-source-link', doc.enabled && original);
       setAnchor('w8-revision-link', doc.enabled && revision);
-      byId('w8-archive-action').textContent = doc.needsRevoke ? '링크 해제 다시 시도' : doc.enabled ? '링크 끄기' : '공유 링크 만들기';
-      byId('w8-archive-retry').hidden = !doc.failed || !doc.enabled;
+      byId('w8-archive-action').textContent = doc.needsRevoke ? '링크 해제 다시 시도'
+        : doc.enabled && (!doc.failed || hasAnyLink) ? '링크 끄기'
+        : doc.failed ? '공유 링크 다시 만들기' : '공유 링크 만들기';
+      byId('w8-archive-retry').hidden = !doc.failed || !doc.enabled || !hasAnyLink;
       notice.textContent = doc.message;
     }
     function remember(doc) {
@@ -112,6 +116,11 @@
       if (!doc) return;
       if (!doc.enabled && !doc.needsRevoke) {
         doc.enabled = true; doc.failed = false; remember(doc);
+        await save(doc, paper.state().hasEdits);
+        return;
+      }
+      /* Nothing was linked yet, so there is nothing to revoke: the button tries again. */
+      if (doc.enabled && doc.failed && !links.url(doc.hash) && !(doc.revision && links.url(doc.revision))) {
         await save(doc, paper.state().hasEdits);
         return;
       }
@@ -412,7 +421,7 @@
       renderRecent();
     }
     async function open(load, example, entry, options = {}) {
-      if (opening) return;
+      if (opening) { status.textContent = OPENING_TEXT; return; }
       busy(true);
       const previousName = byId('w8-name').textContent;
       const previousStep = document.documentElement.dataset.boothStep;
@@ -428,6 +437,7 @@
         status.textContent = paper.state().resumable?.hasSource ? '' : '기기에 PDF를 저장할 수 없어요. 수정본은 다운로드할 수 있습니다.';
       } catch (error) {
         showStep(paper.state().ready ? previousStep : 'pick');
+        renderRecent();
         byId('w8-name').textContent = previousName;
         status.textContent = error.message || 'PDF를 열지 못했습니다.';
       } finally { busy(false); }
@@ -529,6 +539,7 @@
     drop.addEventListener('drop', event => {
       event.preventDefault();
       delete drop.dataset.drag;
+      if (opening) { status.textContent = OPENING_TEXT; return; }
       const file = event.dataTransfer.files[0];
       if (file && (file.type === 'application/pdf' || /\.pdf$/i.test(file.name))) void open(() => file, false);
       else status.textContent = 'PDF 파일을 선택해 주세요.';
