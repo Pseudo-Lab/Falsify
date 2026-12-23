@@ -2640,9 +2640,15 @@
       nodes.gradeBtn.addEventListener('click', () => { void gradeActiveRun(); });
       nodes.gradeBadge = createEl(d.doc, 'span', { className: 'w8-answer-key-badge', hidden: true });
       nodes.gradeStatus = createEl(d.doc, 'p', { id: 'w8-blue-grade-status', className: 'booth-small', role: 'status', 'aria-live': 'polite' });
+      nodes.reopenLauncherBtn = createEl(d.doc, 'button', { id: 'w8-blue-reopen-launcher', type: 'button', className: 'button secondary booth-btn line slim', textContent: '새 검수 / 내 AI' });
+      nodes.reopenLauncherBtn.addEventListener('click', () => {
+        nodes.launcherDetails.open = true;
+        nodes.launcherDetails.scrollIntoView?.({ block: 'nearest' });
+        nodes.launcherSummary?.focus?.();
+      });
       nodes.resultsHead = createEl(d.doc, 'div', { className: 'step-head w8-blue-results-head' },
         createEl(d.doc, 'div', {}, nodes.resultsTitle, nodes.resultsSummary),
-        createEl(d.doc, 'div', { className: 'w8-blue-grade-actions' }, nodes.gradeBtn, nodes.gradeBadge, nodes.gradeStatus));
+        createEl(d.doc, 'div', { className: 'w8-blue-grade-actions' }, nodes.gradeBtn, nodes.gradeBadge, nodes.gradeStatus, nodes.reopenLauncherBtn));
 
       nodes.findingsSummary = createEl(d.doc, 'summary', { id: 'w8-blue-findings-summary', className: 'w8-blue-fold-summary', textContent: 'AI 전체 지적 보기' });
       nodes.findingTools = createEl(d.doc, 'div');

@@ -834,7 +834,7 @@
     const stage=doc&&doc.getElementById('paper-before-stage');
     if(!stage||!canMount(doc,opts&&opts.force)||doc.getElementById('booth-pe-bar')) return false;
     const html=doc.documentElement;
-    const st={sel:null,sheet:null,focus:null,pendingClick:null,fileHash:'',pageEl:null,auto:new Set(),autoOff:false,composing:false,hoverFrame:0};
+    const st={sel:null,sheet:null,focus:null,pendingClick:null,lastWord:null,fileHash:'',pageEl:null,auto:new Set(),autoOff:false,composing:false,hoverFrame:0};
     const ws=()=>root.FalsifyPaperWorkspace||null;
     const store=()=>root.FalsifyBoothEdits||null;
     function el(tag, className, text){
@@ -1363,11 +1363,17 @@
       syncTyping();
       if(barMode()) root.setTimeout(placePop,0);
     }
+    /* Where the keyboard resumes on this page, and which edit (if any) sits on that word. */
+    function rememberWord(page, pageIndex, word, existing){
+      const index=word?pageWords(page).findIndex(w=>w.span===word.span&&w.token.end>word.token.start):-1;
+      st.lastWord=index<0?null:{pageIndex,index,editId:existing?existing.id:null};
+    }
     function selectWord(page, word){
       const pageIndex=call('getPageIndex');
       if(!word||!Number.isInteger(pageIndex)) return;
       const api=store();
       const existing=api?api.at(pageIndex,word.rect.x+word.rect.w/2,word.rect.y+word.rect.h/2):null;
+      rememberWord(page,pageIndex,word,existing);
       if(existing&&isBlockEdit(existing)){openParagraphSheet(page,pageIndex,word,existing);return;}
       openPop(page,pageIndex,word,existing);
     }
@@ -1382,6 +1388,23 @@
       if(!word) return;
       revealInStage(word);
       selectWord(sel.page,makeWord(sel.page,target.span,target.token));
+    }
+    /* Next or previous word outside the paragraph edit the sheet is on; an unsaved draft stays open. */
+    function stepFromSheet(delta){
+      const cur=st.sheet;
+      const last=st.lastWord;
+      const api=store();
+      if(!cur||!last||sheetArea.value!==cur.prefill) return;
+      const words=pageWords(cur.page);
+      for(let i=last.index+delta;words[i];i+=delta){
+        const word=makeWord(cur.page,words[i].span,words[i].token);
+        if(!word) continue;
+        const hit=api?.at(cur.pageIndex,word.rect.x+word.rect.w/2,word.rect.y+word.rect.h/2);
+        if(last.editId&&hit?.id===last.editId) continue;
+        revealInStage(word);
+        selectWord(cur.page,word);
+        return;
+      }
     }
     function revealInStage(word){
       if(!word||!zoomed()) return;
@@ -1495,6 +1518,7 @@
       const hitEdit=api?api.at(pageIndex,px,py):null;
       const word=wordAt(page,clientX,clientY);
       const existing=hitEdit||(word&&api?api.at(pageIndex,word.rect.x+word.rect.w/2,word.rect.y+word.rect.h/2):null);
+      rememberWord(page,pageIndex,word,existing);
       if(existing){
         if(isBlockEdit(existing)) openParagraphSheet(page,pageIndex,word,existing);
         else openPop(page,pageIndex,word,existing);
@@ -1643,12 +1667,14 @@
       if(hash===st.fileHash) return;
       st.fileHash=hash;
       st.pendingClick=null;
+      st.lastWord=null;
       closePop(false);
       closeSheet(false);
       repaintCurrent();
     }
     function onClear(){
       st.pendingClick=null;
+      st.lastWord=null;
       closePop(false);
       closeSheet(false);
       repaintCurrent();
@@ -1695,22 +1721,41 @@
       if(page&&page.contains(target)) return;
       closePop(false);
     }
-    function onKey(event){
+    function trapTab(event, controls){
+      if(!controls.length) return;
+      const [from,to]=event.shiftKey?[controls[0],controls.at(-1)]:[controls.at(-1),controls[0]];
+      if(event.target!==from) return;
+      event.preventDefault();
+      to.focus();
+    }
+    /* Enter or Space on the page itself opens the word editor where the keyboard last was. */
+    function onStageKey(event){
+      if(event.target!==stage||!editing()||!pop.hidden||!sheet.hidden||!['Enter',' '].includes(event.key)) return;
+      event.preventDefault();
+      const page=pageEl();
+      const words=page?pageWords(page):[];
+      if(!words.length) return;
+      const at=st.lastWord?.pageIndex===call('getPageIndex')?Math.min(st.lastWord.index,words.length-1):0;
+      const word=makeWord(page,words[at].span,words[at].token);
+      revealInStage(word);
+      selectWord(page,word);
+    }
+    function popControls(){
+      const list=barMode()?[prev,input,next,apply,whole,revert,cancel]:[input,apply,whole,revert,cancel];
+      return list.filter(canFocus);
+    }
+    function onPopKey(event){
       if(event.isComposing||st.composing||event.keyCode===229) return;
-      if(event.key==='Enter'){event.preventDefault();commitPop();}
-      else if(event.key==='Escape'){event.preventDefault();closePop(true);}
+      if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closePop(true);}
+      else if(event.key==='Enter'&&event.target===input){event.preventDefault();commitPop();}
+      else if(event.altKey&&['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();step(event.key==='ArrowRight'?1:-1);}
+      else if(event.key==='Tab') trapTab(event,popControls());
     }
     function onSheetKey(event){
       if(event.isComposing||st.composing||event.keyCode===229) return;
       if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeSheet(true);}
-      else if(event.key==='Tab'){
-        const controls=[sheetArea,sheetApply,sheetCancel];
-        const next=event.shiftKey?controls.at(-1):controls[0];
-        if(event.target===(event.shiftKey?controls[0]:controls.at(-1))){
-          event.preventDefault();
-          next.focus();
-        }
-      }
+      else if(event.key==='Tab') trapTab(event,[sheetArea,sheetApply,sheetCancel]);
+      else if(event.altKey&&['ArrowLeft','ArrowRight'].includes(event.key)){event.preventDefault();stepFromSheet(event.key==='ArrowRight'?1:-1);}
       else if(event.key==='Enter'&&(event.ctrlKey||event.metaKey)){event.preventDefault();commitSheet();}
     }
 
@@ -1725,7 +1770,8 @@
     prev.addEventListener('click',()=>step(-1));
     next.addEventListener('click',()=>step(1));
     for(const node of [prev,next,apply,revert]) node.addEventListener('pointerdown',event=>event.preventDefault());
-    input.addEventListener('keydown',onKey);
+    stage.addEventListener('keydown',onStageKey);
+    pop.addEventListener('keydown',onPopKey);
     input.addEventListener('compositionstart',()=>{st.composing=true;});
     input.addEventListener('compositionend',()=>{st.composing=false;});
     input.addEventListener('focus',()=>{try{input.select();}catch{}});

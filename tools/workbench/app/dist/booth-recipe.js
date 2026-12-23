@@ -1086,10 +1086,21 @@
     const bar=el('div',{className:'booth-tabs',role:'tablist','aria-label':'고치는 방법'});
     for(const [key,label] of tabs){
       const button=el('button',{id:'booth-tab-'+key,type:'button',className:'booth-tab',role:'tab','aria-controls':'booth-pane-'+key,'aria-selected':String(key==='find'),textContent:label});
+      button.tabIndex=key==='find'?0:-1;
       button.addEventListener('click',()=>selectTab(key));
       tabButtons[key]=button;
       bar.append(button);
     }
+    bar.addEventListener('keydown',event=>{
+      const keys=tabs.map(([key])=>key);
+      const at=keys.indexOf(ui.tab);
+      const to={ArrowLeft:at-1,ArrowRight:at+1,Home:0,End:keys.length-1}[event.key];
+      if(to===undefined) return;
+      event.preventDefault();
+      const key=keys[(to+keys.length)%keys.length];
+      selectTab(key);
+      tabButtons[key].focus();
+    });
     const section=el('section',{id:'booth-recipe',className:'booth-recipe','aria-label':'고치는 방법'},card,bar,panes.find,panes.myai);
     const hint=doc.getElementById('booth-hint')||doc.getElementById('w8-hint');
     if(hint) hint.after(section); else editStep.append(section);
@@ -1128,6 +1139,7 @@
       placeFix(key);
       for(const [name] of tabs){
         tabButtons[name].setAttribute('aria-selected',String(name===key));
+        tabButtons[name].tabIndex=name===key?0:-1;
         panes[name].hidden=name!==key;
       }
       findMore.hidden=key!=='find';

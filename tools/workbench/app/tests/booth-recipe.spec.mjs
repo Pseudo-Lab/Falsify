@@ -675,6 +675,32 @@ test('workbench apply places a multi-line find as one edit covering both lines',
   assert.deepEqual(stored.rects.map(r => r.y), [0.15, 0.20], 'one rect on each line');
 });
 
+test('recipe tabs keep one Tab stop and move with arrows, Home and End', () => {
+  const {nodes, byId, document} = fakeEditDocument();
+  load({document, addEventListener() {}, FalsifyPaperWorkspace: stubWorkspace()});
+  const tabs = [byId('booth-tab-find'), byId('booth-tab-myai')];
+  const panes = [byId('booth-pane-find'), byId('booth-pane-myai')];
+  const bar = nodes.find(n => n.role === 'tablist');
+  let focused = null;
+  for (const tab of tabs) tab.focus = () => { focused = tab; };
+  const press = key => {
+    let prevented = false;
+    bar.on.keydown({key, preventDefault() { prevented = true; }});
+    return prevented;
+  };
+  assert.deepEqual(tabs.map(tab => tab.tabIndex), [0, -1]);
+  for (const [key, active] of [['ArrowRight', 1], ['ArrowRight', 0], ['ArrowLeft', 1], ['Home', 0], ['End', 1], ['ArrowLeft', 0]]) {
+    assert.equal(press(key), true);
+    assert.equal(focused, tabs[active], key);
+    assert.deepEqual(tabs.map(tab => tab.tabIndex), active ? [-1, 0] : [0, -1]);
+    assert.deepEqual(tabs.map(tab => tab['aria-selected']), active ? ['false', 'true'] : ['true', 'false']);
+    assert.deepEqual(panes.map(pane => !!pane.hidden), active ? [true, false] : [false, true]);
+  }
+  assert.equal(press('Enter'), false);
+  tabs[1].on.click();
+  assert.deepEqual(tabs.map(tab => tab.tabIndex), [-1, 0]);
+});
+
 test('settling a fix row by hand dispatches falsify:recipe-fix with the updated counts and its edit', async () => {
   const {nodes, events, document} = fakeEditDocument();
   const workspace = {getSource: () => ({fileHash: 'a'.repeat(64), file: {}, pages: PAGES})};

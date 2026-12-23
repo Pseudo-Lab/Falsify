@@ -473,7 +473,7 @@ test('booth-pageedit.css never uses a CSS-wide keyword as a grid-area name', asy
 
 /* Undo/redo and 수정 목록 wiring, on a small fake DOM: buttons sit in the tools, the list panel before
    the stage, store changes repaint them, and Ctrl/Cmd+Z / Shift+Z / Y step history only when no field has the keyboard. */
-async function mountedEditor() {
+async function mountedEditor({touch = true} = {}) {
   const editsSource = await readFile(fileURLToPath(new URL('../dist/booth-edits.js', import.meta.url)), 'utf8');
   const nodes = [];
   const docListeners = {};
@@ -508,7 +508,7 @@ async function mountedEditor() {
     createElement: node,
     addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
   };
-  const ctx = vm.createContext({console, Node: Object, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: () => ({matches: true}),
+  const ctx = vm.createContext({console, Node: Object, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: query => ({matches: touch || query !== '(pointer:coarse)'}),
     FalsifyPaperWorkspace: {showPage: n => { shown.push(n); return true; }, getZoom: () => 1, getPageIndex: () => 0}});
   ctx.window = ctx;
   vm.runInContext(editsSource, ctx, {filename: 'booth-edits.js'});
@@ -574,6 +574,108 @@ test('paragraph sheet traps Tab and restores focus, Escape closes only the top e
   assert.equal(panel.hidden, true);
   assert.equal(doc.activeElement, toggle);
 });
+
+/* A 100x100 page of three text lines, one unit per character, so a word's rect follows from its offset. */
+async function keyboardEditor(options) {
+  const editor = await mountedEditor(options);
+  const {nodes, byId, stage, doc} = editor;
+  const byClass = name => nodes.find(n => n.className === name);
+  const rect = (left, top, width) => ({left, top, width, height: 5, right: left + width, bottom: top + 5});
+  const spans = ['alpha beta', 'gamma delta', 'omega end'].map((text, i) => Object.assign(doc.createElement('span'), {
+    text, dataset: {i: String(i)}, childNodes: [{nodeType: 3, nodeValue: text, top: 10 + i * 10}],
+    getBoundingClientRect: () => rect(0, 10 + i * 10, text.length),
+  }));
+  doc.createRange = () => {
+    const range = {setStart(node, at) { range.node = node; range.from = at; }, setEnd(node, at) { range.to = at; }};
+    range.getBoundingClientRect = () => rect(range.from, range.node.top, range.to - range.from);
+    range.getClientRects = () => [range.getBoundingClientRect()];
+    return range;
+  };
+  const page = doc.createElement('div');
+  page.getBoundingClientRect = () => ({left: 0, top: 0, right: 100, bottom: 100, width: 100, height: 100});
+  page.querySelectorAll = selector => (selector.includes('span[data-i]') ? spans : []);
+  stage.querySelector = selector => (selector === ':scope>.paper-page' ? page : null);
+  const pop = byId('booth-pe-pop'), sheet = byId('booth-pe-sheet'), input = byId('booth-pe-input'), area = byId('booth-pe-sheet-text');
+  for (const n of nodes) n.isConnected = true;
+  function press(target, key, extra = {}) {
+    target.focus();
+    const event = {target, key, ...extra, preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; }};
+    const host = [pop, sheet].find(box => box.children.some(c => c === target || c.children?.some(d => d === target || d.children?.includes(target)))) || target;
+    for (const fn of host.on.keydown || []) fn(event);
+    return event;
+  }
+  return {...editor, byClass, spans, page, pop, sheet, input, area, press};
+}
+
+test('Enter or Space on the page opens the word editor, Alt+arrows walk past a paragraph edit, and Enter resumes there', async () => {
+  const {store, stage, doc, docListeners, spans, pop, sheet, input, area, byClass, press} = await keyboardEditor({touch: false});
+  const alt = {altKey: true};
+  store.add({pageIndex: 0, rects: [{x: 0, y: 0.2, w: 0.11, h: 0.05}], originalText: 'gamma delta', newText: 'gamma DELTA', source: 'paragraph'});
+  assert.equal(press(stage, 'x').defaultPrevented, undefined);
+  assert.equal(press(stage, 'Enter').defaultPrevented, true);
+  assert.deepEqual([pop.hidden, input.value, doc.activeElement], [false, 'alpha', input]);
+  press(input, 'ArrowRight', alt);
+  assert.equal(input.value, 'beta');
+  press(input, 'ArrowRight', alt);
+  assert.deepEqual([pop.hidden, sheet.hidden, area.value], [true, false, 'gamma DELTA']);
+  press(area, 'ArrowRight', alt);
+  assert.deepEqual([pop.hidden, sheet.hidden, input.value], [false, true, 'omega'], 'every word of the paragraph edit is passed at once');
+  press(input, 'ArrowLeft', alt);
+  assert.equal(sheet.hidden, false);
+  area.value = 'unsaved draft';
+  assert.equal(press(area, 'ArrowLeft', alt).defaultPrevented, true, 'never the browser Back shortcut');
+  assert.deepEqual([sheet.hidden, area.value], [false, 'unsaved draft']);
+  area.value = 'gamma DELTA';
+  press(area, 'ArrowLeft', alt);
+  assert.deepEqual([sheet.hidden, input.value], [true, 'beta']);
+
+  input.value = 'BETA';
+  assert.equal(press(byClass('booth-pe-whole'), 'Enter').defaultPrevented, undefined, 'Enter on a button still clicks it');
+  press(input, 'Enter', {isComposing: true});
+  assert.equal(store.list().length, 1);
+  press(input, 'Enter');
+  assert.deepEqual([...store.list().map(e => e.newText)], ['gamma DELTA', 'BETA']);
+  assert.equal(doc.activeElement, stage);
+  press(stage, ' ');
+  assert.equal(input.value, 'BETA', 'resumes on the word that was just edited');
+  const escape = press(byClass('booth-pe-cancel'), 'Escape');
+  assert.ok(escape.defaultPrevented && escape.stopped);
+  assert.deepEqual([pop.hidden, doc.activeElement], [true, stage]);
+
+  docListeners['falsify:document-clear'][0]();
+  press(stage, 'Enter');
+  assert.equal(input.value, 'alpha', 'another paper starts at its first word');
+  press(input, 'Escape');
+  spans.length = 0;
+  press(stage, 'Enter');
+  assert.equal(pop.hidden, true, 'a page without text opens nothing');
+});
+
+test('a clicked paragraph edit is also left with Alt+arrows', async () => {
+  const {store, stage, page, docListeners, sheet, input, area, press} = await keyboardEditor({touch: false});
+  store.add({pageIndex: 0, rects: [{x: 0, y: 0.2, w: 0.11, h: 0.05}], originalText: 'gamma delta', newText: 'gamma DELTA', source: 'paragraph'});
+  press(stage, 'Enter');
+  press(input, 'Escape');
+  page.contains = target => target === page;
+  docListeners.click[0]({target: page, clientX: 8, clientY: 22, stopPropagation() {}});
+  assert.equal(sheet.hidden, false);
+  press(area, 'ArrowRight', {altKey: true});
+  assert.equal(input.value, 'omega');
+});
+
+for (const touch of [false, true]) {
+  test('Tab stays inside the ' + (touch ? 'mobile bar' : 'desktop popover'), async () => {
+    const {stage, doc, input, byClass, press} = await keyboardEditor({touch});
+    press(stage, 'Enter');
+    const first = touch ? byClass('booth-pe-step booth-pe-prev') : input;
+    const last = byClass('booth-pe-cancel');
+    assert.equal(press(last, 'Tab').defaultPrevented, true);
+    assert.equal(doc.activeElement, first);
+    assert.equal(press(first, 'Tab', {shiftKey: true}).defaultPrevented, true);
+    assert.equal(doc.activeElement, last);
+    assert.equal(press(byClass('booth-pe-whole'), 'Tab').defaultPrevented, undefined, 'middle controls keep native Tab order');
+  });
+}
 
 test('history buttons, edit list and undo/redo keys drive FalsifyBoothEdits', async () => {
   const {nodes, byId, store, doc, docListeners, html, beforeStage, shown} = await mountedEditor();

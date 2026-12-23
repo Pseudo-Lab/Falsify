@@ -37,7 +37,7 @@ html[data-booth-step] .paper-text-layer span[data-i]{
 .booth-pe-fit[hidden]{display:none}
 .booth-pe-tools{flex:none;display:flex;gap:6px}
 .booth-pe-zoom{padding:0;width:44px;font-size:18px}
-.booth-pe-fit:disabled{opacity:.4;cursor:default}
+.booth-pe-fit:disabled{opacity:.6;cursor:default}
 .booth-pe-desk-tip{display:none;margin:0;font-size:13px;line-height:1.5;color:var(--ev-ink-2,#3a3f47)}
 .booth-pe-desk-tip>p{margin:0}
 .booth-pe-desk-tip>.booth-pe-keys{margin-top:2px;font-size:12px;color:var(--ev-muted,#6b717a)}

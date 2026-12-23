@@ -13,7 +13,24 @@
   const secs = x => finite(x) ? num(x) + '초' : '—';
   const gradingHint = '채점 완료 이력이 쌓이면 산점도와 1차 파레토 전선이 표시됩니다. 배치 DOE에서 Confluence 연결 후 자동 채점하거나 기존 완료 실행의 [재채점]을 눌러 주세요.';
 
-  function mount(host, { doc, root, analytics, team, aiBase, getAvailableModels, onApplyAb, downloadJson }) {
+  const VERDICT_TEXT = { CHAMPION: '기준 (CHAMPION)', PROMOTE: '승격 (PROMOTE)', HOLD: '보류 (HOLD)', REJECT: '제외 (REJECT)' };
+  const verdictText = v => VERDICT_TEXT[v] || v;
+  // Entries on the same pixel fan out on a circle whose center is first pulled inside the axes.
+  function spreadOverlaps(entries) {
+    const groups = new Map(), keyOf = e => Math.round(e.x) + ':' + Math.round(e.y);
+    for (const e of entries) groups.set(keyOf(e), [...(groups.get(keyOf(e)) || []), e]);
+    const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
+    return entries.map(e => {
+      const group = groups.get(keyOf(e));
+      if (group.length === 1) return e;
+      const radius = clamp(5 + 2.5 * group.length, 12, 18);
+      const angle = 2 * Math.PI * group.indexOf(e) / group.length - Math.PI / 2;
+      return { ...e, crowded: true, x: clamp(group[0].x, 48 + radius, 432 - radius) + radius * Math.cos(angle),
+        y: clamp(group[0].y, 36 + radius, 228 - radius) + radius * Math.sin(angle) };
+    });
+  }
+
+  function mount(host, { doc, root, analytics, team, aiBase, getAvailableModels, onApplyAb, onOpenRun, downloadJson }) {
     let runs = [], normal, configs, effects, weaknesses, report, champion, selected, efficiency;
     let generation = 0, pending, destroyed = false, tokens = false;
     const id = key => 'w8-an-' + key;
@@ -30,7 +47,7 @@
       return node;
     }
     const card = (key, title, ...kids) => el('section', { id: id(key), className: 'w8-doe-card' },
-      el('h3', { className: 'w8-doe-title' }, title), ...kids);
+      el('h2', { className: 'w8-doe-title' }, title), ...kids);
     function table(label, headers, rows) {
       const head = el('tr', {}, ...headers.map(h => el('th', { scope: 'col' }, h)));
       const body = el('tbody', {});
@@ -73,16 +90,26 @@
       } catch {
         if (gen === generation) {
           pending = null;
-          status.textContent = '누적 이력을 불러오지 못했어요. 새로고침해 주세요.';
+          if (rows.size) show(rows, '일부 이력(' + rows.size + '건)만 불러왔어요. 새로고침해 주세요.');
+          else status.textContent = '누적 이력을 불러오지 못했어요. 새로고침해 주세요.';
         }
         return;
       }
+      show(rows, before != null ? '커서가 반복되어 여기까지 불러왔어요. 새로고침해 주세요.'
+        : rows.size ? '' : '아직 누적된 BLUE 실행 이력이 없습니다.');
+    }
+    function show(rows, text) {
       runs = [...rows.values()];
       backup.disabled = !runs.length;
-      status.textContent = before != null ? '커서가 반복되어 여기까지 불러왔어요. 새로고침해 주세요.'
-        : runs.length ? '' : '아직 누적된 BLUE 실행 이력이 없습니다.';
+      status.textContent = text;
       if (runs.length) render();
-      else content.replaceChildren();
+      else content.replaceChildren(emptyCard());
+    }
+    function emptyCard() {
+      const open = typeof onOpenRun === 'function'
+        ? [el('div', { className: 'w8-doe-actions' }, button('open-run', '배치 실행으로 이동', () => onOpenRun()))] : [];
+      return card('empty', '누적 이력 비교', el('p', { className: 'w8-doe-note' },
+        '배치 DOE를 실행하고 채점하면 설정별 성능 비교가 여기에 쌓여요.'), ...open);
     }
 
     function svg(tag, attrs, text) {
@@ -93,7 +120,7 @@
     }
     function axes(plot, label, max, quality) {
       const tick = (x, y, text, anchor = 'middle') => plot.append(svg('text', { x, y, 'text-anchor': anchor }, text));
-      tick(48, 16, '가중 재현율', 'start');
+      tick(48, 22, '가중 재현율', 'start');
       tick(240, 273, label);
       for (let i = 0; i <= 4; i++) {
         const x = 48 + 96 * i, y = 228 - 48 * i;
@@ -103,11 +130,16 @@
       }
     }
     const points = new Map();
-    function point(c, cx, cy, frontier) {
+    function point({ c, x: cx, y: cy, frontier, crowded }, hits) {
       const classes = ['w8-an-point', frontier && 'is-frontier', c === champion && 'is-champion'].filter(Boolean).join(' ');
-      const circle = svg('circle', { cx, cy, r: Math.min(9, 3 + 1.5 * Math.sqrt(c.scoredN)), tabindex: 0,
+      const circle = svg('circle', { cx, cy, r: Math.min(9, Math.max(5.5, 3 + 1.5 * Math.sqrt(c.scoredN))), tabindex: 0,
         role: 'button', 'data-config-key': c.configKey, 'aria-label': c.label + ' · ' + metrics(c) });
+      circle.append(svg('title', {}, c.label + '\n' + metrics(c)));
+      const sz = crowded ? 24 : 28;
+      const hit = svg('rect', { class: 'w8-an-hit', x: cx - sz / 2, y: cy - sz / 2, width: sz, height: sz, rx: sz / 2, 'aria-hidden': 'true' });
+      hits.push(hit);
       const select = () => inspect(c);
+      hit.addEventListener('click', select);
       circle.addEventListener('focus', select);
       circle.addEventListener('click', select);
       circle.addEventListener('keydown', e => {
@@ -124,14 +156,12 @@
       const plot = svg('svg', { viewBox: '0 0 460 280', role: 'img', 'aria-label': label + ' 대비 가중 재현율과 1차 파레토 전선' });
       const max = quality ? 1 : Math.ceil(xValue(data.at(-1)) / 4) * 4 || 1;
       axes(plot, label, max, quality);
-      const line = [], dots = [];
-      for (const c of data) {
-        const x = 48 + 384 * xValue(c) / max, y = 228 - 192 * c.weightedRecall.mean;
-        const frontier = quality ? c.isQualityFrontier : efficiency.has(c.configKey);
-        if (frontier) line.push(x + ',' + y);
-        dots.push(point(c, x, y, frontier));
-      }
-      plot.append(svg('polyline', { class: 'w8-an-frontier', points: line.join(' ') }), ...dots);
+      const entries = data.map(c => ({ c, x: 48 + 384 * xValue(c) / max, y: 228 - 192 * c.weightedRecall.mean,
+        frontier: quality ? c.isQualityFrontier : efficiency.has(c.configKey) }));
+      const line = entries.filter(e => e.frontier).map(e => e.x + ',' + e.y);
+      const hits = [], dots = spreadOverlaps(entries).map(e => point(e, hits));
+      // Hit areas stay behind every visible point so a neighbour's area never covers a dot.
+      plot.append(...hits, svg('polyline', { class: 'w8-an-frontier', points: line.join(' ') }), ...dots);
       return plot;
     }
     const inspector = el('div', { id: id('inspector'), className: 'w8-doe-note' });
@@ -168,7 +198,7 @@
       const j = report.judgments.find(row => row.configKey === c.configKey);
       inspector.replaceChildren(el('strong', {}, c.label), el('div', {}, metrics(c)),
         el('div', {}, '논문 ' + c.paperCount + '편 · 엄격 재현율 ' + pct(c.strictRecall.mean) + ' · 미매칭 ' + num(c.unmatched.mean)
-          + ' · 파레토 ' + flags(c) + ' · ' + j.verdict + ' (' + j.reason + ')'),
+          + ' · 파레토 ' + flags(c) + ' · ' + verdictText(j.verdict) + ' (' + j.reason + ')'),
         el('small', {}, '실선은 1차 파레토 전선, 점선 테두리는 기준 설정입니다. 점을 선택해 설정별 지표를 확인하세요.'));
     }
 
@@ -187,7 +217,7 @@
       if (!champion) return board.replaceChildren(summary());
       const rows = report.leaderboard.map((c, i) => {
         const j = report.judgments[i];
-        const badge = el('span', { className: 'w8-doe-badge w8-an-badge-' + j.verdict.toLowerCase(), title: j.reason }, j.verdict);
+        const badge = el('span', { className: 'w8-doe-badge w8-an-badge-' + j.verdict.toLowerCase(), title: j.reason }, verdictText(j.verdict));
         const choose = button('', '기준 선택', () => rank(c.configKey));
         choose.setAttribute('aria-label', c.label + ' 기준 선택');
         choose.disabled = c === champion;
@@ -200,7 +230,7 @@
     function diagnostics() {
       const s = weaknesses.signals;
       const chips = ['시각 생략 ' + s.visualSkipCount, '오라클 불일치 ' + s.oracleMismatchRuns,
-        '검증 미적용 ' + s.verifyPassOffRuns, '미매칭 5+ ' + s.highUnmatchedRuns];
+        '검증 미적용 ' + s.verifyPassOffRuns, '미매칭 5+ ' + s.highUnmatchedRuns, ...analytics.v2SignalTexts(weaknesses)];
       return [card('weaknesses', '약점 프로파일',
         el('div', { className: 'w8-doe-actions' }, ...chips.map(text => el('span', { className: 'w8-doe-badge' }, text))),
         table('유형별 약점', ['유형', '총 결함', '탐지', '부분', '미탐', '미탐률', '가중재현율'],
@@ -256,8 +286,17 @@
       model.addEventListener('change', filter);
       graded.addEventListener('change', filter);
       filter();
+      const cleanCount = runs.filter(analytics.isCleanControl).length;
+      const cleanNote = cleanCount ? [el('span', { className: 'booth-small' }, '무결함 대조 ' + cleanCount + '건 별도 집계')] : [];
       return card('history', '누적 실행 이력', el('div', { className: 'w8-doe-actions' }, model,
-        el('label', { className: 'w8-doe-check' }, graded, '채점 완료만 보기')), data);
+        el('label', { className: 'w8-doe-check' }, graded, '채점 완료만 보기'), ...cleanNote), data);
+    }
+    function guidance(scoredCount) {
+      if (report.leaderboard.length > 1) return [];
+      const text = !normal.length ? '일반 채점 실행이 아직 없어 비교 결과가 비어 있어요.'
+        : '현재 채점 완료 ' + scoredCount + ' / ' + normal.length + '건 (' + Math.round(scoredCount * 100 / normal.length)
+          + '%) · 비교 가능한 채점 설정이 2개 이상 모이면 파레토·주효과 비교가 채워져요.';
+      return [el('p', { id: id('guidance'), className: 'w8-doe-note' }, text)];
     }
     function render() {
       normal = runs.filter(r => !analytics.isCleanControl(r));
@@ -265,10 +304,11 @@
       weaknesses = analytics.analyzeWeaknesses(runs);
       effects = analytics.pooledMainEffects(runs);
       rank(champion?.configKey);
-      const kpis = [['총 누적 실행', normal.length], ['채점 완료', normal.filter(analytics.isScored).length],
+      const scoredCount = normal.filter(analytics.isScored).length;
+      const kpis = [['총 누적 실행', normal.length], ['채점 완료', scoredCount],
         ['고유 설정', configs.length], ['고유 논문 슬롯', new Set(normal.map(r => r.paperSlot)).size]];
       content.replaceChildren(el('div', { id: id('kpis') }, ...kpis.map(([name, value]) =>
-        el('div', {}, name, el('strong', {}, String(value))))),
+        el('div', {}, name, el('strong', {}, String(value))))), ...guidance(scoredCount),
       el('div', { className: 'w8-an-plots' }, card('quality', '품질 산점도', qualityPlot),
         card('efficiency', '효율 산점도', el('div', { className: 'w8-an-toggle' }, time, cost), efficiencyPlot)),
       inspector, card('ranking', champion ? 'Champion vs Challenger 리더보드' : '설정 요약', board),

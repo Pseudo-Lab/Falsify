@@ -44,7 +44,7 @@
 .booth .booth-btn.ink{background:var(--ev-ink);color:#fff}
 .booth .booth-btn.wide{width:100%}
 .booth .booth-btn.slim{min-height:44px;padding:0 14px;font-size:13.5px;justify-self:start}
-.booth .booth-btn:disabled{opacity:.36;cursor:not-allowed}
+.booth .booth-btn:disabled{border-color:var(--ev-line);opacity:.6;cursor:not-allowed}
 .booth .booth-back{display:inline-flex;align-items:center;min-height:44px;min-width:44px;padding:0;border:0;background:transparent;color:var(--ev-ink-2);font-size:13px;cursor:pointer;justify-self:start}
 
 /* Top bar and hero (pick) */

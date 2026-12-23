@@ -2867,6 +2867,23 @@ test('run deletion can be cancelled inline and requires a second click', async (
   assert.equal(h.handle.runs().length, 0);
 });
 
+test('the results header reopens the folded launcher and moves focus to it', async () => {
+  const h = createHarness({ ls: savedBlueRuns(FIVE_FINDINGS) });
+  await h.handle.ready;
+  const q = id => h.host.querySelector('#w8-blue-' + id);
+  const details = q('launcher-details');
+  assert.equal(details.open, false);
+  let focused = false;
+  q('launcher-summary').focus = () => { focused = true; };
+  const reopen = q('reopen-launcher');
+  assert.equal(reopen.textContent, '새 검수 / 내 AI');
+  assert.ok(hasClass(reopen.parent, 'w8-blue-grade-actions'));
+  reopen.click();
+  assert.equal(details.open, true);
+  assert.equal(details.scrollBlock, 'nearest');
+  assert.equal(focused, true);
+});
+
 test('restored P2 offers one-click external lookup next to the warning', async () => {
   const ls = makeStorage({ [PROMPT_DRAFT_KEY]: JSON.stringify({ source: 'preset:p2', text: 'P2', condition: 'P2' }) });
   const { q, submit } = await blueOptionsHarness({ ls });

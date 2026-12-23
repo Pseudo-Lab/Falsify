@@ -224,3 +224,18 @@ test('recommendations expand to exactly two DOE cells, never supply consent or c
     assert.deepEqual(['model', 'twoPass', 'useVisual', 'externalOracle', 'teamUp', 'codeVerify', 'effort', 'promptId'].filter(k => a[k] !== b[k]), [factor]);
   }
 });
+
+test('v2 signals count scored runs and reach the brief only when positive', () => {
+  const brief = rows => {
+    const configs = A.aggregateConfigs(rows), weaknesses = A.analyzeWeaknesses(rows), effects = [];
+    const report = A.rankAndJudge(configs, rows);
+    return A.formatImprovementBrief({ ...report, effects, weaknesses,
+      recommendation: A.recommendSingleFactorAb(report.leaderboard[0], effects, weaknesses) });
+  };
+  const observed = { visualHighDpi: 2, vectorCharts: 0, oracleRwHits: 1 };
+  const rows = [run(.5, { observed }), run(.6, { observed: { visualHighDpi: 1 } }), run(.7, { observed }, { incomplete: true })];
+  assert.deepEqual(A.analyzeWeaknesses(rows).v2Signals, { visualHighDpiRuns: 2, visualPanelsRuns: 0, vectorChartsRuns: 0,
+    oracleRwHitsRuns: 1, oracleClaimGroundingsRuns: 0, oracleFullTextRuns: 0 });
+  assert.match(brief(rows), /\n추가 관측 실행 수 · 고해상도 시각 2 · RW 적중 1\n## 대응 주효과/);
+  assert.doesNotMatch(brief([run(.5)]), /추가 관측/);
+});

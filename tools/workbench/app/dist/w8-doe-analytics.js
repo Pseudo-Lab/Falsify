@@ -85,6 +85,10 @@
     return configs.map(c => ({ ...c, isQualityFrontier: quality.has(c.configKey), isEfficiencyFrontier: efficiency.has(c.configKey) }));
   }
 
+  const v2Labels = { visualHighDpiRuns: '고해상도 시각', visualPanelsRuns: '시각 패널', vectorChartsRuns: '벡터 차트',
+    oracleRwHitsRuns: 'RW 적중', oracleClaimGroundingsRuns: '인용 근거', oracleFullTextRuns: '전문 검증' };
+  const v2SignalTexts = ({ v2Signals = {} }) => Object.entries(v2Labels)
+    .filter(([key]) => v2Signals[key] > 0).map(([key, label]) => label + ' ' + v2Signals[key]);
   function analyzeWeaknesses(runs) {
     const ok = unique(runs).filter(isScored), count = pred => ok.filter(pred).length;
     const types = group(ok.flatMap(r => Object.entries(r.grade.byType || {})), ([type]) => type);
@@ -99,6 +103,13 @@
       oracleMismatchRuns: count(r => r.observed?.oracleMismatches > 0),
       verifyPassOffRuns: count(r => r.observed?.verifyPassApplied === false),
       highUnmatchedRuns: count(r => r.grade.unmatched >= 5),
+    }, v2Signals: {
+      visualHighDpiRuns: count(r => r.observed?.visualHighDpi > 0),
+      visualPanelsRuns: count(r => r.observed?.visualPanels > 0),
+      vectorChartsRuns: count(r => r.observed?.vectorCharts > 0),
+      oracleRwHitsRuns: count(r => r.observed?.oracleRwHits > 0),
+      oracleClaimGroundingsRuns: count(r => r.observed?.oracleClaimGroundings > 0),
+      oracleFullTextRuns: count(r => r.observed?.oracleFullText > 0),
     } };
   }
 
@@ -225,7 +236,7 @@
     const configs = new Map(leaderboard.map(c => [c.configKey, c])), champion = configs.get(championKey);
     if (!champion) return '# BLUE 개선 브리프\n데이터가 없습니다.';
     const frontier = key => leaderboard.filter(c => c[key]).map(c => c.label).join(', ') || '없음';
-    const s = weaknesses.signals, fmt = x => finite(x) ? x.toFixed(3) : '—';
+    const s = weaknesses.signals, v2 = v2SignalTexts(weaknesses), fmt = x => finite(x) ? x.toFixed(3) : '—';
     const summary = j => j.verdict === 'CHAMPION' ? '' : ' · 논문 ' + j.k + '편 · Δ재현율 ' + fmt(j.dWR) + ' · Δ정밀도 ' + fmt(j.dPrec);
     return ['# BLUE 개선 브리프', '기준 설정 · ' + champion.label,
       '- 채점 ' + champion.scoredN + '회 · 가중 재현율 ' + fmt(champion.weightedRecall.mean) +
@@ -235,6 +246,7 @@
       ...weaknesses.byType.slice(0, 5).map(t => '- ' + t.type + ' · 미탐 ' + t.missedCount + '/' + t.n + ' · 가중 재현율 ' + fmt(t.weightedRecall)),
       '시각 입력 생략 ' + s.visualSkipCount + ' · 오라클 불일치 ' + s.oracleMismatchRuns +
       ' · 검증 미적용 ' + s.verifyPassOffRuns + ' · 미매칭 5건 이상 ' + s.highUnmatchedRuns,
+      v2.length > 0 && '추가 관측 실행 수 · ' + v2.join(' · '),
       '## 대응 주효과 (가중 재현율 / 정밀도 / 미매칭 / 초)',
       ...effects.flatMap(e => e.comparisons.map(c => '- ' + e.factor + ' ' + e.baseline + ' → ' + c.level + ' (k=' + c.strataCount + ') · ' +
         [c.deltaWeightedRecall, c.deltaPrecision, c.deltaUnmatched, c.deltaDurationSec].map(fmt).join(' / '))),
@@ -244,6 +256,6 @@
     ].filter(Boolean).join('\n').replace(/job_id|paper_hash|prompt_hash|harness_hash|defectId|answerKey|week/gi, '…');
   }
 
-  return Object.freeze({ isCleanControl, isScored, pairedBootstrapCi, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses,
+  return Object.freeze({ isCleanControl, isScored, pairedBootstrapCi, configKeyOf, configLabel, aggregateConfigs, frontierFlags, annotateFrontiers, analyzeWeaknesses, v2SignalTexts,
     pooledMainEffects, rankAndJudge, recommendSingleFactorAb, formatImprovementBrief });
 });

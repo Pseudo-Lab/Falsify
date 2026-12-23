@@ -46,7 +46,7 @@ class El extends EventTarget {
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] ?? null; }
   click() { if (!this.disabled) this.dispatchEvent(new Event('click')); }
-  focus() {}
+  focus() { El.focused = this; }
   all() { return [this, ...this.children.filter(c => typeof c !== 'string').flatMap(c => c.all())]; }
 }
 
@@ -1598,4 +1598,173 @@ test('the JSON export carries the batch start time, skipped notes and auth mode'
   assert.deepEqual([meta.skippedNotes, meta.authMode], [['gemini-4-neon: 시각 첨부 미지원'], 'public']);
   assert.match(t.host.textContent, /옵션\(2P\/V\/O\/T\/C\)/);
   assert.match(t.host.textContent, /T=팀업 분업 · C=수치 검증/);
+});
+
+async function capturedAnalytics(opts) {
+  require('../dist/w8-doe-analytics.js');
+  require('../dist/w8-doe-analytics-ui.js');
+  const real = globalThis.FalsifyW8DoeAnalyticsUi;
+  let deps;
+  globalThis.FalsifyW8DoeAnalyticsUi = { mount: (_, d) => { deps = d; return { load() {}, destroy() {} }; } };
+  try { return { ...await mountView(opts), deps }; } finally { globalThis.FalsifyW8DoeAnalyticsUi = real; }
+}
+const AB = { models: [CAPS.models[0]], prompts: [{ id: 'p2' }], effortByModel: {}, needsManualPrompt: false,
+  ...Object.fromEntries(['twoPass', 'useVisual', 'externalOracle', 'teamUp', 'codeVerify'].map(key => [key + 'Levels', [false]])) };
+const type = (input, value) => { input.value = value; input.dispatchEvent(new Event('input')); };
+
+test('DOE tabs rove one tab stop, follow arrow, Home and End keys, and open the run tab for analytics', async () => {
+  const t = await capturedAnalytics();
+  const run = t.byId('w8-doe-tab-run'), analytics = t.byId('w8-doe-tab-analytics');
+  const list = t.host.all().find(node => node.getAttribute('role') === 'tablist');
+  const press = (key, extra) => {
+    const event = Object.assign(new Event('keydown', { cancelable: true }), { key, ...extra });
+    list.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  const onTab = (tab, label) => {
+    assert.deepEqual([run.tabIndex, analytics.tabIndex], tab === run ? [0, -1] : [-1, 0], label);
+    assert.equal(tab.getAttribute('aria-selected'), 'true', label);
+    assert.equal(t.byId(tab.getAttribute('aria-controls')).hidden, false, label);
+  };
+  onTab(run, 'initial');
+  for (const [key, tab] of [['ArrowRight', analytics], ['ArrowRight', run], ['ArrowLeft', analytics], ['ArrowLeft', run],
+    ['End', analytics], ['End', analytics], ['Home', run], ['Home', run]]) {
+    assert.equal(press(key), true, key);
+    onTab(tab, key);
+    assert.equal(El.focused, tab, key);
+  }
+  assert.equal(press('ArrowLeft', { altKey: true }), false, 'Alt+Left stays browser Back');
+  assert.equal(press('Tab'), false);
+  onTab(run, 'ignored keys');
+  analytics.click();
+  onTab(analytics, 'click');
+  t.deps.onOpenRun();
+  onTab(run, 'onOpenRun');
+  assert.equal(El.focused, run);
+});
+
+test('a recommendation without its models falls back to one that fits, says so and never blames missing papers', async () => {
+  require('../dist/w8-blue.js');
+  const t = await capturedAnalytics();
+  t.core.expandMatrix = (spec, caps) => { t.rec.specs.push(spec); return require('../dist/w8-doe-core.js').expandMatrix(spec, caps); };
+  const aiRequest = t.team.aiRequest;
+  t.team.aiRequest = async (base, path, opts) => path === '/v1/ai/capabilities'
+    ? { ...CAPS, models: ['gemini-4-neon', 'claude-fable-5-2'] } : aiRequest(base, path, opts);
+  sync(t, 'connected');
+  await settle();
+  const apply = patch => { t.deps.onApplyAb({ ...AB, ...patch }); return t.rec.specs.at(-1); };
+  const says = pattern => assert.match(t.host.textContent, pattern);
+  const retired = { models: ['retired'] }, visual = { useVisualLevels: [true] };
+
+  assert.deepEqual(apply({ ...retired, ...visual }).models, ['claude-fable-5-2']);
+  says(/사용할 수 없는 모델을 제외했어요\. 대신 claude-fable-5-2을 선택했어요/);
+  assert.deepEqual(apply(retired).models, ['gemini-4-neon']);
+  assert.equal(El.focused, t.byId('w8-doe-tab-run'));
+  assert.deepEqual(apply({ models: ['retired', 'claude-fable-5-2'] }).models, ['claude-fable-5-2']);
+  says(/제외했어요\. 모델을 직접 선택해 주세요/);
+
+  const gemini = { models: ['gemini-4-neon'], ...visual };
+  apply(gemini);
+  says(/추천 단일 요인 A\/B 조건을 채웠어요/);
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  apply(gemini);
+  says(/추천 조건으로 실행할 수 있는 조합이 없어요/);
+  apply({ externalOracleLevels: [true] });
+  says(/채웠어요\. 외부 오라클 동의 체크박스를 직접 확인해 주세요/);
+});
+
+test('a manual recommendation focuses one empty custom prompt and reuses a written one', async () => {
+  const t = await capturedAnalytics();
+  const customs = t.host.all().find(node => node.className === 'w8-doe-customs');
+  const areas = () => customs.all().filter(node => node.tagName === 'TEXTAREA');
+  customs.querySelector = () => areas()[0] || null;
+  const manual = { ...AB, prompts: [{ id: 'custom' }], needsManualPrompt: true };
+  for (let i = 0; i < 2; i++) {
+    t.deps.onApplyAb(manual);
+    assert.equal(areas().length, 1, 'an empty prompt is reused');
+    assert.equal(El.focused, areas()[0], 'the textarea on screen after the last paint has focus');
+    assert.deepEqual(t.rec.specs.at(-1).prompts, []);
+  }
+  type(areas()[0], 'MY PROMPT');
+  t.deps.onApplyAb(AB);
+  assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => p.id), ['p2']);
+  t.deps.onApplyAb(manual);
+  assert.deepEqual(t.rec.specs.at(-1).prompts.map(p => p.text), ['MY PROMPT']);
+  assert.equal(El.focused, t.byId('w8-doe-tab-run'));
+});
+
+test('repeats and concurrency are checked as typed, without a repeat cap', async () => {
+  const t = await mountView({ team: { connected: false } });
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  const preview = t.byId('w8-doe-preview'), status = t.byId('w8-doe-queue-status'), start = t.byId('w8-doe-start');
+  const repeats = t.byId('w8-doe-repeats'), concurrency = t.byId('w8-doe-concurrency');
+  for (const [input, good, values, message] of [
+    [repeats, '2', ['', '0', '-1', '1.5', '1e2'], '반복 횟수는 1 이상의 정수로 입력해 주세요.'],
+    [concurrency, '3', ['', '0', '2.5', '4'], '동시 실행 수는 1~3 사이의 정수로 입력해 주세요.'],
+  ]) {
+    for (const value of values) {
+      type(input, value);
+      assert.equal(preview.textContent, message, value);
+      start.click();
+      assert.equal(status.textContent, message, value);
+    }
+    type(input, good);
+    assert.match(preview.textContent, /^총 4건/);
+  }
+  assert.equal(t.rec.runners.length, 1, 'nothing started');
+  type(repeats, ' 61 ');
+  assert.match(preview.textContent, /^총 122건/);
+  assert.match(t.byId('w8-doe-limits').textContent, /이번 실험 122건은 시간당 한도를 넘어/);
+  start.click();
+  assert.equal(t.rec.runners.at(-1).calls[0][0], 'start', 'the hourly note never blocks');
+});
+
+test('missing server limits are not reported as a concurrency mistake', async () => {
+  const t = await mountView();
+  t.team.aiRequest = async () => { throw new Error('offline'); };
+  sync(t, 'connected');
+  await settle();
+  assert.match(t.host.textContent, /AI 서버 정보를 불러오지 못했어요/);
+  assert.doesNotMatch(t.byId('w8-doe-preview').textContent, /동시 실행 수/);
+});
+
+test('start stays disabled with inline guidance until a paper is picked', async () => {
+  const t = await mountView({ team: { connected: false } });
+  const start = t.byId('w8-doe-start'), preview = t.byId('w8-doe-preview');
+  const guide = /위에서 로컬 PDF를 추가하거나 Confluence 팀 PDF를 골라 주세요\./;
+  assert.equal(start.disabled, true);
+  assert.match(preview.textContent, guide);
+  await addLocal(t, [new File([PDF_A], 'a.pdf')]);
+  assert.equal(start.disabled, false);
+  assert.doesNotMatch(preview.textContent, guide);
+  t.button('빼기').click();
+  assert.equal(start.disabled, true);
+  assert.match(preview.textContent, guide);
+});
+
+test('the live progress text changes only with the counts while elapsed time ticks outside it', async () => {
+  const t = await mountView();
+  const text = t.byId('w8-doe-progress-text'), elapsed = t.byId('w8-doe-elapsed');
+  assert.deepEqual([text.getAttribute('role'), text.getAttribute('aria-live')], ['status', 'polite']);
+  assert.deepEqual([elapsed.getAttribute('role'), elapsed.getAttribute('aria-live'), elapsed.textContent], [null, null, '']);
+  const writes = [];
+  const { get, set } = Object.getOwnPropertyDescriptor(El.prototype, 'textContent');
+  Object.defineProperty(text, 'textContent', { get, set(value) { writes.push(value); set.call(this, value); } });
+  const emit = (state, ago) => t.rec.runners.at(-1).emit({ runs: [{ runKey: 'k', state, startedAt: Date.now() - ago, completedAt: Date.now() }] });
+  emit('running', 5000);
+  assert.match(elapsed.textContent, /경과 0분 5초/);
+  emit('running', 65000);
+  assert.match(elapsed.textContent, /경과 1분 5초/);
+  emit('completed', 65000);
+  assert.deepEqual(writes, ['완료 0 · 실행 중 1 · 대기 0 · 실패 0 · 취소 0', '완료 1 · 실행 중 0 · 대기 0 · 실패 0 · 취소 0']);
+});
+
+test('DOE headings step down one level at a time', async () => {
+  const t = await mountView();
+  t.core.summarizeBatch = () => ({ counts: { total: 1 }, cells: [], byDifficulty: [], byExternal: [], byType: [{ findingType: 'D1' }],
+    mainEffects: [{ factorLabel: '2단계', baselineLabel: 'OFF', comparisons: [] }] });
+  t.rec.runners.at(-1).emit({ runs: [{ runKey: 'k', state: 'completed' }] });
+  assert.equal(t.byId('w8-doe-title').tagName, 'H1');
+  const levels = t.host.all().filter(node => /^H\d$/.test(node.tagName)).map(node => Number(node.tagName[1]));
+  assert.deepEqual(levels, [1, 2, 2, 2, 2, 3, 4, 3, 4]);
 });

@@ -20,6 +20,8 @@
   </header>
   <header class="booth-top">
     <span class="booth-mk" aria-hidden="true">F</span><span class="booth-nm">Falsify</span>
+    <span id="w8-mobile-step" class="booth-top-step" aria-live="polite">1/3 · 논문 고르기</span>
+    <button type="button" id="w8-doe-top" class="booth-toplink booth-top-doe">배치 DOE</button>
     <a class="booth-toplink" href="index.html">고급 Workbench</a>
   </header>
 
@@ -126,6 +128,7 @@
       <div id="w8-search" data-api-base="{{PAPER_SEARCH_API}}" data-sync-base="{{TEAM_API}}"></div>
       <button id="w8-return" class="booth-btn line wide" type="button" hidden>현재 논문으로 돌아가기</button>
       <label id="w8-recent" class="booth-klab" hidden>최근 작업 <select id="w8-recent-paper"></select></label>
+      <details id="w8-recent-manage" class="booth-more w8-recent-manage" hidden><summary>최근 초안 정리</summary><ul id="w8-recent-list" class="w8-recent-list"></ul></details>
     </div>
   </section>
   <input type="file" id="w8-file" accept="application/pdf,.pdf" hidden>
@@ -133,7 +136,7 @@
   <section id="w8-session" hidden aria-labelledby="w8-name">
     <button id="w8-choose" type="button" class="booth-back">← 논문 고르기</button>
     <div class="w8-filebar">
-      <h2 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h2>
+      <h1 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h1>
       <span id="w8-preview-status" class="booth-small" role="status" aria-live="polite" hidden></span>
       <button type="button" class="booth-btn slim" id="w8-download">PDF 다운로드</button>
       <button type="button" class="booth-btn line slim" id="w8-red-key-export" hidden>RED 정답지 CSV 다운로드</button>

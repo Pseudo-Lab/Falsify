@@ -162,6 +162,9 @@ test('BLUE PDF reader resolves page hints, finds quotes across pages, and highli
   const highlightBar=doc2.getElementById('blue-highlight-bar'),highlightText=doc2.getElementById('blue-highlight-text');
   assert.equal(highlightBar.hidden,false);
   assert.equal(highlightText.textContent,'원문에서 해당 문구를 찾지 못했습니다.');
+  assert.equal(await reader.locate({label:'서론'}),false);
+  assert.equal(highlightText.textContent,'쪽 번호가 지정되지 않아 원문 위치를 특정할 수 없습니다.');
+  assert.equal(viewer.find(n=>n.className==='blue-reader-title').tagName,'H2');
   const splitBtn=doc2.getElementById('blue-split-toggle');
   splitBtn.dispatchEvent(new Event('click'));
   assert.equal(await reader.locate({quote:'Abstract text on page one.'}),true);

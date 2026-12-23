@@ -8,7 +8,7 @@
   <title>Falsify · Paper Workbench</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' fill='%23ffcc00'/%3E%3Cpath d='M11 10h20v5H17v5h11v5H17v10h-6z' fill='%23111315'/%3E%3C/svg%3E">
   <meta name="color-scheme" content="only light">
-  <link rel="stylesheet" href="styles.css?v=8bdeb3fca3f1">
+  <link rel="stylesheet" href="styles.css?v=67dcf00176ec">
   <link rel="stylesheet" href="document-red.css?v=56d086942cb8">
   <link rel="stylesheet" href="experiment-ledger.css?v=a1224a12daf7">
   <link rel="stylesheet" href="hosted-ai.css?v=b1599e39130c">
@@ -16,13 +16,13 @@
   <link rel="stylesheet" href="external-blue-ui.css?v=b29e48d5e360">
   <link rel="stylesheet" href="blue-defect-sensor.css?v=e36ee42eec68">
   <link rel="stylesheet" href="event-theme.css?v=ed20e0547fbe">
-  <link rel="stylesheet" href="booth.css?v=5b2f7ebed98f">
+  <link rel="stylesheet" href="booth.css?v=69c853dae2fd">
   <link rel="stylesheet" href="booth-recipe.css?v=48521bcbaba1">
   <link rel="stylesheet" href="booth-myai.css?v=393b8d5c8085">
-  <link rel="stylesheet" href="booth-pageedit.css?v=17ceb001edf3">
+  <link rel="stylesheet" href="booth-pageedit.css?v=5ebc79ef5d5e">
   <link rel="stylesheet" href="blue-paper-reader.css?v=33fc21843fb5">
-  <link rel="stylesheet" href="w8-workbench.css?v=c829f788b22a">
-  <link rel="stylesheet" href="w8-doe.css?v=67e93bef6b5c">
+  <link rel="stylesheet" href="w8-workbench.css?v=c0d1967f8963">
+  <link rel="stylesheet" href="w8-doe.css?v=0cd0fee68887">
   <script src="cloud-config.js?v=b1a06cde794c" defer></script>
   <script src="document-import.js?v=0509d11f7d8f" defer></script>
   <script src="document-preview.js?v=726f112654f9" defer></script>
@@ -39,13 +39,13 @@
   <script src="prompt-instructions.js?v=f85c301f4fb3" defer></script>
   <script src="booth-edits.js?v=97b9b1d00592" defer></script>
   <script src="w8-search.js?v=21340b8e60bf" defer></script>
-  <script src="booth-recipe.js?v=9cdd9030ff56" defer></script>
+  <script src="booth-recipe.js?v=75ae917dd7d8" defer></script>
   <script src="booth-myai.js?v=b66cb69feb6a" defer></script>
-  <script src="booth-pageedit.js?v=f16b59b177b1" defer></script>
+  <script src="booth-pageedit.js?v=a373b3840a7c" defer></script>
   <script src="w8-paper.js?v=5305bc0815cd" defer></script>
   <script src="w8-paper-links.js?v=13322be79fbb" defer></script>
   <script src="w8-matcher.js?v=3e7a507a2959" defer></script>
-  <script src="w8-blue.js?v=171295aa816b" defer></script>
+  <script src="w8-blue.js?v=4a6a394c5552" defer></script>
   <script src="w8-csv.js?v=cda3b8b6d1fa" defer></script>
   <script src="w8-red-key.js?v=96a958efe858" defer></script>
   <script src="w8-team.js?v=4190a6e56e68" defer></script>
@@ -53,12 +53,12 @@
   <script src="w8-library.js?v=59dbcafefd24" defer></script>
   <script src="w8-history.js?v=cb8a6ed73d1f" defer></script>
   <script src="w8-grading.js?v=621346d1c0ed" defer></script>
-  <script src="blue-paper-reader.js?v=fd174467ffc8" defer></script>
+  <script src="blue-paper-reader.js?v=c028b10732fa" defer></script>
   <script src="w8-doe-core.js?v=8d1a858b2b40" defer></script>
-  <script src="w8-doe-analytics.js?v=8970bc8be103" defer></script>
-  <script src="w8-doe-analytics-ui.js?v=d1e1ccc38d42" defer></script>
-  <script src="w8-doe-ui.js?v=5bf258e775f7" defer></script>
-  <script src="w8-workbench.js?v=3797fc083fb6" defer></script>
+  <script src="w8-doe-analytics.js?v=eacf51da7267" defer></script>
+  <script src="w8-doe-analytics-ui.js?v=1aec7dd6c806" defer></script>
+  <script src="w8-doe-ui.js?v=f4e6d2403544" defer></script>
+  <script src="w8-workbench.js?v=7cc3d64f4bf3" defer></script>
 </head>
 <body>
 <a class="skip-link" href="#w8-main">작업 영역으로 건너뛰기</a>
@@ -83,6 +83,8 @@
   </header>
   <header class="booth-top">
     <span class="booth-mk" aria-hidden="true">F</span><span class="booth-nm">Falsify</span>
+    <span id="w8-mobile-step" class="booth-top-step" aria-live="polite">1/3 · 논문 고르기</span>
+    <button type="button" id="w8-doe-top" class="booth-toplink booth-top-doe">배치 DOE</button>
     <a class="booth-toplink" href="index.html">고급 Workbench</a>
   </header>
 
@@ -189,6 +191,7 @@
       <div id="w8-search" data-api-base="https://falsify-w8-papers.ai-gongbu.workers.dev" data-sync-base="https://falsify-cloud-api-staging.ai-gongbu.workers.dev"></div>
       <button id="w8-return" class="booth-btn line wide" type="button" hidden>현재 논문으로 돌아가기</button>
       <label id="w8-recent" class="booth-klab" hidden>최근 작업 <select id="w8-recent-paper"></select></label>
+      <details id="w8-recent-manage" class="booth-more w8-recent-manage" hidden><summary>최근 초안 정리</summary><ul id="w8-recent-list" class="w8-recent-list"></ul></details>
     </div>
   </section>
   <input type="file" id="w8-file" accept="application/pdf,.pdf" hidden>
@@ -196,7 +199,7 @@
   <section id="w8-session" hidden aria-labelledby="w8-name">
     <button id="w8-choose" type="button" class="booth-back">← 논문 고르기</button>
     <div class="w8-filebar">
-      <h2 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h2>
+      <h1 id="w8-name" class="booth-headline small" tabindex="-1">현재 논문</h1>
       <span id="w8-preview-status" class="booth-small" role="status" aria-live="polite" hidden></span>
       <button type="button" class="booth-btn slim" id="w8-download">PDF 다운로드</button>
       <button type="button" class="booth-btn line slim" id="w8-red-key-export" hidden>RED 정답지 CSV 다운로드</button>

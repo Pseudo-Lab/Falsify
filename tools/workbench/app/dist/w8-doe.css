@@ -7,8 +7,8 @@
 
 .w8-doe-card { display: grid; gap: 12px; padding: 16px 18px; border: 1px solid var(--ev-hair); border-radius: 12px; background: var(--ev-card); min-width: 0; }
 .w8-doe-card[hidden] { display: none; }
-.w8-doe-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--ev-ink); }
-.w8-doe-card h4 { margin: 6px 0 0; font-size: 14px; font-weight: 600; color: var(--ev-ink); }
+.w8-doe-card .w8-doe-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--ev-ink); }
+.w8-doe-card h3, .w8-doe-card h4 { margin: 6px 0 0; font-size: 14px; font-weight: 600; color: var(--ev-ink); }
 .w8-doe-card h5 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ev-ink); }
 .w8-doe-card .booth-feedback:empty, .w8-doe-card .booth-small:empty { display: none; }
 
@@ -129,8 +129,9 @@
 .w8-an-plots svg { display: block; width: 100%; height: auto; stroke: none; stroke-linecap: butt; }
 .w8-an-plots text { fill: var(--ev-ink-2); font-size: 14px; }
 .w8-an-plots line { stroke: var(--ev-hair); stroke-width: 1; }
-.w8-an-frontier { fill: none; stroke: var(--ev-pass); stroke-width: 2; }
+.w8-an-frontier { fill: none; stroke: var(--ev-pass); stroke-width: 2; pointer-events: none; }
 .w8-an-point { fill: var(--ev-line); stroke: var(--ev-card); stroke-width: 1.5; cursor: pointer; }
+.w8-an-hit { fill: transparent; cursor: pointer; }
 .w8-an-point.is-frontier { fill: var(--ev-pass); }
 .w8-an-point.is-champion { stroke: var(--ev-ink); stroke-width: 3; stroke-dasharray: 4 2; }
 .w8-an-point.is-selected, .w8-an-point:hover { fill: var(--ev-mark); stroke: var(--ev-ink); stroke-width: 3; }
@@ -149,12 +150,12 @@
 #w8-an-filter-model { max-width: 100%; min-height: 32px; border: 1px solid var(--ev-line); border-radius: 6px;
   padding: 4px 8px; background: var(--ev-card); color: var(--ev-ink); }
 
-@media (max-width: 760px) {
+@media (max-width: 1023px) {
   .w8-an-plots { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 640px) {
   #w8-an-kpis { grid-template-columns: repeat(2, 1fr); }
-  .w8-an-plots text { font-size: 15px; }
+  .w8-an-plots text { font-size: 16px; }
   .w8-doe-card { padding: 14px 12px; }
   .w8-doe-fieldset > .w8-doe-field { grid-template-columns: minmax(0, 1fr); }
   .w8-doe-effects { grid-template-columns: minmax(0, 1fr); }

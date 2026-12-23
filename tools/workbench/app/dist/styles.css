@@ -4,7 +4,7 @@ body{margin:0;background:var(--surface);color:var(--ink);font-family:var(--font)
 button,input,textarea,select{font:inherit}
 button,a,input,textarea,select{-webkit-tap-highlight-color:transparent}
 button{cursor:pointer}
-button:disabled{cursor:not-allowed;opacity:.5}
+button:disabled{cursor:not-allowed;opacity:.6}
 a{color:inherit;text-underline-offset:4px}
 button,a,select,input,textarea{outline-offset:4px}
 :focus-visible{outline:3px solid #246388}

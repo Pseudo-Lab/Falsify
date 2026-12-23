@@ -93,7 +93,7 @@
     const head=el('div','blue-reader-head');
     const titleBox=el('div','blue-reader-title-wrap');
     const badge=el('span','blue-reader-code','PDF');
-    const title=el('h3','blue-reader-title','논문 원문 대조');
+    const title=el('h2','blue-reader-title','논문 원문 대조');
     titleBox.append(badge,title);
     const makeBtn=(id,label,cls='button secondary')=>{const b=el('button',cls,label);b.id=id;b.type='button';return b;};
     const splitBtn=makeBtn('blue-split-toggle','1단 위아래 보기','button secondary blue-split-toggle');
@@ -420,11 +420,11 @@
       return found||validHint;
     }
 
-    function showQuoteMissing(){
+    function showQuoteMissing(quote){
       state.activeQuote='';
       ui.stage.querySelector('.blue-highlight-layer')?.remove();
       ui.highlightBar.hidden=false;
-      ui.highlightText.textContent='원문에서 해당 문구를 찾지 못했습니다.';
+      ui.highlightText.textContent=quote?'원문에서 해당 문구를 찾지 못했습니다.':'쪽 번호가 지정되지 않아 원문 위치를 특정할 수 없습니다.';
       return false;
     }
 
@@ -436,7 +436,7 @@
       const quote=String(detail.quote||detail.excerpt||detail.before||'').trim();
       state.activeQuote=quote;
       const targetPage=await findPageForQuote(quote,parsePageHint(detail));
-      if(targetPage===null)return showQuoteMissing();
+      if(targetPage===null)return showQuoteMissing(quote);
       return renderPage(targetPage,quote,true);
     }
 

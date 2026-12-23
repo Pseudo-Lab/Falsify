@@ -13,6 +13,7 @@ const w8BlueSource = await readFile(fileURLToPath(new URL('../dist/w8-blue.js', 
 const w8GradingSource = await readFile(fileURLToPath(new URL('../dist/w8-grading.js', import.meta.url)), 'utf8');
 const boothMyAiSource = await readFile(fileURLToPath(new URL('../dist/booth-myai.js', import.meta.url)), 'utf8');
 const promptInstSource = await readFile(fileURLToPath(new URL('../dist/prompt-instructions.js', import.meta.url)), 'utf8');
+const w8WorkbenchSource = await readFile(new URL('../dist/w8-workbench.js', import.meta.url), 'utf8');
 const shellHtml = await readFile(fileURLToPath(new URL('../../scripts/workbench-shell.html', import.meta.url)), 'utf8');
 
 const PDF_BYTES = Buffer.from('%PDF-1.7\n% synthetic w8 event design fixture\n%%EOF\n');
@@ -457,4 +458,164 @@ test('booth-myai.js W8 CTA omits button on 0 applied, checks state.sourceSha256,
     doc.dispatchEvent(new CustomEvent('falsify:w8-paper-change', { detail: { reason: 'open', sourceSha256: currentSha, editCount: 0 } }));
     assert.equal(host.querySelector('#booth-myai-result').hidden, true);
   }
+});
+
+// Boots the real w8-workbench.js on the shell's own elements; only the engines around it are stubs.
+function bootWorkbench({ hash = '', state = null, drafts = [], search = '?entry=shared', openPaper = '' } = {}) {
+  const doc = makeDoc(true);
+  const extend = el => Object.assign(el, {
+    toggleAttribute(k, on) { if (on) el.setAttribute(k, ''); else el.removeAttribute(k); },
+    replaceWith(next) { el.parent.children[el.parent.children.indexOf(el)] = next; next.parent = el.parent; }
+  });
+  doc.createElement = tag => extend(new El(tag, doc));
+  doc.querySelectorAll = () => [];
+  for (const [, tag, attrs, id] of shellHtml.matchAll(/<(\w+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+    const el = doc.createElement(tag);
+    el.id = id;
+    el.hidden = /\shidden\b/.test(attrs);
+    doc.body.append(el);
+  }
+  const workspace = doc.createElement('section');
+  workspace.id = 'paper-workspace';
+  const title = doc.createElement('h4');
+  title.id = 'paper-before-title';
+  title.textContent = '원본 · 눌러서 편집';
+  workspace.append(title);
+  doc.body.append(workspace);
+
+  const location = { pathname: '/workbench.html', search, hash, get href() { return 'https://app.test' + this.pathname + this.search + this.hash; } };
+  const history = {
+    state,
+    replaceState(next, _title, url) {
+      this.state = next;
+      if (url !== undefined) location.hash = new URL(url, location.href).hash;
+      if (url !== undefined) location.search = new URL(url, location.href).search;
+    }
+  };
+  let current = openPaper;
+  let saved = drafts.map(d => ({ hasSource: true, ...d }));
+  const cleared = [];
+  let doeShown = 0;
+  const win = new EventTarget();
+  Object.assign(win, {
+    console, URL, Event, CustomEvent, setTimeout, clearTimeout, document: doc, location, history,
+    localStorage: makeStorage(), sessionStorage: makeStorage(),
+    Option: class extends El { constructor(text, value) { super('option', doc); this.textContent = text; this.value = value; } },
+    FalsifyW8Paper: {
+      state: () => ({ ready: !!current, sourceSha256: current || null, hasEdits: false }),
+      recent: () => saved,
+      resume: async ({ fileHash }) => { current = saved.some(d => d.fileHash === fileHash) ? fileHash : ''; return current ? {} : null; },
+      clearDraft: async h => { await new Promise(r => setTimeout(r, 5)); cleared.push(h); saved = saved.filter(d => d.fileHash !== h); },
+      flushDraft: async () => {}, arxivForPaper: () => null, warm() {}
+    },
+    FalsifyPaperWorkspace: { getSource: () => ({ file: { name: 'draft.pdf' } }) },
+    FalsifyW8PaperLinks: { url: () => '' },
+    FalsifyW8Blue: { mount() {}, refresh: async () => {}, runs: () => [] },
+    FalsifyW8Search: { mount: () => ({ sourceLink: () => null }) },
+    FalsifyW8Csv: { mount() {} },
+    FalsifyW8DoeUi: { mount: () => ({ show() { doeShown++; } }) }
+  });
+  win.window = win;
+  vm.runInNewContext('(function () {' + w8WorkbenchSource + '\n}).call(this)', win, { filename: 'w8-workbench.js' });
+  return {
+    doc, location, history, cleared,
+    id: name => doc.getElementById(name),
+    step: () => doc.documentElement.dataset.boothStep,
+    doeShown: () => doeShown,
+    go(next) { location.hash = next; history.state = null; win.dispatchEvent(new Event('hashchange')); },
+    settle: () => new Promise(r => setTimeout(r, 20))
+  };
+}
+
+const DRAFT_A = { fileHash: 'a'.repeat(64), name: 'Alpha.pdf' };
+const DRAFT_B = { fileHash: 'b'.repeat(64), name: 'Beta.pdf' };
+
+test('hash routes open their screen once, keep the query, and never override the saved screen on reload', async () => {
+  const saved = { w8Paper: DRAFT_A.fileHash };
+  for (const [hash, state, step] of [
+    ['#red', saved, 'pick'], ['#pick', saved, 'pick'], ['#doe', saved, 'doe'], ['#doe', null, 'doe'],
+    ['#blue', saved, 'review'], ['#blue', null, 'pick'], ['#blue', { w8Paper: DRAFT_B.fileHash }, 'pick'],
+    ['', saved, 'edit'], ['', null, 'pick']
+  ]) {
+    const page = bootWorkbench({ hash, state, drafts: [DRAFT_A] });
+    await page.settle();
+    assert.equal(page.step(), step, 'boot at ' + (hash || 'no hash'));
+    assert.equal(page.location.hash, '', hash + ' is stripped');
+    assert.equal(page.location.search, '?entry=shared', hash + ' keeps the query');
+  }
+
+  const page = bootWorkbench({ state: saved, drafts: [DRAFT_A] });
+  await page.settle();
+  for (const [hash, step] of [['#doe', 'doe'], ['#blue', 'review'], ['#pick', 'pick'], ['#blue', 'review']]) {
+    page.go(hash);
+    assert.equal(page.step(), step, 'hashchange to ' + hash);
+    assert.equal(page.location.hash, '');
+  }
+  page.id('w8-edit-tab').click();
+  const reloaded = bootWorkbench({ hash: page.location.hash, state: page.history.state, drafts: [DRAFT_A] });
+  await reloaded.settle();
+  assert.equal(reloaded.step(), 'edit', 'reload stays on the paper after an earlier #blue');
+
+  const other = bootWorkbench({ hash: '#w8-main', state: saved, drafts: [DRAFT_A] });
+  await other.settle();
+  assert.equal(other.step(), 'edit');
+  other.go('#w8-main');
+  assert.equal(other.step(), 'edit', 'the skip link is not a route');
+});
+
+test('the mobile top bar names the step and opens Batch DOE', async () => {
+  const header = shellHtml.match(/<header class="booth-top">[\s\S]*?<\/header>/)[0];
+  assert.match(header, /id="w8-mobile-step"[^>]*aria-live="polite">1\/3 · 논문 고르기</);
+  assert.match(header, /<button type="button" id="w8-doe-top"[^>]*>배치 DOE</);
+  const page = bootWorkbench({ openPaper: DRAFT_A.fileHash });
+  const label = () => page.id('w8-mobile-step').textContent;
+  assert.equal(label(), '1/3 · 논문 고르기');
+  page.id('w8-edit-tab').click();
+  assert.equal(label(), '2/3 · 논문 편집');
+  page.id('w8-review-tab').click();
+  assert.equal(label(), '3/3 · AI 검수');
+  page.id('w8-doe-top').click();
+  await page.settle();
+  assert.equal(label(), '배치 DOE');
+  assert.equal(page.id('w8-doe').hidden, false);
+  assert.equal(page.doeShown(), 1);
+
+  const resuming = bootWorkbench({ state: { w8Paper: DRAFT_A.fileHash }, drafts: [DRAFT_A] });
+  assert.equal(resuming.id('w8-doe-top').disabled, true, 'locked while a paper opens');
+  await resuming.settle();
+  assert.equal(resuming.id('w8-doe-top').disabled, false);
+});
+
+test('Edit headings run h1 then h2, and disabled controls stay legible', async () => {
+  assert.match(shellHtml, /<h1 id="w8-name"/);
+  const title = bootWorkbench().id('paper-before-title');
+  assert.equal(title.tagName, 'H2');
+  assert.equal(title.textContent, '원본 · 눌러서 편집');
+  for (const [name, selector] of [['booth.css', '.booth .booth-btn:disabled'], ['booth-pageedit.css', '.booth-pe-fit:disabled'],
+    ['styles.css', 'button:disabled'], ['w8-workbench.css', '.booth .w8-library-open:disabled']]) {
+    const css = await readFile(new URL('../dist/' + name, import.meta.url), 'utf8');
+    const rule = css.split('\n').find(line => line.startsWith(selector));
+    assert.ok(Number(rule.match(/opacity:\s*([\d.]+)/)[1]) >= 0.58, name);
+  }
+});
+
+test('one recent draft can be deleted without touching the others', async () => {
+  assert.match(shellHtml, /<\/label>\s*<details id="w8-recent-manage"[^>]* hidden>/, 'a sibling of the label, not inside it');
+  const page = bootWorkbench({ drafts: [DRAFT_A, DRAFT_B] });
+  const manage = page.id('w8-recent-manage');
+  const rows = () => page.id('w8-recent-list').children;
+  assert.equal(manage.hidden, false);
+  assert.deepEqual(rows().map(r => r.children[0].textContent), ['Alpha.pdf', 'Beta.pdf']);
+  manage.open = true;
+  rows()[0].querySelector('button').click();
+  await page.settle();
+  assert.deepEqual(page.cleared, [DRAFT_A.fileHash]);
+  assert.deepEqual(rows().map(r => r.children[0].textContent), ['Beta.pdf']);
+  assert.equal(page.id('w8-recent-paper').children.length, 2, 'placeholder and the remaining draft');
+  assert.equal(manage.open, true);
+  rows()[0].querySelector('button').click();
+  await page.settle();
+  assert.equal(manage.hidden, true);
+  assert.equal(manage.open, false);
+  assert.equal(page.id('w8-recent').hidden, true);
 });

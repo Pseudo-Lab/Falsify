@@ -3,6 +3,22 @@
   'use strict';
   const byId = id => document.getElementById(id);
   const OPENING_TEXT = '다른 논문을 여는 중이에요. 잠시 후 다시 선택해 주세요.';
+  const STEP_LABELS = {pick: '1/3 · 논문 고르기', edit: '2/3 · 논문 편집', review: '3/3 · AI 검수', doe: '배치 DOE'};
+  const ROUTE_HASHES = new Set(['#red', '#pick', '#blue', '#doe']);
+  // A route hash is used once; left in the address it would override the saved screen on reload.
+  function clearRouteHash() {
+    if (ROUTE_HASHES.has(location.hash)) history.replaceState(history.state, '', location.pathname + location.search);
+  }
+  // index.html nests this title deeper; here it comes right after the paper name (h1).
+  function promoteEditorTitle() {
+    const title = byId('paper-before-title');
+    if (!title || title.tagName === 'H2') return;
+    const heading = document.createElement('h2');
+    heading.id = 'paper-before-title';
+    heading.className = title.className;
+    heading.textContent = title.textContent;
+    title.replaceWith(heading);
+  }
 
   function mountArchive(paper) {
     const links = window.FalsifyW8PaperLinks;
@@ -337,6 +353,7 @@
     });
 
     byId('w8-editor').append(byId('paper-workspace'));
+    promoteEditorTitle();
     function viewKey(hash) { return 'falsify.w8.view.' + hash; }
     function lastReview(hash) {
       try { return localStorage.getItem(viewKey(hash)) === 'review'; } catch { return false; }
@@ -350,6 +367,7 @@
       editor.hidden = step !== 'edit';
       review.hidden = step !== 'review';
       document.documentElement.dataset.boothStep = step;
+      byId('w8-mobile-step').textContent = STEP_LABELS[step];
       for (const item of document.querySelectorAll('.booth-desk-steps [data-step]')) {
         const current = item.dataset.step === step;
         item.classList.toggle('on', current);
@@ -358,6 +376,7 @@
       }
     }
     function showReview(active) {
+      clearRouteHash();
       showStep(active ? 'review' : 'edit');
       byId('w8-review-tab').toggleAttribute('aria-current', active);
       byId('w8-edit-tab').toggleAttribute('aria-current', !active);
@@ -377,7 +396,7 @@
     }
     function busy(value) {
       opening = value;
-      for (const id of ['w8-open', 'w8-example', 'w8-download', 'w8-review-tab', 'w8-edit-tab', 'w8-recent-paper', 'w8-choose', 'w8-return', 'w8-doe-open', 'w8-doe-desk']) byId(id).disabled = value;
+      for (const id of ['w8-open', 'w8-example', 'w8-download', 'w8-review-tab', 'w8-edit-tab', 'w8-recent-paper', 'w8-choose', 'w8-return', 'w8-doe-open', 'w8-doe-desk', 'w8-doe-top']) byId(id).disabled = value;
       library?.setBusy?.(value);
     }
     function renderRecent() {
@@ -387,6 +406,26 @@
       select.replaceChildren(new Option('논문 선택', ''));
       for (const item of saved) select.add(new Option(item.name, item.fileHash));
       byId('w8-recent').hidden = !saved.length;
+      const manage = byId('w8-recent-manage');
+      manage.hidden = !saved.length;
+      if (!saved.length) manage.open = false;
+      byId('w8-recent-list').replaceChildren(...saved.map(recentRow));
+    }
+    function recentRow(item) {
+      const row = document.createElement('li');
+      const name = document.createElement('span');
+      name.textContent = item.name;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'booth-btn line slim';
+      remove.textContent = '삭제';
+      remove.setAttribute('aria-label', item.name + ' 삭제');
+      remove.addEventListener('click', async () => {
+        await paper.clearDraft(item.fileHash);
+        renderRecent();
+      });
+      row.append(name, remove);
+      return row;
     }
     const historyDrafts = new Set();
     function isHistoryDraft(hash, source) {
@@ -567,7 +606,7 @@
     byId('w8-review-tab').addEventListener('click', () => showReview(true));
     function choosePaper() {
       livePreview.reset();
-      history.replaceState({...history.state, w8Paper: null}, '', location.hash === '#red' ? location.pathname + location.search : location.href);
+      history.replaceState({...history.state, w8Paper: null}, '', ROUTE_HASHES.has(location.hash) ? location.pathname + location.search : location.href);
       renderRecent();
       showStep('pick');
     }
@@ -585,6 +624,7 @@
     // moves between it and the single-paper steps so a running batch and the open paper both survive.
     let doeView = null;
     function openDoe() {
+      clearRouteHash();
       showStep('doe');
       doeView ||= Promise.resolve(paperSync?.ready).then(() => window.FalsifyW8DoeUi.mount(byId('w8-doe'), {
         onBack: target => (target === 'paper' && paper.state().ready ? returnToPaper() : backToPick()),
@@ -594,6 +634,7 @@
     }
     byId('w8-doe-open').addEventListener('click', openDoe);
     byId('w8-doe-desk').addEventListener('click', openDoe);
+    byId('w8-doe-top').addEventListener('click', openDoe);
     async function artifact() {
       if (!paper.state().ready) return null;
       const result = await paper.artifact();
@@ -609,11 +650,21 @@
     window.FalsifyW8Csv.mount(byId('w8-csv'), {
       runs: () => blue.runs()
     });
+    // Each of these screens strips the route hash itself.
+    function applyHash(hash) {
+      if (hash === '#doe') openDoe();
+      else if (hash === '#blue' && paper.state().ready) showReview(true);
+      else choosePaper();
+    }
     window.addEventListener('hashchange', () => {
-      if (location.hash === '#red') choosePaper();
+      if (ROUTE_HASHES.has(location.hash)) applyHash(location.hash);
     });
     const saved = history.state?.w8Paper;
-    if (saved && location.hash !== '#red') void resume(saved, false);
+    if (saved && location.hash === '#blue') {
+      clearRouteHash();
+      void resume(saved, false).then(() => { if (paper.state().ready) showReview(true); });
+    } else if (ROUTE_HASHES.has(location.hash)) applyHash(location.hash);
+    else if (saved) void resume(saved, false);
     else choosePaper();
   }
 

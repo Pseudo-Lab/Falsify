@@ -24,7 +24,7 @@ class Element extends EventTarget {
   }
 }
 
-function view(request, clipboard) {
+function view(request, clipboard, opts) {
   const host = new Element('div'), calls = [], downloads = [], applied = [];
   const doc = {
     createElement: tag => new Element(tag),
@@ -36,7 +36,7 @@ function view(request, clipboard) {
   const api = mount(host, { doc, root: { navigator: { clipboard } }, analytics, aiBase: 'https://ai.test',
     team: { aiRequest(...args) { calls.push(args); return request(calls.length); } },
     getAvailableModels: () => ['alpha', 'beta'], onApplyAb: ab => applied.push(ab),
-    downloadJson: (...args) => downloads.push(args),
+    downloadJson: (...args) => downloads.push(args), ...opts,
   });
   const get = key => host.all().find(n => n.id === 'w8-an-' + key);
   const rows = key => get(key).all('tbody')[0].children;
@@ -269,4 +269,105 @@ test('leaderboard baseline buttons carry no empty id and name their configuratio
   assert.deepEqual(choose.map(n => n.attrs['aria-label']),
     t.get('leaderboard').all('tbody')[0].children.map(row => row.children[0].textContent + ' 기준 선택'));
   assert.equal(new Set(choose.map(n => n.attrs['aria-label'])).size, choose.length);
+});
+
+const gradedRun = (i, model, weightedRecall, changes) => run(i, { model, grade: { weightedRecall, effectivePrecision: 1, unmatched: 0 }, ...changes });
+
+test('identical corner points fan out to distinct positions inside the axes with hit areas behind them', async () => {
+  const t = view(() => page(['a', 'b', 'c', 'd'].map((model, i) => gradedRun(i, model, 1))));
+  await t.load();
+  for (const chart of ['scatter-quality', 'scatter-efficiency']) {
+    const plot = t.get(chart).all('svg')[0], circles = plot.all('circle'), hits = plot.all('rect');
+    const at = circles.map(({ attrs }) => [+attrs.cx, +attrs.cy]);
+    assert.equal(at.length, 4);
+    for (const [i, [x, y]] of at.entries()) {
+      assert.ok(x >= 48 && x <= 432 && y >= 36 && y <= 228, x + ',' + y);
+      for (const [x2, y2] of at.slice(i + 1)) assert.ok(Math.hypot(x - x2, y - y2) >= 21);
+      assert.deepEqual([+hits[i].attrs.x + 12, +hits[i].attrs.y + 12, hits[i].attrs.width], [x, y, '24']);
+    }
+    const tags = plot.children.map(n => n.tag);
+    assert.ok(tags.lastIndexOf('rect') < tags.indexOf('polyline') && tags.indexOf('polyline') < tags.indexOf('circle'));
+    assert.ok(hits.every(n => n.attrs['aria-hidden'] === 'true' && n.attrs.class === 'w8-an-hit'));
+  }
+});
+
+test('a lone point keeps its exact position, a hover title and a larger clickable area', async () => {
+  const t = view(() => page([gradedRun(0, 'a', 0.5), gradedRun(1, 'b', 1)]));
+  await t.load();
+  const plot = t.get('scatter-quality').all('svg')[0], circles = plot.all('circle');
+  const i = circles.findIndex(n => /^a/.test(n.attrs['aria-label']));
+  assert.deepEqual([circles[i].attrs.cx, circles[i].attrs.cy, circles[i].attrs.r], ['432', '132', '5.5']);
+  assert.match(circles[i].all('title')[0].textContent, /^a · .*\n채점 1\/1 · 가중 재현율 50\.0%/);
+  assert.equal(plot.all('rect')[i].attrs.width, '28');
+  plot.all('rect')[i].click();
+  assert.match(circles[i].attrs.class, /is-selected/);
+  assert.match(t.get('inspector').textContent, /^a · /);
+});
+
+test('a failure after the first page keeps the loaded rows, enables backup and allows retry', async () => {
+  const t = view(async i => {
+    if (i === 2) throw Error('PRIVATE');
+    return i === 1 ? page([run(0), run(1)], 'next') : page([run(0), run(1), run(2)]);
+  });
+  await t.load();
+  assert.equal(t.get('status').textContent, '일부 이력(2건)만 불러왔어요. 새로고침해 주세요.');
+  assert.equal(t.rows('history').length, 2);
+  assert.equal(t.get('download-json').disabled, false);
+  await t.load();
+  assert.equal(t.rows('history').length, 3);
+  assert.equal(t.get('status').textContent, '');
+});
+
+test('observed v2 signals appear as chips only when positive', async () => {
+  const observed = { visualHighDpi: 3, visualPanels: 0, oracleFullText: 1 };
+  const t = view(() => page([gradedRun(0, 'a', 0.5, { observed }), gradedRun(1, 'a', 0.5, { observed: { visualHighDpi: 1 } })]));
+  await t.load();
+  const chips = t.get('weaknesses').all('span').map(n => n.textContent);
+  assert.deepEqual(chips.slice(4), ['고해상도 시각 2', '전문 검증 1']);
+});
+
+test('an empty archive offers the batch run only when the host can open it', async () => {
+  let opened = 0;
+  const t = view(() => page([]), undefined, { onOpenRun: () => opened++ });
+  await t.load();
+  assert.equal(t.get('status').textContent, '아직 누적된 BLUE 실행 이력이 없습니다.');
+  assert.equal(t.get('open-run').textContent, '배치 실행으로 이동');
+  t.get('open-run').click();
+  assert.equal(opened, 1);
+  const plain = view(() => page([]));
+  await plain.load();
+  assert.ok(plain.get('empty'));
+  assert.equal(plain.get('open-run'), undefined);
+});
+
+test('low grading shows progress guidance and clean controls are counted apart', async () => {
+  const clean = { grade: { cleanControl: true, cleanFlagCount: 0 } };
+  const load = async items => {
+    const t = view(() => page(items));
+    await t.load();
+    return t;
+  };
+  const low = await load([gradedRun(0, 'a', 0.5), run(1), run(2), run(3, clean)]);
+  assert.match(low.get('guidance').textContent, /^현재 채점 완료 1 \/ 3건 \(33%\) · /);
+  assert.match(low.get('history').textContent, /무결함 대조 1건 별도 집계/);
+  const only = await load([run(0, clean)]);
+  assert.equal(only.get('guidance').textContent, '일반 채점 실행이 아직 없어 비교 결과가 비어 있어요.');
+  const enough = await load(sample());
+  assert.equal(enough.get('guidance'), undefined);
+  assert.doesNotMatch(enough.get('history').textContent, /별도 집계/);
+});
+
+test('cards use h2 headings and verdicts read Korean first', async () => {
+  const t = view(() => page(sample()));
+  await t.load();
+  assert.equal(t.host.all('h3').length, 0);
+  assert.equal(t.get('ranking').all('h2').length, 1);
+  assert.match(t.get('leaderboard').textContent, /기준 \(CHAMPION\).*제외 \(REJECT\)/);
+  assert.match(t.get('inspector').textContent, /기준 \(CHAMPION\)/);
+});
+
+test('plots stack in one column through tablet widths', () => {
+  const css = readFileSync(new URL('../dist/w8-doe.css', import.meta.url), 'utf8');
+  assert.match(css, /@media \(max-width: 1023px\) \{\s*\.w8-an-plots \{ grid-template-columns: minmax\(0, 1fr\); \}/);
+  assert.match(css, /\.w8-an-hit \{ fill: transparent;/);
 });

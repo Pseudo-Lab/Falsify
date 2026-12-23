@@ -85,6 +85,7 @@
     if (typeof value === 'number') return /recall|precision|rate/i.test(key) ? pct(value) : num(value);
     return value === null || value === undefined ? '—' : String(value);
   }
+  function levelName(levels) { return levels.length > 1 ? 'both' : levels[0] ? 'on' : 'off'; }
   function positiveInt(value, fallback) { const n = Number(value); return Number.isInteger(n) && n >= 1 ? n : fallback; }
   function optionFlags(x) { return [x.twoPass && '2P', x.useVisual && 'V', x.externalOracle && 'O', x.teamUp && 'T', x.codeVerify && 'C'].filter(Boolean).join('·') || '—'; }
   async function sha256Hex(cryptoApi, bytes) {
@@ -205,7 +206,7 @@
         { id: 'p2', label: '교차 검증 BLUE (P2 v8.2)', text: presetText('P2'), selected: false, privatePrompt: false },
       ],
       models: new Set(), effortByModel: {}, levels: Object.fromEntries(OPTION_FACTORS.map(([key]) => [key, 'off'])),
-      consent: false, authMode: '', aiAuth: false, runner: null, bytesByHash: new Map(), retrying: false, autoHint: false,
+      consent: false, authMode: '', aiAuth: false, runner: null, bytesByHash: new Map(), retrying: false, canStart: true, autoHint: false,
       clock: 0, shown: false, destroyed: false, sessionGen: team.connectionGeneration(),
       attLoading: null, promptLoading: null, scopeMismatch: null, analyticsStale: false, analyticsSig: '', batchCreatedAt: '', batchSkippedNotes: [],
     };
@@ -218,7 +219,7 @@
     const thead = labels => el(doc, 'thead', {}, el(doc, 'tr', {}, ...labels.map(text => el(doc, 'th', { scope: 'col', text }))));
     const table = (labels, body, label) => el(doc, 'div', { className: 'w8-doe-scroll', tabIndex: 0, role: 'region', 'aria-label': label }, el(doc, 'table', { className: 'w8-doe-table' }, thead(labels), body));
     const button = (text, fn, props) => on(el(doc, 'button', { type: 'button', className: 'booth-btn line slim', text, ...props }), 'click', fn);
-    const section = (title, ...kids) => el(doc, 'section', { className: 'w8-doe-card' }, el(doc, 'h3', { className: 'w8-doe-title', text: title }), ...kids);
+    const section = (title, ...kids) => el(doc, 'section', { className: 'w8-doe-card' }, el(doc, 'h2', { className: 'w8-doe-title', text: title }), ...kids);
     const fieldset = (legend, ...kids) => el(doc, 'fieldset', { className: 'w8-doe-fieldset' }, el(doc, 'legend', { text: legend }), ...kids);
     const field = (label, input) => el(doc, 'label', { className: 'w8-doe-field' }, el(doc, 'span', { text: label }), input);
     function checkbox(label, checked, fn) {
@@ -444,11 +445,13 @@
       prompt.loading = false;
       paintPrompts();
     }
-    function addCustomPrompt() {
+    function newCustomPrompt() {
       const seq = ++st.customSeq;
-      st.prompts.push({ id: 'user:' + seq, label: '사용자 프롬프트 ' + seq, text: '', selected: true, privatePrompt: true, custom: true });
-      paintPrompts();
+      const prompt = { id: 'user:' + seq, label: '사용자 프롬프트 ' + seq, text: '', selected: true, privatePrompt: true, custom: true };
+      st.prompts.push(prompt);
+      return prompt;
     }
+    function addCustomPrompt() { newCustomPrompt(); paintPrompts(); }
     function customRow(prompt) {
       const area = on(el(doc, 'textarea', { rows: 4, value: prompt.text, 'aria-label': prompt.label }), 'input', () => { prompt.text = area.value; paintPreview(); if (st.runner) paintQueue(); });
       const limit = positiveInt(st.caps?.limits?.maxPromptChars, 0);
@@ -551,14 +554,32 @@
         effortByModel: Object.fromEntries([...st.models].map(model => [model, st.effortByModel[model] || effortFor(model, caps)])),
       };
     }
+    function invalidCountError() {
+      const invalid = (input, max) => {
+        const text = String(input.value).trim();
+        return !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > max;
+      };
+      if (invalid(n.repeats, Infinity)) return '반복 횟수는 1 이상의 정수로 입력해 주세요.';
+      const cap = positiveInt(st.caps?.limits?.activeJobsPerOwner, 1);
+      // The cap is unknown until the server limits load, and startProblem reports missing limits first.
+      return st.caps && invalid(n.concurrency, cap) ? '동시 실행 수는 1~' + cap + ' 사이의 정수로 입력해 주세요.' : '';
+    }
+    function syncStartDisabled(canStart = st.canStart) {
+      st.canStart = canStart;
+      n.start.disabled = !canStart || st.retrying || st.papers.length === 0;
+    }
     function paintPreview() {
       const spec = buildSpec('preview');
       const plan = core.expandMatrix(spec, st.caps || {});
       const uploads = new Set(spec.papers.map(p => p.hash)).size;
       const limits = st.caps?.limits || {};
-      n.preview.textContent = '총 ' + plan.totalCount + '건 (= 논문 ' + plan.paperCount + ' × 조건 ' + plan.cellCount + ' × 반복 ' + spec.repeats + ') · 업로드 ' + uploads + '회(중복 제거)';
+      const problem = invalidCountError();
+      n.preview.textContent = problem || '총 ' + plan.totalCount + '건 (= 논문 ' + plan.paperCount + ' × 조건 ' + plan.cellCount + ' × 반복 ' + spec.repeats + ') · 업로드 ' + uploads + '회(중복 제거)'
+        + (st.papers.length === 0 ? ' · 위에서 로컬 PDF를 추가하거나 Confluence 팀 PDF를 골라 주세요.' : '');
       n.notes.replaceChildren(...plan.skippedNotes.map(note => el(doc, 'li', { text: String(note) })));
-      n.limits.textContent = limits.jobsPerOwnerHour ? '서버 한도: 시간당 ' + limits.jobsPerOwnerHour + '건 · 동시 ' + positiveInt(limits.activeJobsPerOwner, 1) + '건' : '';
+      n.limits.textContent = limits.jobsPerOwnerHour ? '서버 한도: 시간당 ' + limits.jobsPerOwnerHour + '건 · 동시 ' + positiveInt(limits.activeJobsPerOwner, 1) + '건'
+        + (!problem && plan.totalCount > limits.jobsPerOwnerHour ? ' · 이번 실험 ' + plan.totalCount + '건은 시간당 한도를 넘어 중간에 대기할 수 있어요.' : '') : '';
+      syncStartDisabled();
       return plan;
     }
 
@@ -688,6 +709,8 @@
     }
     function startProblem(plan) {
       if (!st.caps) return 'AI 서버 정보를 불러오지 못했어요. 잠시 후 다시 열어 주세요.';
+      const countError = invalidCountError();
+      if (countError) return countError;
       if (st.papers.some(p => (!p.hash || p.answerKey === undefined) && !p.error)) return 'PDF와 정답지 여부를 확인하는 중이에요. 잠시 후 다시 눌러 주세요.';
       const picked = st.prompts.filter(p => p.selected);
       if (picked.length && !picked.some(p => p.text.trim())) return '선택한 프롬프트 내용이 비어 있어요. 내용을 입력하거나 기본 프롬프트를 골라 주세요.';
@@ -792,9 +815,12 @@
     function paintProgress(runs, counts) {
       n.progress.max = counts.total || 1;
       n.progress.value = counts.completed + counts.failed + counts.cancelled + counts.interrupted;
-      n.progressText.textContent = runs.length
-        ? '완료 ' + counts.completed + ' · 실행 중 ' + counts.running + ' · 대기 ' + counts.pending + ' · 실패 ' + (counts.failed + counts.interrupted) + ' · 취소 ' + counts.cancelled + elapsedLabel(runs, Date.now())
+      const countText = runs.length
+        ? '완료 ' + counts.completed + ' · 실행 중 ' + counts.running + ' · 대기 ' + counts.pending + ' · 실패 ' + (counts.failed + counts.interrupted) + ' · 취소 ' + counts.cancelled
         : '아직 실행한 실험이 없어요.';
+      // Live region: rewrite it only when a count changes; the ticking clock stays outside it.
+      if (n.progressText.textContent !== countText) n.progressText.textContent = countText;
+      n.elapsed.textContent = elapsedLabel(runs, Date.now());
     }
     function scopeMismatchAlert(runs) {
       if (runs.length || !st.scopeMismatch) return '';
@@ -810,7 +836,7 @@
       const summary = core.summarizeBatch(runs);
       const { active, canRetry, canPauseToggle, canStart, canCancel } = queueControls(state, runs, activeCooldown(state?.cooldown, Date.now()), teamStale, canRetryRun);
       paintProgress(runs, summary.counts);
-      n.start.disabled = !canStart || st.retrying;
+      syncStartDisabled(canStart);
       n.pause.disabled = !canPauseToggle;
       n.pause.textContent = state?.paused ? '재개' : '일시정지';
       n.retry.disabled = !canRetry || st.retrying;
@@ -830,7 +856,7 @@
     /* ---------- dashboard & export ---------- */
     function effectCard(effect) {
       const rows = effect.comparisons.map(c => el(doc, 'tr', {}, td(c.levelLabel), td(delta(c.deltaWeightedRecall)), td(delta(c.deltaPrecision)), td(c.strataCount), td(c.validRunsCount)));
-      return el(doc, 'article', { className: 'w8-doe-effect' }, el(doc, 'h5', { text: effect.factorLabel }),
+      return el(doc, 'article', { className: 'w8-doe-effect' }, el(doc, 'h4', { text: effect.factorLabel }),
         el(doc, 'p', { className: 'booth-small', text: '옵션 요청 효과 · 기준 수준 ' + effect.baselineLabel }),
         table(['비교 수준', 'Δ 가중재현율', 'Δ 정밀도', '공통 층 k', '유효 반복 n'], el(doc, 'tbody', {}, ...rows), effect.factorLabel + ' 주효과 표'));
     }
@@ -845,7 +871,7 @@
     function statTable(title, rows) {
       if (!Array.isArray(rows) || !rows.length) return null;
       const keys = Object.keys(rows[0]).filter(key => rows[0][key] === null || typeof rows[0][key] !== 'object');
-      return el(doc, 'section', { className: 'w8-doe-stat' }, el(doc, 'h5', { text: title }),
+      return el(doc, 'section', { className: 'w8-doe-stat' }, el(doc, 'h4', { text: title }),
         table(keys.map(key => KEY_LABELS[key] || key), el(doc, 'tbody', {}, ...rows.map(row => el(doc, 'tr', {}, ...keys.map(key => td(cellValue(key, row[key])))))), title + ' 표'));
     }
     const hasDetailSource = r => r.state === 'completed' && (st.runner?.getRunFindings(r.runKey) || r.jobId);
@@ -918,7 +944,7 @@
       n.oracle = el(doc, 'div', { className: 'w8-doe-oracle', id: 'w8-doe-oracle', hidden: true }, el(doc, 'p', { className: 'booth-small', text: ORACLE_SCOPE }),
         el(doc, 'label', { className: 'w8-doe-check' }, n.oracleConsent, '이 실험에서 외부 조회 전송에 동의합니다.'));
       n.repeats = on(el(doc, 'input', { type: 'number', min: 1, step: 1, value: '2', id: 'w8-doe-repeats' }), 'input', () => paintPreview());
-      n.concurrency = el(doc, 'input', { type: 'number', min: 1, step: 1, value: '8', id: 'w8-doe-concurrency' });
+      n.concurrency = on(el(doc, 'input', { type: 'number', min: 1, step: 1, value: '8', id: 'w8-doe-concurrency' }), 'input', () => paintPreview());
       n.autoGrade = el(doc, 'input', { type: 'checkbox', checked: true, id: 'w8-doe-autograde' });
       n.preview = el(doc, 'p', { className: 'w8-doe-preview', id: 'w8-doe-preview', 'aria-live': 'polite' });
       n.notes = el(doc, 'ul', { className: 'w8-doe-notes' });
@@ -942,10 +968,11 @@
       n.queueStatus = el(doc, 'p', { className: 'booth-feedback', role: 'status', id: 'w8-doe-queue-status' });
       n.alert = el(doc, 'p', { className: 'w8-doe-alert', role: 'status', id: 'w8-doe-alert' });
       n.progress = el(doc, 'progress', { className: 'w8-doe-progress', 'aria-labelledby': 'w8-doe-progress-text', max: 1, value: 0 });
-      n.progressText = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-progress-text' });
+      n.progressText = el(doc, 'p', { className: 'booth-small', id: 'w8-doe-progress-text', role: 'status', 'aria-live': 'polite' });
+      n.elapsed = el(doc, 'span', { className: 'booth-small', id: 'w8-doe-elapsed' });
       n.rows = el(doc, 'tbody', { id: 'w8-doe-rows' });
       return section('3 · 실시간 실행 큐', n.serverQueue, el(doc, 'div', { className: 'w8-doe-actions' }, n.start, n.pause, n.retry, n.cancel, n.reconnect),
-        n.queueStatus, n.alert, n.progress, n.progressText,
+        n.queueStatus, n.alert, n.progress, el(doc, 'div', { className: 'w8-doe-actions' }, n.progressText, n.elapsed),
         table(['순번', '논문', '모델', '프롬프트', '옵션(2P/V/O/T/C)', '반복', '상태', '가중재현율', '정밀도', 'U', '소요시간', '동작'], n.rows, '실시간 실행 큐 표'),
         el(doc, 'p', { className: 'booth-small', text: '2P=2단계 검증 · V=시각 첨부 · O=외부 조회 · T=팀업 분업 · C=수치 검증 · U=미매칭 지적 · 가중재현율=Weighted Recall' }));
     }
@@ -955,8 +982,8 @@
       n.cells = el(doc, 'tbody', { id: 'w8-doe-cells' });
       n.perPaper = el(doc, 'tbody');
       n.types = el(doc, 'div', { className: 'w8-doe-types', id: 'w8-doe-types' });
-      n.dashboard = section('4 · DOE 통계 대시보드', el(doc, 'h4', { text: '대응 주효과 (Main Effects Δ)' }), n.effects,
-        el(doc, 'h4', { text: '조건별 요약' }), table(['조건', '채점 n', '가중재현율 (mean±sd)', '엄격재현율', '정밀도', '미매칭(U)', '소요시간'], n.cells, '조건별 요약 표'),
+      n.dashboard = section('4 · DOE 통계 대시보드', el(doc, 'h3', { text: '대응 주효과 (Main Effects Δ)' }), n.effects,
+        el(doc, 'h3', { text: '조건별 요약' }), table(['조건', '채점 n', '가중재현율 (mean±sd)', '엄격재현율', '정밀도', '미매칭(U)', '소요시간'], n.cells, '조건별 요약 표'),
         el(doc, 'details', {}, el(doc, 'summary', { text: '논문별 반복 SD' }), table(['조건', '논문', 'Weighted Recall (mean±sd)', 'n'], n.perPaper, '논문별 반복 SD 표')),
         n.types,
         el(doc, 'div', { className: 'w8-doe-actions' }, n.exportFindings, button('런별 CSV', exportRuns, { id: 'w8-doe-export-runs' }),
@@ -965,7 +992,7 @@
       return n.dashboard;
     }
     function buildHead() {
-      n.title = el(doc, 'h2', { className: 'booth-headline small', id: 'w8-doe-title', tabIndex: -1, text: '배치 DOE 실험' });
+      n.title = el(doc, 'h1', { className: 'booth-headline small', id: 'w8-doe-title', tabIndex: -1, text: '배치 DOE 실험' });
       n.backPaper = button('현재 논문으로 돌아가기', () => options.onBack?.('paper'), { id: 'w8-doe-back-paper', hidden: true });
       return el(doc, 'div', { className: 'w8-doe-head' },
         on(el(doc, 'button', { type: 'button', className: 'booth-back', id: 'w8-doe-back', text: '← 논문 고르기' }), 'click', () => options.onBack?.('pick')),
@@ -984,13 +1011,25 @@
       n.analytics.hidden = !analytics;
       n.runTab.setAttribute('aria-selected', String(!analytics));
       n.analyticsTab.setAttribute('aria-selected', String(analytics));
+      n.runTab.tabIndex = analytics ? -1 : 0;
+      n.analyticsTab.tabIndex = analytics ? 0 : -1;
       if (analytics && !wasAnalytics) loadAnalytics();
+    }
+    function onTabKey(event) {
+      // Alt+Arrow and the like stay with the browser (Back, Forward).
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const other = n.analytics.hidden;
+      const analytics = { ArrowLeft: other, ArrowRight: other, Home: false, End: true }[event.key];
+      if (analytics === undefined) return;
+      event.preventDefault();
+      switchTab(analytics);
+      (analytics ? n.analyticsTab : n.runTab).focus();
     }
     function buildTabs() {
       const panel = key => el(doc, 'div', { id: 'w8-doe-panel-' + key, role: 'tabpanel', className: 'w8-doe-panel',
         'aria-labelledby': 'w8-doe-tab-' + key, hidden: key !== 'run' });
       const tab = (key, text) => button(text, () => switchTab(key === 'analytics'), { id: 'w8-doe-tab-' + key,
-        role: 'tab', 'aria-controls': 'w8-doe-panel-' + key, 'aria-selected': String(key === 'run') });
+        role: 'tab', 'aria-controls': 'w8-doe-panel-' + key, 'aria-selected': String(key === 'run'), tabIndex: key === 'run' ? 0 : -1 });
       n.run = panel('run');
       n.run.append(buildPapers(), buildFactors(), buildQueue(), buildDashboard());
       n.analytics = panel('analytics');
@@ -999,32 +1038,57 @@
       const analytics = root.FalsifyW8DoeAnalytics;
       if (analytics && root.FalsifyW8DoeAnalyticsUi) analyticsUi = root.FalsifyW8DoeAnalyticsUi.mount(n.analytics, {
         doc, root, analytics, team, aiBase, getAvailableModels: () => st.caps?.models || [], onApplyAb: applyRecommendedAb,
+        onOpenRun: () => { switchTab(false); n.runTab.focus(); },
         downloadJson: (d, data, name) => downloadJson(d, JSON.stringify(data), name),
       });
-      return el(doc, 'div', { className: 'w8-doe-tabs', role: 'tablist', 'aria-label': '배치 DOE 보기' }, n.runTab, n.analyticsTab);
+      return on(el(doc, 'div', { className: 'w8-doe-tabs', role: 'tablist', 'aria-label': '배치 DOE 보기' }, n.runTab, n.analyticsTab), 'keydown', onTabKey);
+    }
+    function pickFallbackModel(available) {
+      const checkVis = root.FalsifyW8Blue?.supportsVisual;
+      const needVis = st.levels.useVisual === 'on' && typeof checkVis === 'function';
+      const visual = needVis && available.find(m => checkVis(m, st.caps, st.levels.teamUp !== 'off'));
+      return visual || available[0] || null;
+    }
+    function applyRecommendedPrompt(ab) {
+      const id = ab.prompts?.[0]?.id;
+      const manual = Boolean(ab.needsManualPrompt) || !['p0', 'p2'].includes(id);
+      st.prompts = st.prompts.filter(p => !p.id.startsWith('team:'));
+      for (const p of st.prompts) p.selected = !manual && p.id === id;
+      if (!manual) return { manual, focusCustom: false };
+      const customs = st.prompts.filter(p => p.custom), filled = customs.find(p => p.text.trim());
+      (filled || customs[0] || newCustomPrompt()).selected = true;
+      return { manual, focusCustom: !filled };
+    }
+    function formatRecommendedStatus({ manual, dropped, replaced, plan }) {
+      let text = manual ? '추천 기준 설정은 사용자/팀 프롬프트입니다. 프롬프트를 직접 선택하거나 입력해 주세요. ' : '';
+      if (dropped > 0) {
+        text += '사용할 수 없는 모델을 제외했어요.' + (replaced ? ' 대신 ' + replaced + '을 선택했어요. 필요하면 모델을 바꿔 주세요.' : ' 모델을 직접 선택해 주세요.');
+      } else if (!manual) {
+        // Without a ready paper the core plans zero cells for every setting, so that alone is no conflict.
+        text += plan.cellCount > 0 || !readyPapers().length ? '추천 단일 요인 A/B 조건을 채웠어요.' : '추천 조건으로 실행할 수 있는 조합이 없어요. 모델·옵션을 확인해 주세요.';
+      }
+      return text + (n.oracle.hidden ? '' : ' 외부 오라클 동의 체크박스를 직접 확인해 주세요.');
     }
     function applyRecommendedAb(ab) {
       switchTab(false);
-      const available = st.caps ? st.caps.models || [] : ab.models;
-      st.models = new Set(ab.models.filter(m => available.includes(m)));
-      Object.assign(st.effortByModel, ab.effortByModel);
-      const id = ab.prompts?.[0]?.id;
-      const manual = ab.needsManualPrompt || !['p0', 'p2'].includes(id);
-      st.prompts = st.prompts.filter(p => !p.id.startsWith('team:'));
-      for (const p of st.prompts) p.selected = !manual && p.id === id;
       for (const [key] of OPTION_FACTORS) {
-        const levels = ab[key + 'Levels'];
-        st.levels[key] = n.levelSelects[key].value = levels.length > 1 ? 'both' : levels[0] ? 'on' : 'off';
+        st.levels[key] = n.levelSelects[key].value = levelName(ab[key + 'Levels']);
       }
       n.oracle.hidden = st.levels.externalOracle === 'off';
       st.consent = n.oracleConsent.checked = false;
-      n.capsStatus.textContent = (manual ? '추천 기준 설정은 사용자/팀 프롬프트입니다. 프롬프트를 직접 선택하거나 입력해 주세요. ' : '')
-        + (st.models.size < ab.models.length ? '사용할 수 없는 모델을 제외했어요. 모델을 직접 선택해 주세요.' : '추천 단일 요인 A/B 조건을 채웠어요.')
-        + (n.oracle.hidden ? '' : ' 외부 오라클 동의 체크박스를 직접 확인해 주세요.');
+      const available = st.caps ? st.caps.models || [] : ab.models;
+      st.models = new Set(ab.models.filter(m => available.includes(m)));
+      Object.assign(st.effortByModel, ab.effortByModel);
+      const dropped = ab.models.length - st.models.size;
+      const replaced = st.models.size ? null : pickFallbackModel(available);
+      if (replaced) st.models.add(replaced);
+      const { manual, focusCustom } = applyRecommendedPrompt(ab);
       paintModels();
       paintPrompts();
-      paintPreview();
-      n.runTab.focus();
+      const plan = paintPreview();
+      n.capsStatus.textContent = formatRecommendedStatus({ manual, dropped, replaced, plan });
+      const area = focusCustom ? n.customPrompts.querySelector?.('textarea') : null;
+      (area || n.runTab).focus();
     }
 
     /* ---------- lifecycle ---------- */
